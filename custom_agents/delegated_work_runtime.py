@@ -52,13 +52,13 @@ from custom_messages.enums import (
     RequesterType,
     TaskHistoryImportance,
     TaskHistoryType,
+    is_subtask_terminal_state,
 )
 from storage.delegated_task_repository import (
     DELEGATED_CANCELLED,
     DELEGATED_FAILED,
     DELEGATED_FINISHED,
     DELEGATED_FINISHED_PARTIALLY,
-    OPEN_DELEGATED_STATUSES,
     DelegatedTaskRecordV1,
     DelegatedTaskRepository,
     DelegationWaitV1,
@@ -78,6 +78,7 @@ _OPEN_SUBTASK_STATES = frozenset({
     ProgressState.IN_PROGRESS,
     ProgressState.WAITING,
     ProgressState.PAUSED,
+    ProgressState.PREPARING,
     ProgressState.RETRYING,
     ProgressState.UNDEFINED,
     ProgressState.NOT_STARTED,
@@ -309,8 +310,8 @@ def register_delegated_task_endings(agent: Any) -> None:
     ends a subtask (a worker's result, a timeout, a stop, a parent ending).
     """
 
-    callback = getattr(agent, "_delegated_task_end_callback", None)
-    if callback is None:
+    cached = getattr(agent, "_delegated_task_end_callback", None)
+    if cached is None:
 
         def callback(task_id: str, state: Any, timestamp: str) -> None:
             manager = agent.task_manager
@@ -328,40 +329,35 @@ def register_delegated_task_endings(agent: Any) -> None:
                 failure_category=getattr(getattr(failure, "category", None), "value", None),
             )
 
-        def archive_callback(parent_task_id: str, _status: str) -> None:
+        def archive_cb(parent_task_id: str, _status: str) -> None:
             manager = agent.task_manager
             team_id = getattr(agent, "team_id", None)
             if not team_id or getattr(manager, "storage_settings", None) is None:
                 return
             repo = delegated_tasks(agent)
-            open_records = repo.list_open_for_parents(str(team_id), (parent_task_id,))
-            for record in open_records:
-                if record.status not in OPEN_DELEGATED_STATUSES:
-                    continue
-                subtask_info = manager.get_task_info(record.task_id)
-                subtask_state = getattr(subtask_info, "state", None) if subtask_info is not None else None
-                mapped = (
-                    _TERMINAL_TO_STATUS.get(subtask_state)
-                    if isinstance(subtask_state, ProgressState)
-                    else None
+            for record in repo.list_open_for_parents(str(team_id), (parent_task_id,)):
+                sub_info = manager.get_task_info(record.task_id)
+                sub_state = sub_info.state if sub_info is not None else None
+                closing = (
+                    _TERMINAL_TO_STATUS.get(sub_state, DELEGATED_CANCELLED)
+                    if isinstance(sub_state, ProgressState)
+                    else DELEGATED_CANCELLED
                 )
-                closing_status = mapped or DELEGATED_CANCELLED
-                failure = getattr(getattr(subtask_info, "task", None), "failure", None)
+                failure = getattr(getattr(sub_info, "task", None), "failure", None)
                 repo.mark_closed(
                     team_id=str(team_id),
                     task_id=record.task_id,
-                    status=closing_status,
+                    status=closing,
                     failure_category=getattr(getattr(failure, "category", None), "value", None),
                 )
 
-        setattr(callback, "_archive_callback", archive_callback)
-        agent._delegated_task_end_callback = callback
+        cached = (callback, archive_cb)
+        agent._delegated_task_end_callback = cached
+    callback, archive_cb = cached
     agent.task_manager.add_task_terminal_callback(callback)
-    archive_cb = getattr(callback, "_archive_callback", None)
-    if callable(archive_cb):
-        from storage.task_manager_ports import add_task_archive_callback
+    from storage.task_manager_ports import add_task_archive_callback
 
-        add_task_archive_callback(agent.task_manager, archive_cb)
+    add_task_archive_callback(agent.task_manager, archive_cb)
 
 
 @dataclass(frozen=True)
@@ -638,8 +634,6 @@ async def handle_delegated_task_claimed(
             msg_header=msg_header,
         )
         return
-    from custom_messages.enums import is_subtask_terminal_state
-
     if is_subtask_terminal_state(subtask.state) or await run(
         manager.is_execution_cancelled, claim.task_id
     ):
@@ -795,8 +789,6 @@ async def fail_after_worker_losses(
 
     manager = agent.task_manager
     run = manager.operations_runtime.run
-    from custom_messages.enums import is_subtask_terminal_state
-
     subtask = await run(manager.get_task_info, subtask_id)
     if subtask is None or is_subtask_terminal_state(subtask.state):
         return

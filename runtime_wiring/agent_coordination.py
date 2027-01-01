@@ -740,7 +740,7 @@ class _WorkerMediationAdapter:
         subtask_label: str,
         current_task_id: Optional[str] = None,
         note: Optional[str] = None,
-    ) -> tuple[Any, str]:
+    ) -> tuple[Any, str, Optional[str]]:
         from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
 
         optional_kwargs: dict[str, Any] = {}
@@ -878,7 +878,6 @@ class _SubtaskWatchdogRuntimeAdapter:
         *,
         task_id: str,
         after_action_report_sent: Optional[bool] = None,
-        partial: Optional[bool] = None,
     ) -> bool:
         from custom_agents.subtask_watchdog_runtime import (
             complete_local_task_finalization_after_dispatch,
@@ -887,8 +886,6 @@ class _SubtaskWatchdogRuntimeAdapter:
         optional_kwargs: dict[str, Any] = {}
         if after_action_report_sent is not None:
             optional_kwargs["after_action_report_sent"] = after_action_report_sent
-        if partial is not None:
-            optional_kwargs["partial"] = partial
         return await complete_local_task_finalization_after_dispatch(
             agent,
             task_id=task_id,

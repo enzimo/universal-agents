@@ -657,23 +657,16 @@ async def run_complete_task(
     *,
     post_write_event: str = "task_complete_post_write_error",
     custody_moved_event: str = "task_complete_custody_moved",
-    partial: bool = False,
 ) -> TerminalizationOutcome:
     """Call ``agent.task_manager.complete_task`` with post-save recovery and AAR batch return."""
-    import functools
-
     manager = agent.task_manager
     run_ops = manager.operations_runtime.run
     try:
-        batches = (
-            await run_ops(functools.partial(manager.complete_task, task_id, timestamp, partial=True))
-            if partial
-            else await run_ops(manager.complete_task, task_id, timestamp)
-        )
+        batches = await run_ops(manager.complete_task, task_id, timestamp)
         if not batches and not await run_ops(
-            functools.partial(saved_as_terminal, manager), task_id, ProgressState.COMPLETED
+            partial(saved_as_terminal, manager), task_id, ProgressState.COMPLETED
         ):
-            if await run_ops(functools.partial(_task_left_without_transition, manager), task_id):
+            if await run_ops(partial(_task_left_without_transition, manager), task_id):
                 _log_custody_moved(
                     agent,
                     task_id,

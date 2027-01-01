@@ -52,10 +52,11 @@ from custom_messages.contracts.worker_handback_v1 import (
     WorkerLeaseLossEvidenceV1,
     parse_handback_wire_reason,
 )
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, is_subtask_terminal_state
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.values import parse_timestamp
 from storage.protocol1_durable_types import DeliveryRefused
+from storage.task_runtime_state import is_task_finished_for_manager
 from id_generation import new_id
 from storage.agent_launch_repository import AgentLaunchRepository
 from storage.team_custody_fsm import SCHEDULE_OCCURRENCE_REQUESTER, STATE_HANDED_BACK
@@ -1050,34 +1051,19 @@ async def _process_handback(
         ops = getattr(agent.task_manager, "runtime_operations_coordinator", None)
         try_transition = getattr(ops, "try_transition_task_state", None)
         if callable(try_transition):
-            allowed_from = {
-                ProgressState.ACCEPTED,
-                ProgressState.IN_PROGRESS,
-                ProgressState.WAITING,
-                ProgressState.PAUSED,
-                ProgressState.PREPARING,
-                ProgressState.NOT_STARTED,
-                ProgressState.RETRYING,
-                ProgressState.UNDEFINED,
-            }
-            if not is_subtask:
-                allowed_from.add(ProgressState.PARTIAL)
+            from custom_agents.delegated_work_runtime import _OPEN_SUBTASK_STATES
+
+            allowed_from = set(_OPEN_SUBTASK_STATES) | (set() if is_subtask else {ProgressState.PARTIAL})
             transitioned = await run_tm_op(
                 agent.task_manager,
                 partial(
-                    try_transition,
-                    task_id,
-                    allowed_from=allowed_from,
-                    to_state=ProgressState.ACCEPTED,
+                    try_transition, task_id, allowed_from=allowed_from, to_state=ProgressState.ACCEPTED,
                     timestamp=datetime.now(timezone.utc).isoformat(),
-                    reason="Task handed back and requeued for redispatch.",
-                    source="worker_handback_runtime",
+                    reason="Task handed back and requeued for redispatch.", source="worker_handback_runtime",
                 ),
             )
             if not transitioned:
-                settled = await run_tm_op(
-                    agent.task_manager, partial(_settled_status, agent.task_manager), task_id
-                )
+                settled = await run_tm_op(agent.task_manager, partial(_settled_status, agent.task_manager), task_id)
                 if settled is not None:
                     await _settle(agent, repository, effective_handback, settled)
                     return
@@ -1102,11 +1088,8 @@ def _settled_status(task_manager: Any, task_id: str) -> str | None:
     if task_manager.is_execution_cancelled(task_id):
         return HANDBACK_STATUS_CLOSED_CANCELLED
     info = task_manager.get_task_info(task_id)
-    if info is not None:
-        from storage.task_runtime_state import is_task_finished_for_manager
-
-        if is_task_finished_for_manager(task_manager, task_id, info.state):
-            return HANDBACK_STATUS_CLOSED_FINISHED
+    if info is not None and is_task_finished_for_manager(task_manager, task_id, info.state):
+        return HANDBACK_STATUS_CLOSED_FINISHED
     return None
 
 
@@ -1332,8 +1315,6 @@ def _requeue_lead_subtask(agent: Any, from_worker_agent_id: str, task_id: str) -
     retried handback (its first attempt published but could not settle) must
     not turn that claim back into "queued", which lost its stops (2026-10-17).
     """
-
-    from custom_messages.enums import is_subtask_terminal_state
 
     task_manager = agent.task_manager
     if task_manager.get_parent_task_id(task_id) is None:
@@ -1684,8 +1665,6 @@ async def handle_protocol1_confirmation_timeout_handback(
     from custom_messages.records.task_results import TaskResultUpdate
     from storage.delegated_task_repository import DELEGATED_FAILED
 
-    from custom_messages.enums import is_subtask_terminal_state
-
     task_manager = agent.task_manager
     parent_task_id = await run_tm_op(task_manager, task_manager.get_parent_task_id, task_id)
     if not parent_task_id:
@@ -1695,22 +1674,13 @@ async def handle_protocol1_confirmation_timeout_handback(
         return "ignored"
 
     if already_requeued:
+        from custom_agents.delegated_work_runtime import _OPEN_SUBTASK_STATES
+
         transitioned = await run_tm_op(
             task_manager,
             partial(
                 task_manager.runtime_operations_coordinator.try_transition_task_state,
-                task_id,
-                allowed_from={
-                    ProgressState.ACCEPTED,
-                    ProgressState.IN_PROGRESS,
-                    ProgressState.WAITING,
-                    ProgressState.PAUSED,
-                    ProgressState.PREPARING,
-                    ProgressState.NOT_STARTED,
-                    ProgressState.RETRYING,
-                    ProgressState.UNDEFINED,
-                },
-                to_state=ProgressState.ACCEPTED,
+                task_id, allowed_from=set(_OPEN_SUBTASK_STATES), to_state=ProgressState.ACCEPTED,
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 reason="Delegated task timed out waiting for custody confirmation; requeued.",
                 source="worker_handback_runtime",

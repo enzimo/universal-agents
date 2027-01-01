@@ -603,13 +603,14 @@ def test_forward_subtask_passes_file_form_answer_and_artifacts_by_reference_and_
         resolve_forwarded_subtask_answer(fake_lead, subtask_label="T2.S1", current_task_id="root-1")
 
     # Forward S1 by reference with a short lead note.
-    fwd_answer, fwd_state = resolve_forwarded_subtask_answer(
+    fwd_answer, fwd_state, fwd_missing = resolve_forwarded_subtask_answer(
         fake_lead,
         subtask_label="S1",
         current_task_id="root-1",
         note="Here is the Q4 report from the analyst:",
     )
     assert fwd_state == "completed"
+    assert fwd_missing is None
     assert fwd_answer.forwarded_from_task_id == "sub-file-1"
     assert fwd_answer.forward_note == "Here is the Q4 report from the analyst:"
     assert fwd_answer.forwarded_text_file == large_blob

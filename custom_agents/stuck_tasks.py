@@ -576,25 +576,19 @@ class StuckTasks:
         agent_ids: set[str],
         found: dict[tuple[str, str], StuckFinding],
     ) -> None:
-        from storage.delegated_task_repository import (
-            OPEN_DELEGATED_STATUSES,
-            DelegatedTaskRepository,
-        )
+        from storage.delegated_task_repository import OPEN_DELEGATED_STATUSES, DelegatedTaskRepository
 
         threshold = timedelta(seconds=self.settings.handback_unclaimed_after_seconds)
         storage_settings = self.agent.task_manager.storage_settings
         repository = WorkerHandbackRepository(storage_settings)
-        finished_in_saved_work = {
-            record.task_id
-            for owner in owners
-            for record in owner.snapshot.tasks
-            if self._is_record_finished(owner.snapshot, record)
+        finished_saved = {
+            r.task_id for o in owners for r in o.snapshot.tasks if self._is_record_finished(o.snapshot, r)
         }
         delegated_repo: DelegatedTaskRepository | None = None
         for handback, updated in repository.list_redispatched(self.team_id, updated_before=now - threshold):
             task = handback.handed_back
-            if task.task_id in held or task.task_id in finished_in_saved_work:
-                continue  # an agent picked it up or it already finished
+            if task.task_id in held or task.task_id in finished_saved:
+                continue  # picked up or already finished
             if delegated_repo is None:
                 delegated_repo = DelegatedTaskRepository(storage_settings)
             delegated_row = delegated_repo.get(self.team_id, task.task_id)

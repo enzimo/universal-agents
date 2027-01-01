@@ -110,19 +110,13 @@ def _lineage_archive_id_for_task(manager: Any, task_id: str) -> Optional[str]:
     return None
 
 
-def _archive_status_matches_terminal(archived_status: Any, state: ProgressState) -> bool:
-    if archived_status == state:
-        return True
-    return state == ProgressState.COMPLETED and archived_status == ProgressState.PARTIAL
-
-
 def saved_as_terminal(manager: Any, task_id: str, state: ProgressState) -> bool:
     """Whether this agent's own records (or adopted archive lineage) show ``task_id`` in ``state``."""
     task_info = manager.get_task_info(task_id)
     if task_info is not None:
         return bool(task_info.state == state)
     archived = manager.get_task_from_db(task_id)
-    if archived is not None and _archive_status_matches_terminal(archived.get("status"), state):
+    if archived is not None and archived.get("status") == state:
         return True
     lineage_archive_id = _lineage_archive_id_for_task(manager, task_id)
     if lineage_archive_id:
@@ -130,7 +124,7 @@ def saved_as_terminal(manager: Any, task_id: str, state: ProgressState) -> bool:
         get_by_archive_id = getattr(repo, "get_archived_task_by_archive_id", None)
         if callable(get_by_archive_id):
             lineage_row = get_by_archive_id(lineage_archive_id)
-            if lineage_row is not None and _archive_status_matches_terminal(lineage_row.status, state):
+            if lineage_row is not None and lineage_row.status == state:
                 return True
     return False
 
@@ -413,13 +407,7 @@ class TaskManagerTerminalizationMixin:
         if not task_info:
             return
         self._finish_pending_child_terminalizations(task_id)
-        record = self.execution_state.terminalization_records.get(task_id)
-        archive_status: ProgressState | str = (
-            ProgressState.PARTIAL
-            if (record is not None and record.partial and status == ProgressState.COMPLETED)
-            else status
-        )
-        status_label = archive_status.value if isinstance(archive_status, ProgressState) else archive_status
+        status_label = status.value if isinstance(status, ProgressState) else status
         try:
             self.plan_coordinator._sync_plan_from_task(task_id, create=False)
         except Exception:
@@ -430,17 +418,9 @@ class TaskManagerTerminalizationMixin:
                 status_label,
                 exc_info=True,
             )
+        record = self.execution_state.terminalization_records.get(task_id)
         own_archive_id = self._build_archive_id(task_id)
         lineage_archive_id = record.archive_id if record is not None else None
-        archive_task = task_info.task
-        if archive_status == ProgressState.PARTIAL:
-            archive_task = task_info.task.model_copy(deep=True)
-            states = list(archive_task.task_state or [])
-            if states and states[-1][0] == ProgressState.COMPLETED:
-                states[-1] = (ProgressState.PARTIAL, states[-1][1])
-            elif not states or states[-1][0] != ProgressState.PARTIAL:
-                states.append((ProgressState.PARTIAL, datetime.now(timezone.utc).isoformat()))
-            archive_task.task_state = states
         try:
             existing_lineage_row = (
                 self.task_archive_repository.get_archived_task_by_archive_id(lineage_archive_id)
@@ -477,11 +457,11 @@ class TaskManagerTerminalizationMixin:
                     team_id=self.identity.team_id,
                     # The person recorded at admission (TaskInfo.owner_person_id).
                     owner_canonical_user_id=task_info.owner_person_id,
-                    task_json=json.dumps(archive_task.model_dump()),
-                    status=archive_status,
+                    task_json=json.dumps(task_info.task.model_dump()),
+                    status=status,
                 )
                 self.logger.info(
-                    "Task %s gracefully archived to database with status %s.", task_id, archive_status
+                    "Task %s gracefully archived to database with status %s.", task_id, status
                 )
         except RuntimeCustodyLost:
             raise
@@ -592,16 +572,14 @@ class TaskManagerTerminalizationMixin:
             entry_type = TaskHistoryType.TASK_EVENT
             importance = TaskHistoryImportance.HIGH
             details = {"reason": reason}
-        elif record.partial:
-            summary = "Task finished partially."
-            entry_type = TaskHistoryType.TASK_EVENT
-            importance = TaskHistoryImportance.HIGH
-            details = {"outcome": "partial"}
         else:
-            summary = "Task completed successfully."
+            from storage.task_runtime_state import partial_task_note
+
+            partial_note = partial_task_note(self, task_info.task)
+            summary = partial_note or "Task completed successfully."
             entry_type = TaskHistoryType.TASK_EVENT
             importance = TaskHistoryImportance.HIGH
-            details = None
+            details = {"outcome": "partial"} if partial_note else None
 
         history = list(getattr(task_info.task, "execution_history", None) or [])
         already_recorded = any(
@@ -646,16 +624,6 @@ class TaskManagerTerminalizationMixin:
                 created_at=record.timestamp,
                 activity_event_id=stable_event_id,
             )
-        elif record.partial:
-            self._emit_activity(
-                activity_type=TaskActivityType.COMPLETED,
-                stage=TaskActivityStage.COMPLETED,
-                task_id=record.task_id,
-                summary="Task finished partially.",
-                detail="Task execution finished partially.",
-                created_at=record.timestamp,
-                activity_event_id=stable_event_id,
-            )
         else:
             self._emit_activity(
                 activity_type=TaskActivityType.COMPLETED,
@@ -683,13 +651,9 @@ class TaskManagerTerminalizationMixin:
                 exc_info=True,
             )
         review_summary = (
-            "Linked task finished partially."
-            if record.partial
-            else (
-                "Linked task completed successfully."
-                if record.terminal_state == ProgressState.COMPLETED
-                else (record.reason or "")
-            )
+            "Linked task completed successfully."
+            if record.terminal_state == ProgressState.COMPLETED
+            else (record.reason or "")
         )
         self.objective_coordinator.review_objective_after_task_terminal(
             task_id,
@@ -1393,7 +1357,6 @@ class TaskManagerTerminalizationMixin:
         defer_archive_until_notified: bool = False,
         requester_notified: bool = False,
         turn_finalized: bool = False,
-        partial: bool = False,
     ) -> Optional[TerminalizationResult]:
         task_info = self.get_task_info(task_id)
         if not task_info:
@@ -1412,7 +1375,6 @@ class TaskManagerTerminalizationMixin:
         record = TaskTerminalizationRecord(
             task_id=task_id,
             terminal_state=to_state,
-            partial=bool(partial and to_state == ProgressState.COMPLETED),
             reason=reason,
             timestamp=timestamp,
             review_objective=review_objective,
@@ -1604,9 +1566,9 @@ class TaskManagerTerminalizationMixin:
         return result is not None
 
     def complete_task(
-        self, task_id: str, timestamp: str, *, partial: bool = False
+        self, task_id: str, timestamp: str
     ) -> List[AfterActionReportReviewBatchRecord]:
-        """Mark a task completed (or finished partially), run terminal effects, and archive it to DB.
+        """Mark a task completed, run terminal effects, and archive it to DB.
 
         Returns the task's after-action report batches whose review should now
         be scheduled (normally at most one: a task works for one person).
@@ -1614,10 +1576,9 @@ class TaskManagerTerminalizationMixin:
         result = self._transition_and_terminalize(
             task_id,
             to_state=ProgressState.COMPLETED,
-            reason="Task finished partially." if partial else "Task completed successfully.",
+            reason="Task completed successfully.",
             timestamp=timestamp,
             review_objective=True,
-            partial=partial,
         )
         if result is None:
             return []

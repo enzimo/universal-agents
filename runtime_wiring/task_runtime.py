@@ -275,7 +275,6 @@ class _TaskTerminalizationAdapter:
         *,
         post_write_event: str | None = None,
         custody_moved_event: str | None = None,
-        partial: bool | None = None,
     ) -> TerminalizationOutcome:
         from custom_agents import task_terminalization_runtime
 
@@ -284,8 +283,6 @@ class _TaskTerminalizationAdapter:
             kwargs["post_write_event"] = post_write_event
         if custody_moved_event is not None:
             kwargs["custody_moved_event"] = custody_moved_event
-        if partial is not None:
-            kwargs["partial"] = partial
         return await task_terminalization_runtime.run_complete_task(
             agent, task_id, timestamp, **kwargs
         )

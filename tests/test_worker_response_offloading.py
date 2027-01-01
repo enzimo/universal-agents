@@ -714,12 +714,13 @@ def test_handle_subtask_response_offloads_preserves_forward_subtask_after_purge_
     manifest_path.parent.rmdir()
     assert not manifest_path.exists()
 
-    forwarded_answer, resolved_state = resolve_forwarded_subtask_answer(
+    forwarded_answer, resolved_state, resolved_missing = resolve_forwarded_subtask_answer(
         lead,
         subtask_label="S1",
         current_task_id=parent_id,
     )
     assert resolved_state == "completed"
+    assert resolved_missing is None
     assert forwarded_answer.answer == full_worker_answer
     assert forwarded_answer.forwarded_from_task_id == subtask_id
 

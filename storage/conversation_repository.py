@@ -6176,7 +6176,7 @@ class _RelationalConversationRepository:
                     UPDATE conversation_task_links
                     SET task_status = {bind}, updated_at = {bind}
                     WHERE task_id = {bind}
-                      AND COALESCE(task_status, '') NOT IN ('completed', 'partial', 'failed', 'cancelled')
+                      AND COALESCE(task_status, '') NOT IN ('completed', 'failed', 'cancelled')
                     """,
                     (status, now_ts, tid),
                 )
@@ -6204,7 +6204,7 @@ class _RelationalConversationRepository:
                 FROM conversation_task_links
                 WHERE conversation_id = {bind}
                   AND turn_index > {bind}
-                  AND COALESCE(task_status, '') NOT IN ('completed', 'partial', 'failed', 'cancelled')
+                  AND COALESCE(task_status, '') NOT IN ('completed', 'failed', 'cancelled')
                 ORDER BY turn_index ASC
                 """,
                 (conversation_id, int(after_turn_index or 0)),
@@ -6262,7 +6262,7 @@ class _RelationalConversationRepository:
                     ).fetchone()
                     if custody_row is not None:
                         custody_state = str(custody_row[0] or "").strip().lower()
-                        if custody_state in {"completed", "partial", "failed", "cancelled", "abandoned"}:
+                        if custody_state in {"completed", "failed", "cancelled", "abandoned"}:
                             resolved[tid] = _normalize_terminal_turn_status(custody_state)
                             continue
                 # Treat a team-scoped cancellation marker as final only when no live holder
@@ -6317,7 +6317,7 @@ class _RelationalConversationRepository:
                     SET task_status = {bind}, updated_at = {bind}
                     WHERE conversation_id = {bind}
                       AND task_id = {bind}
-                      AND COALESCE(task_status, '') NOT IN ('completed', 'partial', 'failed', 'cancelled')
+                      AND COALESCE(task_status, '') NOT IN ('completed', 'failed', 'cancelled')
                     """,
                     (status, now_ts, conversation_id, tid),
                 )
@@ -6387,8 +6387,6 @@ def _normalize_terminal_turn_status(raw_status: Any) -> str:
         return "cancelled"
     if text in {"failed", "error"}:
         return "failed"
-    if text == "partial":
-        return "partial"
     return "completed"
 
 

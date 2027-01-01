@@ -311,7 +311,6 @@ class TaskTerminalizationRecord(SnapshotRecord):
 
     task_id: str
     terminal_state: ProgressState
-    partial: bool = False
     reason: Optional[str] = None
     timestamp: str = ""
     review_objective: bool = True

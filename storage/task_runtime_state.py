@@ -14,13 +14,10 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
-
-if TYPE_CHECKING:
-    from custom_messages.enums import ProgressState
+from typing import Any, Dict, List, Optional
 
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoverablePauseRecord, RecoveryTaskLink, RuntimeMailboxEventRecord, TaskRuntimeLeaseRecord, TaskStateProjectionRecord, TaskTerminalizationRecord, TurnActionBatchRecord, TurnActionOutboxRecord
-from custom_messages.enums import is_subtask_terminal_state
+from custom_messages.enums import ProgressState, is_subtask_terminal_state
 from storage.task_records import TaskInfo
 from custom_messages.contracts.task_v1 import TaskQuery
 
@@ -73,6 +70,19 @@ def is_task_finished_for_manager(
         state,
         is_terminal_state=manager.is_terminal_state,
     )
+
+
+def partial_task_note(task_manager: Any, task: Any) -> Optional[str]:
+    """Return 'Finished partially. ...' when ``task`` forwards a PARTIAL subtask, else None."""
+    sub_id = getattr(getattr(task, "answer", None), "forwarded_from_task_id", None)
+    if not sub_id or task_manager is None:
+        return None
+    get_info = getattr(task_manager, "get_task_info", None)
+    sub_info = get_info(sub_id) if callable(get_info) else None
+    if sub_info is None or getattr(sub_info, "state", None) != ProgressState.PARTIAL:
+        return None
+    missing = "; ".join(str(item).strip() for item in (getattr(task, "errors", None) or ()) if str(item).strip())
+    return f"Finished partially. Missing: {missing}" if missing else "Finished partially."
 
 
 

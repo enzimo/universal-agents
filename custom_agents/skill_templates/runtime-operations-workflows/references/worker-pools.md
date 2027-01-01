@@ -86,8 +86,8 @@ with what you have.
   `source`: temporary, lasting or default, and the operator `ceiling`), the
   controller's last decision, open problems and recent size changes.
 - `inspect_delegated_work(task_id="")`: the current request's delegated tasks:
-  waiting, running (on which worker), done, failed (and why), moves to other
-  workers.
+  waiting, running (on which worker), done, finished partially, failed (and why),
+  moves to other workers.
 - `set_worker_pool_limit(agent_type, max_workers, reason, for_minutes=0)`: set a
   type's pool size (or `agent_type="team"` for the team limit); `for_minutes`
   makes it temporary. Inside the operator ceilings only; administrators get a

@@ -1009,14 +1009,13 @@ def _build_outcome(
             note=forward_note,
         )
     if state is ProgressState.PARTIAL:
-        effective_missing = missing or getattr(task_answer, "forwarded_missing", None)
         return _partial_outcome(
             task,
             text,
             custody_token,
             effective_blob,
             effective_artifacts,
-            effective_missing,
+            missing,
             forwarded_from_task_id=forwarded_from,
             note=forward_note,
         )

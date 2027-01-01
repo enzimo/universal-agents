@@ -1575,7 +1575,7 @@ async def _execute_turn_action_record(
     if isinstance(action, TaskResponseAction) and action.forward_subtask and action.forward_subtask.strip():
         from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
 
-        fwd_answer, fwd_state = resolve_forwarded_subtask_answer(
+        fwd_answer, fwd_state, fwd_missing = resolve_forwarded_subtask_answer(
             self,
             subtask_label=action.forward_subtask.strip(),
             current_task_id=getattr(incoming_content, "task_id", None),
@@ -1587,11 +1587,9 @@ async def _execute_turn_action_record(
             "answer": fwd_answer,
             "task_state": [(prog_state, now_iso)],
         }
-        if prog_state is ProgressState.PARTIAL and getattr(fwd_answer, "forwarded_missing", None):
-            merged_errors = list(content.errors or [])
-            if fwd_answer.forwarded_missing not in merged_errors:
-                merged_errors.append(fwd_answer.forwarded_missing)
-            update_fields["errors"] = merged_errors
+        if prog_state is ProgressState.PARTIAL and fwd_missing:
+            # Put forwarded missing first so _partial_outcome reads it at task.errors[0].
+            update_fields["errors"] = [fwd_missing, *(e for e in (content.errors or []) if e != fwd_missing)]
         content = content.model_copy(update=update_fields)
         comms_message.msg_content = content
     if isinstance(action, TaskResponseAction):
@@ -1652,7 +1650,6 @@ async def _execute_turn_action_record(
     )
 
     local_finalization_task_id: Optional[str] = None
-    local_finalization_partial = False
     after_action_report_sent = False
     suppress_outbound_dispatch = False
     post_activation_guard_content = await self._suppress_post_activation_plan_bypass(
@@ -2012,10 +2009,6 @@ async def _execute_turn_action_record(
                         outgoing_task=content,
                     ):
                         local_finalization_task_id = incoming_content.task_id
-                        local_finalization_partial = bool(
-                            content.task_state
-                            and content.task_state[-1][0] == ProgressState.PARTIAL
-                        )
                         suppress_outbound_dispatch = (
                             await self.task_manager.operations_runtime.run(
                                 self.task_manager.plan_coordinator.is_isolated_recovery_task,
@@ -2474,7 +2467,6 @@ async def _execute_turn_action_record(
             self,
             task_id=local_finalization_task_id,
             after_action_report_sent=after_action_report_sent,
-            partial=local_finalization_partial,
         )
 
     await self.task_manager.operations_runtime.run(

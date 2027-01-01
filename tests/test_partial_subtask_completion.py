@@ -1192,11 +1192,11 @@ async def test_upgrade_recovery_partial_subtask_failure_continues_to_remaining_s
         await _transition_recovered_tasks(lead)
 
     # S1's parent history was STILL written despite S1's delegated_tasks failure,
-    # S2 closed completely, and the parent stayed WAITING so the next start retries S1.
+    # S2 closed completely, and the parent is queued immediately (never held back).
     assert delegated_tasks(lead).get("team_alpha", sub1_id).status == DELEGATED_RUNNING
     assert delegated_tasks(lead).get("team_alpha", sub2_id).status == DELEGATED_FINISHED_PARTIALLY
-    assert tm2.get_task_info(parent_id).state == ProgressState.WAITING
-    assert parent_id not in tm2.task_state.task_queue
+    assert tm2.get_task_info(parent_id).state == ProgressState.ACCEPTED
+    assert parent_id in tm2.task_state.task_queue
     thread_rows = {
         row.child_task_id: row.status
         for row in tm2.runtime_state_store.list_task_thread_delegations(
@@ -1215,22 +1215,14 @@ async def test_upgrade_recovery_partial_subtask_failure_continues_to_remaining_s
         for rec in caplog.records
     )
 
-    # Next start retries cleanly without duplicating history and wakes the parent.
+    # Archiving the parent closes the remaining open delegated_tasks row for S1.
     monkeypatch.setattr(
         runtime_recovery_module,
         "_close_open_delegated_row_for_upgrade",
         real_close_delegated,
     )
-    await _transition_recovered_tasks(lead)
+    tm2.complete_task(parent_id, now_iso)
     assert delegated_tasks(lead).get("team_alpha", sub1_id).status == DELEGATED_FINISHED_PARTIALLY
-    assert tm2.get_task_info(parent_id).state == ProgressState.ACCEPTED
-    assert parent_id in tm2.task_state.task_queue
-    sub1_partial_entries = [
-        entry.summary
-        for entry in tm2.get_task_history_entries(parent_id)
-        if sub1_id in entry.summary and "finished partially" in entry.summary
-    ]
-    assert len(sub1_partial_entries) == 1
 
 
 def test_is_task_finished_for_manager_requires_real_manager_attributes() -> None:
@@ -1650,8 +1642,13 @@ async def test_forward_partial_subtask_through_real_outbox_preserves_missing_and
         notify_context_after_turn=_notify_ctx,
     )
 
-    async def _complete_and_schedule(tid: str, ts: str, *, partial: bool = False) -> None:
-        await run_complete_task(lead, tid, ts, partial=partial)
+    complete_attempts = {"count": 0}
+
+    async def _complete_and_schedule(tid: str, ts: str) -> None:
+        complete_attempts["count"] += 1
+        if complete_attempts["count"] == 1:
+            raise RuntimeError("transient completion failure")
+        await run_complete_task(lead, tid, ts)
 
     lead._complete_task_and_schedule_aar_review = _complete_and_schedule
 
@@ -1661,6 +1658,16 @@ async def test_forward_partial_subtask_through_real_outbox_preserves_missing_and
     action = ModelTaskResponseAction(
         forward_subtask="S1", note="Sharing what completed."
     ).to_runtime_action()
+    with pytest.raises(RuntimeError, match="transient completion failure"):
+        await _execute_turn_action_record(
+            lead,
+            record_id=action_id,
+            action=action,
+            incoming_content=parent_task,
+            incoming_header=req_header,
+            incoming_meta=req_meta,
+        )
+    # Retry through the outbox post_publish_finalize branch after the first completion failed.
     await _execute_turn_action_record(
         lead,
         record_id=action_id,
@@ -1669,6 +1676,7 @@ async def test_forward_partial_subtask_through_real_outbox_preserves_missing_and
         incoming_header=req_header,
         incoming_meta=req_meta,
     )
+    assert complete_attempts["count"] == 2
 
     # Wire outcome preserves partial state and the actual missing text for both person and agent.
     assert len(sent_bodies) == 1
@@ -1679,24 +1687,191 @@ async def test_forward_partial_subtask_through_real_outbox_preserves_missing_and
     assert outcome["answer"]["forwarded_from_task_id"] == subtask_id
     assert outcome["answer"]["note"] == "Sharing what completed."
 
-    # Context notification, conversation turn (for person), and archive all record partial.
-    assert context_statuses == [ProgressState.PARTIAL.value]
+    # Context notification, conversation turn, and archive stay 'completed'; wording states partial.
+    assert context_statuses == [ProgressState.COMPLETED.value]
     if target_kind == "person":
         turn = conv_store.get_turn_by_task_id(parent_id)
         assert turn is not None
-        assert turn["task_status"] == ProgressState.PARTIAL.value
-        assert "Missing:" in str(turn.get("final_answer_text") or "")
+        assert turn["task_status"] == ProgressState.COMPLETED.value
+        assert "Finished partially. Missing:" in str(turn.get("final_answer_text") or "")
         assert missing_text in str(turn.get("final_answer_text") or "")
 
     archived = tm.get_task_from_db(parent_id)
     assert archived is not None
-    assert archived["status"] == ProgressState.PARTIAL.value
+    assert archived["status"] == ProgressState.COMPLETED.value
     archived_task = archived["main_task"]
-    assert archived_task.task_state[-1][0] == ProgressState.PARTIAL
-    assert missing_text in (archived_task.errors or [])
+    assert archived_task.task_state[-1][0] == ProgressState.COMPLETED
+    assert archived_task.errors and archived_task.errors[0] == missing_text
     summaries = [e.summary for e in (archived_task.execution_history or [])]
-    assert any("Task finished partially." in s for s in summaries)
+    assert any(f"Finished partially. Missing: {missing_text}" in s for s in summaries)
     assert not any("Task completed successfully." in s for s in summaries)
+
+
+@pytest.mark.asyncio
+async def test_finalized_partial_turn_stays_in_history_compacts_and_leaves_zero_open_tasks(
+    tmp_path: Path,
+) -> None:
+    """A finalized forwarded-partial turn keeps status 'completed', appears in history, compacts, and leaves open_task_count == 0."""
+
+    from custom_agents.context_engine.native_history import NativeHistoryProjector
+    from custom_agents.conversation_compaction.base import ConversationCompactionConfig
+    from custom_agents.conversation_compaction.heuristic_compactor import (
+        HeuristicSlidingWindowCompactor,
+    )
+    from custom_agents.conversation_runtime import finalize_conversation_turn
+    from custom_messages.contracts.task_v1 import TaskAnswer
+    from custom_messages.records.task_results import TaskResultUpdate
+
+    conv_id = "conv_partial_history_compaction"
+    db_path = tmp_path / "partial_history_compaction.db"
+    settings = _storage_settings(tmp_path, "partial_history_compaction.db")
+    conv_store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "conv_art_compaction",
+        storage_settings=settings,
+    )
+    tm = TaskManager(db_path=str(db_path), storage_settings=settings)
+    tm.set_owner_identity(
+        agent_id="lead_1",
+        agent_name="TeamArchitect",
+        team_id="team_alpha",
+        named_agent_type="TeamArchitect",
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conv_store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_alpha",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamArchitect",
+        requester_name="person_alice",
+        requester_id="person_alice",
+        root_task_id="k1",
+        subject_preview="Quarterly rollout",
+        owner_canonical_user_id="person_alice",
+    )
+    req_header = MessageHeader(
+        from_routing_path="/team/team_alpha/user/person_alice",
+        to_routing_path="/team/team_alpha/agent/lead_1",
+    )
+    req_meta = MessageMeta(
+        msg_correlation_id="corr_hist",
+        conversation_id=conv_id,
+        requester_type=RequesterType.USER_REQUESTER,
+    )
+    missing_detail = "Section 2: billing ledger unavailable."
+
+    for idx in range(1, 7):
+        tid = f"k{idx}"
+        task = Task(
+            task_id=tid,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=f"Request turn {idx} with enough detail to exercise history and compaction.",
+        )
+        tm.add_task(task=task, header=req_header, meta=req_meta, owner_person_id="person_alice")
+        conv_store.append_turn(
+            conversation_id=conv_id,
+            task_id=tid,
+            followup_to_task_id=None,
+            owner_agent_id="lead_1",
+            requester_name="person_alice",
+            requester_id="person_alice",
+            correlation_id=f"corr_{idx}",
+            problem_text=task.problem_statement,
+            task_status="in_progress",
+            owner_canonical_user_id="person_alice",
+        )
+        if idx == 2:
+            sub_id = "sub_k2"
+            tm.add_subtask(
+                tid,
+                Task(
+                    task_id=sub_id,
+                    parent_task_id=tid,
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="Gather sections 1 and 2",
+                ),
+                MessageHeader(
+                    from_routing_path="/team/team_alpha/agent/lead_1",
+                    to_routing_path="/team/team_alpha/agent/worker_1",
+                    to_agent_id="worker_1",
+                ),
+                MessageMeta(
+                    msg_correlation_id="corr_sub_k2",
+                    conversation_id=conv_id,
+                    requester_type=RequesterType.AGENT_REQUESTER,
+                    to_agent_name="ResearchAgent",
+                    to_named_agent_type="ResearchAgent",
+                ),
+            )
+            tm.update_main_task_state(sub_id, ProgressState.PARTIAL, now_iso)
+            tm.update_task_result(
+                tid,
+                TaskResultUpdate(
+                    answer=TaskAnswer(answer="ANSWER-2 section 1.", forwarded_from_task_id=sub_id),
+                    errors=[missing_detail],
+                ),
+            )
+        else:
+            tm.update_task_result(
+                tid,
+                TaskResultUpdate(answer=TaskAnswer(answer=f"ANSWER-{idx} complete details.")),
+            )
+        info = tm.get_task_info(tid)
+        assert info is not None
+        await finalize_conversation_turn(
+            conversation_store=conv_store,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=tm,
+            task_info=info,
+            task_status=ProgressState.COMPLETED.value,
+            logger=logging.getLogger("test_partial_history_compaction"),
+            agent_id="lead_1",
+            team_id="team_alpha",
+            named_agent_type="TeamArchitect",
+            agent=SimpleNamespace(is_team_lead=True, team_id="team_alpha", id="lead_1", name="TeamArchitect"),
+        )
+        tm.complete_task(tid, now_iso)
+
+    # Next turn's history contains ANSWER-2 with its partial wording and no unfinished turns.
+    projected = NativeHistoryProjector().project(store=conv_store, conversation_id=conv_id)
+    rendered = " ".join(
+        block.get("text", "")
+        for msg in projected.messages
+        for block in (msg.get("content") or [])
+        if isinstance(block, dict)
+    )
+    assert "ANSWER-2 section 1." in rendered
+    assert f"Finished partially. Missing: {missing_detail}" in rendered
+    assert "In-Progress Earlier Turns" not in rendered
+
+    # Repository snapshot reports zero open tasks and Dream sees all 6 turns including k2.
+    snapshot = conv_store._repository.get_thread_reference_snapshot(conv_id)
+    assert snapshot is not None
+    assert snapshot["open_task_count"] == 0
+    dream_candidates = conv_store.list_dream_consolidation_candidates(
+        team_id="team_alpha",
+        owner_canonical_user_id="person_alice",
+        limit=20,
+    )
+    dream_task_ids = {str(row.get("task_id") or "") for row in dream_candidates}
+    assert {"k1", "k2", "k3", "k4", "k5", "k6"}.issubset(dream_task_ids)
+
+    # Compaction runs past turn 2 without blocking on it.
+    compactor = HeuristicSlidingWindowCompactor(
+        config=ConversationCompactionConfig(
+            min_recent_turns=1,
+            target_recent_turns=1,
+            trigger_turn_count=3,
+            min_batch_turns=1,
+        )
+    )
+    result = compactor.compact_if_needed(store=conv_store, conversation_id=conv_id, force=True)
+    assert result.compacted is True
+    epoch = conv_store.get_latest_context_epoch(conv_id)
+    assert epoch is not None
+    assert int(epoch.get("through_turn_index") or 0) >= 5
 
 
 @pytest.mark.asyncio
@@ -2171,6 +2346,94 @@ async def test_cancel_delegated_task_respects_cas_failure_on_concurrently_finish
     assert tm.is_execution_cancelled(sub_id) is False
     assert bubbles == []
     assert stops == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_delegated_task_preserves_state_on_barrier_failure_and_cancels_not_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the cancellation barrier write fails, the subtask stays open so retry stops it; NOT_STARTED cancels cleanly."""
+
+    import json
+    import custom_tools.providers.worker_pools as wp
+
+    parent_id = "task_p_cancel_retry"
+    sub_id = "task_s_cancel_retry"
+    sub_ns_id = "task_s_cancel_not_started"
+    lead, tm, *_ = _build_lead_harness(
+        tmp_path, db_name="cancel_retry.db", parent_id=parent_id, subtask_id=sub_id
+    )
+    tm.add_subtask(
+        parent_id,
+        Task(
+            task_id=sub_ns_id,
+            parent_task_id=parent_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Not started yet",
+        ),
+        MessageHeader(
+            from_routing_path="/team/team_alpha/agent/lead_1",
+            to_routing_path="/team/team_alpha/agent/worker_2",
+            to_agent_id="worker_2",
+        ),
+        MessageMeta(
+            msg_correlation_id="corr_ns",
+            conversation_id="conv_partial_1",
+            requester_type=RequesterType.AGENT_REQUESTER,
+            to_agent_name="ResearchAgent",
+            to_named_agent_type="ResearchAgent",
+        ),
+    )
+    tm.update_main_task_state(sub_ns_id, ProgressState.NOT_STARTED, datetime.now(timezone.utc).isoformat())
+    assert tm.get_task_info(sub_ns_id).state == ProgressState.NOT_STARTED
+    lead.protocol1 = AgentProtocol1Collaborators()
+    lead.worker_pool_state = AgentWorkerPoolState()
+
+    orig_record_cancel = tm.record_execution_graph_cancelled
+    fail_once = {"remaining": 1}
+
+    def _flaky_barrier(*args: Any, **kwargs: Any) -> Any:
+        if fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return orig_record_cancel(*args, **kwargs)
+
+    tm.record_execution_graph_cancelled = _flaky_barrier  # type: ignore[method-assign]
+    stops: list[str] = []
+
+    async def _fake_stop(_agent: Any, *, subtask_info: Any, **_k: Any) -> bool:
+        stops.append(subtask_info.task.task_id)
+        return True
+
+    monkeypatch.setattr(wp, "_agent", lambda: lead)
+    monkeypatch.setattr(wp, "bound_task_id", lambda: parent_id)
+    monkeypatch.setattr("custom_agents.label_intent.resolve_target_reference", lambda _a, t, **_k: t)
+    monkeypatch.setattr("custom_agents.delegated_work_runtime.stop_delegated_task", _fake_stop)
+
+    cancel_fn = getattr(wp.cancel_delegated_task, "_tool_func", wp.cancel_delegated_task)
+
+    # First attempt fails writing the barrier: subtask stays IN_PROGRESS and no worker stop fires.
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        await cancel_fn(sub_id, "stop now")
+    assert tm.get_task_info(sub_id).state == ProgressState.IN_PROGRESS
+    assert tm.is_execution_cancelled(sub_id) is False
+    assert stops == []
+
+    # Second attempt succeeds: barrier written, state CANCELLED, worker stop sent.
+    res_retry = json.loads(await cancel_fn(sub_id, "stop now"))
+    assert res_retry["status"] == "cancelled"
+    assert res_retry.get("note") != "Already ended."
+    assert tm.get_task_info(sub_id).state == ProgressState.CANCELLED
+    assert tm.is_execution_cancelled(sub_id) is True
+    assert stops == [sub_id]
+
+    # NOT_STARTED subtask cancels cleanly rather than falsely returning 'Already ended.'.
+    res_ns = json.loads(await cancel_fn(sub_ns_id, "no longer needed"))
+    assert res_ns["status"] == "cancelled"
+    assert res_ns.get("note") != "Already ended."
+    assert tm.get_task_info(sub_ns_id).state == ProgressState.CANCELLED
+    assert tm.is_execution_cancelled(sub_ns_id) is True
+    assert stops == [sub_id, sub_ns_id]
 
 
 @pytest.mark.asyncio
@@ -2903,7 +3166,8 @@ async def test_postgres_upgrade_recovery_and_role_takeover_close_partial_subtask
         )
         assert [r.status for r in q_rows if r.question_id == sub1_id] == ["closed"]
 
-        # Fault-isolated upgrade cleanup keeps parent WAITING when sub1 fails, writes sub1 history, and retries cleanly.
+        # Fault-isolated upgrade cleanup queues parent immediately when sub1's row close fails;
+        # archiving the parent closes the remaining open delegated_tasks row on PostgreSQL too.
         lead.id = "lead_pg_2"
         lead.task_manager = tm2
         lead._delegated_task_repository = None
@@ -2917,7 +3181,8 @@ async def test_postgres_upgrade_recovery_and_role_takeover_close_partial_subtask
 
         monkeypatch.setattr(runtime_recovery_module, "_close_open_delegated_row_for_upgrade", _fail_sub1)
         await _transition_recovered_tasks(lead)
-        assert tm2.get_task_info(parent_id).state == ProgressState.WAITING
+        assert tm2.get_task_info(parent_id).state == ProgressState.ACCEPTED
+        assert parent_id in tm2.task_state.task_queue
         assert delegated_tasks(lead).get("team_pg_upg", sub1_id).status == DELEGATED_RUNNING
         assert delegated_tasks(lead).get("team_pg_upg", sub2_id).status == DELEGATED_FINISHED_PARTIALLY
         summaries = [e.summary for e in tm2.get_task_history_entries(parent_id)]
@@ -2925,10 +3190,8 @@ async def test_postgres_upgrade_recovery_and_role_takeover_close_partial_subtask
         assert any(sub2_id in s and "finished partially" in s for s in summaries)
 
         monkeypatch.setattr(runtime_recovery_module, "_close_open_delegated_row_for_upgrade", real_close_del)
-        await _transition_recovered_tasks(lead)
+        tm2.complete_task(parent_id, now_iso)
         assert delegated_tasks(lead).get("team_pg_upg", sub1_id).status == DELEGATED_FINISHED_PARTIALLY
-        assert tm2.get_task_info(parent_id).state == ProgressState.ACCEPTED
-        assert parent_id in tm2.task_state.task_queue
     finally:
         with connect_postgres(base_dsn) as conn:
             conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

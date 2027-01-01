@@ -182,7 +182,6 @@ class TaskTerminalizationPort(Protocol):
         *,
         post_write_event: str | None = None,
         custody_moved_event: str | None = None,
-        partial: bool | None = None,
     ) -> TerminalizationOutcome: ...
 
     async def run_fail_task(

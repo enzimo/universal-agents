@@ -1020,21 +1020,28 @@ def _finalize_conversation_turn_storage(
 
     is_terminal_status = task_status in {
         ProgressState.COMPLETED.value,
-        ProgressState.PARTIAL.value,
         ProgressState.FAILED.value,
         ProgressState.CANCELLED.value,
     }
     interrupted = task_status in {ProgressState.FAILED.value, ProgressState.CANCELLED.value}
     try:
+        from storage.task_runtime_state import partial_task_note
+
         final_answer_text = stringify_task_answer(task_info.task.answer)
-        if task_info.task.errors:
+        partial_note = (
+            partial_task_note(task_manager, task_info.task)
+            if task_status == ProgressState.COMPLETED.value
+            else None
+        )
+        if partial_note:
+            final_answer_text = f"{final_answer_text}\n\n{partial_note}".strip() if final_answer_text else partial_note
+        elif task_info.task.errors:
             error_text = stringify_task_errors(task_info.task.errors)
             if error_text:
-                heading = "Missing" if task_status == ProgressState.PARTIAL.value else "Errors"
                 final_answer_text = (
-                    f"{final_answer_text}\n\n{heading}:\n{error_text}".strip()
+                    f"{final_answer_text}\n\nErrors:\n{error_text}".strip()
                     if final_answer_text
-                    else f"{heading}:\n{error_text}"
+                    else f"Errors:\n{error_text}"
                 )
         artifact_manifest = extract_conversation_tool_artifacts(
             conversation_store=conversation_store,

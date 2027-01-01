@@ -1811,9 +1811,7 @@ async def _transition_recovered_tasks(
         # pending plan-step and isolated-recovery merges observe the pre-recovery
         # WAITING root state rather than waking the root ahead of remaining steps.
         await _finish_unarchived_terminal_tasks(agent, now_ts)
-    incomplete_upgrade_parent_ids = await _close_upgraded_partial_delegated_subtasks(
-        agent, scope=scope, now_ts=now_ts
-    )
+    await _close_upgraded_partial_delegated_subtasks(agent, scope=scope)
     for task_info in await agent.task_manager.operations_runtime.run(
         agent.task_manager.get_locally_executable_task_infos,
     ):
@@ -1990,8 +1988,7 @@ async def _transition_recovered_tasks(
             agent.task_manager.is_blocked_state, task_info.state
         ):
             if (
-                task_id in incomplete_upgrade_parent_ids
-                or has_pending_human_interaction(agent.task_manager, task_id)
+                has_pending_human_interaction(agent.task_manager, task_id)
                 or await agent.task_manager.operations_runtime.run(
                     agent.task_manager.has_pending_subtasks, task_id
                 )
@@ -2059,98 +2056,63 @@ async def _finish_unarchived_terminal_tasks(agent: Any, now_ts: str) -> None:
         )
 
 
-def _has_partial_subtask_history_entry(parent_info: Any, subtask_id: str) -> bool:
-    history = getattr(getattr(parent_info, "task", None), "execution_history", None) or ()
-    return any(
-        getattr(entry, "entry_type", None) == TaskHistoryType.SUBTASK_EVENT
-        and getattr(entry, "related_task_id", None) == subtask_id
-        and isinstance(getattr(entry, "details", None), Mapping)
-        and entry.details.get("outcome") == "partial"
-        for entry in history
-    )
-
-
 def _close_open_delegated_row_for_upgrade(
-    agent: Any,
-    *,
-    team_id: Optional[str],
-    storage_settings: Any,
-    subtask_id: str,
+    agent: Any, *, team_id: Optional[str], storage_settings: Any, subtask_id: str
 ) -> bool:
     from custom_agents.delegated_work_runtime import delegated_tasks
-    from storage.delegated_task_repository import (
-        DELEGATED_FINISHED_PARTIALLY,
-        OPEN_DELEGATED_STATUSES,
-    )
+    from storage.delegated_task_repository import DELEGATED_FINISHED_PARTIALLY, OPEN_DELEGATED_STATUSES
 
     if not team_id or storage_settings is None:
         return False
     repo = delegated_tasks(agent)
-    existing_row = repo.get(str(team_id), subtask_id)
-    if existing_row is None or existing_row.status not in OPEN_DELEGATED_STATUSES:
+    row = repo.get(str(team_id), subtask_id)
+    if row is None or row.status not in OPEN_DELEGATED_STATUSES:
         return False
-    repo.mark_closed(
-        team_id=str(team_id),
-        task_id=subtask_id,
-        status=DELEGATED_FINISHED_PARTIALLY,
-    )
+    repo.mark_closed(team_id=str(team_id), task_id=subtask_id, status=DELEGATED_FINISHED_PARTIALLY)
     return True
 
 
 def _ensure_partial_subtask_parent_history_for_upgrade(
-    manager: Any,
-    *,
-    parent_task_id: str,
-    subtask_id: str,
-    subtask_info: Any,
+    manager: Any, *, parent_task_id: str, subtask_id: str, subtask_info: Any
 ) -> bool:
     from custom_agents.task_state_transitions import bubble_partial_subtask_history
     from storage.task_runtime_state import is_task_finished_for_manager
 
     parent_info = manager.get_task_info(parent_task_id)
-    if parent_info is None:
+    if parent_info is None or is_task_finished_for_manager(manager, parent_task_id, parent_info.state):
         return False
-    if is_task_finished_for_manager(manager, parent_task_id, parent_info.state):
-        return False
-    if _has_partial_subtask_history_entry(parent_info, subtask_id):
+    history = getattr(getattr(parent_info, "task", None), "execution_history", None) or ()
+    if any(
+        getattr(e, "entry_type", None) == TaskHistoryType.SUBTASK_EVENT
+        and getattr(e, "related_task_id", None) == subtask_id
+        and isinstance(getattr(e, "details", None), Mapping)
+        and e.details.get("outcome") == "partial"
+        for e in history
+    ):
         return False
     bubble_partial_subtask_history(manager, parent_task_id, subtask_info)
     return True
 
 
 def _close_upgraded_partial_delegated_subtasks_on_lane(
-    agent: Any,
-    *,
-    scope: Optional[set[str]],
-    now_ts: str,
-) -> set[str]:
+    agent: Any, *, scope: Optional[set[str]]
+) -> None:
     """In-place upgrade step (0.10.x / earlier 0.11.x -> 0.11.x): close saved PARTIAL subtasks.
 
-    Before this fix, a delegated subtask that ended in ``ProgressState.PARTIAL``
-    left its ``delegated_tasks`` row ``running`` (or ``queued``) and no
-    ``finished partially`` entry in the parent's history. (Thread-delegation
-    rows for finished delegated subtasks are already closed atomically when
-    runtime state is restored.) Closing open ``delegated_tasks`` rows and
-    backfilling parent history here before waiting parents are re-queued keeps
-    ``inspect_delegated_work``, pruning, and parent history in sync across
-    in-place upgrades. Each step is isolated per subtask so a write failure in
-    one step does not skip the other, and any parent with an incomplete cleanup
-    stays waiting so the next start retries it.
+    Closes open ``delegated_tasks`` rows and backfills parent partial history
+    before waiting parents are re-queued. Each step is isolated per subtask so
+    a write failure never blocks the other step or holds the parent back (the
+    parent archive callback closes any remaining open row when the parent ends).
 
-    Upgrade step removal: remove once Universal Agents 0.13.0 ships (when
-    0.11.x is before the previous minor version).
+    Upgrade step removal: remove once Universal Agents 0.13.0 ships.
     """
-    del now_ts
     manager = agent.task_manager
-    subtask_map = dict(
-        getattr(getattr(manager, "task_state", None), "subtask_to_parent_map", {}) or {}
-    )
+    subtask_map = dict(getattr(getattr(manager, "task_state", None), "subtask_to_parent_map", {}) or {})
     if not subtask_map:
-        return set()
-    identity = getattr(manager, "identity", None)
-    team_id = getattr(agent, "team_id", None) or getattr(identity, "team_id", None)
+        return
+    team_id = getattr(agent, "team_id", None) or getattr(getattr(manager, "identity", None), "team_id", None)
     storage_settings = getattr(manager, "storage_settings", None)
-    incomplete_parents: set[str] = set()
+    agent_id = getattr(agent, "id", "-")
 
     for subtask_id, parent_task_id in sorted(subtask_map.items()):
         if scope is not None and subtask_id not in scope and parent_task_id not in scope:
@@ -2158,80 +2120,51 @@ def _close_upgraded_partial_delegated_subtasks_on_lane(
         subtask_info = manager.get_task_info(subtask_id)
         if subtask_info is None or subtask_info.state != ProgressState.PARTIAL:
             continue
-        closed_delegated_row = False
-        added_parent_history = False
+        closed_row = False
+        added_history = False
         try:
-            closed_delegated_row = _close_open_delegated_row_for_upgrade(
-                agent,
-                team_id=team_id,
-                storage_settings=storage_settings,
-                subtask_id=subtask_id,
+            closed_row = _close_open_delegated_row_for_upgrade(
+                agent, team_id=team_id, storage_settings=storage_settings, subtask_id=subtask_id
             )
         except Exception:
-            incomplete_parents.add(parent_task_id)
             agent.logger.exception(
                 "Upgrade step failed while closing pre-upgrade partial delegated_tasks row. "
                 "event=upgrade_close_partial_delegated_subtask_failed agent_id=%s "
                 "parent_task_id=%s subtask_id=%s step=delegated_tasks",
-                getattr(agent, "id", "-"),
-                parent_task_id,
-                subtask_id,
+                agent_id, parent_task_id, subtask_id,
             )
         try:
-            added_parent_history = _ensure_partial_subtask_parent_history_for_upgrade(
-                manager,
-                parent_task_id=parent_task_id,
-                subtask_id=subtask_id,
-                subtask_info=subtask_info,
+            added_history = _ensure_partial_subtask_parent_history_for_upgrade(
+                manager, parent_task_id=parent_task_id, subtask_id=subtask_id, subtask_info=subtask_info
             )
         except Exception:
-            incomplete_parents.add(parent_task_id)
             agent.logger.exception(
                 "Upgrade step failed while backfilling pre-upgrade partial parent history. "
                 "event=upgrade_close_partial_delegated_subtask_failed agent_id=%s "
                 "parent_task_id=%s subtask_id=%s step=parent_history",
-                getattr(agent, "id", "-"),
-                parent_task_id,
-                subtask_id,
+                agent_id, parent_task_id, subtask_id,
             )
-        if closed_delegated_row or added_parent_history:
+        if closed_row or added_history:
             agent.logger.info(
                 "Upgrade step closed pre-upgrade partial delegated subtask state during recovery. "
                 "event=upgrade_closed_partial_delegated_subtask agent_id=%s parent_task_id=%s "
                 "subtask_id=%s closed_delegated_row=%s added_parent_history=%s",
-                getattr(agent, "id", "-"),
-                parent_task_id,
-                subtask_id,
-                closed_delegated_row,
-                added_parent_history,
+                agent_id, parent_task_id, subtask_id, closed_row, added_history,
             )
-    return incomplete_parents
 
 
-async def _close_upgraded_partial_delegated_subtasks(
-    agent: Any,
-    *,
-    scope: Optional[set[str]],
-    now_ts: str,
-) -> set[str]:
+async def _close_upgraded_partial_delegated_subtasks(agent: Any, *, scope: Optional[set[str]]) -> None:
     """Run the 0.11.x in-place upgrade cleanup for saved PARTIAL delegated subtasks."""
     try:
-        incomplete = await agent.task_manager.operations_runtime.run(
-            partial(
-                _close_upgraded_partial_delegated_subtasks_on_lane,
-                agent,
-                scope=scope,
-                now_ts=now_ts,
-            )
+        await agent.task_manager.operations_runtime.run(
+            partial(_close_upgraded_partial_delegated_subtasks_on_lane, agent, scope=scope)
         )
-        return set(incomplete) if incomplete else set()
     except Exception:
         agent.logger.exception(
             "Upgrade step failed while closing pre-upgrade partial delegated subtask state. "
             "event=upgrade_close_partial_delegated_subtask_failed agent_id=%s",
             getattr(agent, "id", "-"),
         )
-        return set()
 
 
 async def _clear_stale_wait_answer_marks(

@@ -1388,6 +1388,18 @@ class _RelationalRuntimeStateRepository:
             raise
 
 
+    def _close_delegated_thread_rows_on_conn(
+        self, conn: Any, *, team_id: str, owner_agent_id: str, task_id: str, now_iso: str
+    ) -> None:
+        close_thread_delegation_on_conn(
+            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
+            child_task_id=task_id, now=now_iso,
+        )
+        close_thread_question_on_conn(
+            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
+            question_id=task_id, now=now_iso,
+        )
+
     def _close_terminal_snapshot_tasks_on_conn(
         self,
         conn: Any,
@@ -1397,16 +1409,12 @@ class _RelationalRuntimeStateRepository:
         records: dict[tuple[str, str], str],
         close_delegated_threads: bool = False,
     ) -> None:
-        """Close open WorkLedger entries (and on recovery/adoption, delegated thread rows) for terminal snapshot tasks."""
-
+        """Close open WorkLedger entries (and on recovery/adoption, pre-upgrade delegated thread rows)."""
+        # Upgrade step (0.10.x / earlier 0.11.x -> 0.11.x): close_delegated_threads cleans up
+        # open thread-delegation/question rows for transferred pre-upgrade PARTIAL subtasks.
+        # Removal: remove close_delegated_threads once Universal Agents 0.13.0 ships.
         delegated_subtask_ids = (
-            {
-                record_key
-                for section, record_key in records
-                if section == "subtask_to_parent_map"
-            }
-            if close_delegated_threads
-            else set()
+            {k for sec, k in records if sec == "subtask_to_parent_map"} if close_delegated_threads else set()
         )
         now_iso = datetime.now(timezone.utc).isoformat() if close_delegated_threads else ""
         terminal_by_state: dict[str, list[str]] = {}
@@ -1423,24 +1431,8 @@ class _RelationalRuntimeStateRepository:
                 and task_state is not None
                 and is_subtask_terminal_state(task_state)
             ):
-                # Ensure transferred pre-upgrade or adopted finished delegated subtasks
-                # close their thread-delegation and thread-question rows under the
-                # destination owner as well as on same-owner restores.
-                close_thread_delegation_on_conn(
-                    conn,
-                    self._dialect,
-                    team_id=team_id,
-                    owner_agent_id=owner_agent_id,
-                    child_task_id=record_key,
-                    now=now_iso,
-                )
-                close_thread_question_on_conn(
-                    conn,
-                    self._dialect,
-                    team_id=team_id,
-                    owner_agent_id=owner_agent_id,
-                    question_id=record_key,
-                    now=now_iso,
+                self._close_delegated_thread_rows_on_conn(
+                    conn, team_id=team_id, owner_agent_id=owner_agent_id, task_id=record_key, now_iso=now_iso
                 )
         for term_state, tids in terminal_by_state.items():
             close_work_ledger_tasks_on_conn(
@@ -1902,21 +1894,9 @@ class _RelationalRuntimeStateRepository:
             for section, record_id in existing.keys() - records.keys():
                 conn.execute(f"DELETE FROM active_task_runtime_records WHERE owner_agent_id = {bind} AND section = {bind} AND record_id = {bind}",
                              (owner_agent_id, section, record_id))
-            delegated_subtask_ids = {
-                record_id
-                for section, record_id in records
-                if section == "subtask_to_parent_map"
-            }
-        else:
-            delegated_subtask_ids = {
-                record_id
-                for section, record_id in existing
-                if section == "subtask_to_parent_map"
-            } | {
-                record_id
-                for section, record_id in records
-                if section == "subtask_to_parent_map"
-            }
+        delegated_subtask_ids = {k for sec, k in records if sec == "subtask_to_parent_map"}
+        if not replace_all:
+            delegated_subtask_ids |= {k for sec, k in existing if sec == "subtask_to_parent_map"}
         # Competing snapshot owners can admit the same roots in a different
         # model order. Acquire their request-row locks in the same task order
         # before custody checks choose the one holder, instead of deadlocking.
@@ -2022,24 +2002,10 @@ class _RelationalRuntimeStateRepository:
             and task.state != previous_state
             and is_subtask_terminal_state(task.state)
         ):
-            # Delegated subtask records finish in PARTIAL without adding PARTIAL
-            # to TERMINALIZED_TASK_STATES (local root tasks keep PARTIAL runnable).
-            now_iso = datetime.now(timezone.utc).isoformat()
-            close_thread_delegation_on_conn(
-                conn,
-                self._dialect,
-                team_id=team_id,
-                owner_agent_id=owner_agent_id,
-                child_task_id=task.task_id,
-                now=now_iso,
-            )
-            close_thread_question_on_conn(
-                conn,
-                self._dialect,
-                team_id=team_id,
-                owner_agent_id=owner_agent_id,
-                question_id=task.task_id,
-                now=now_iso,
+            # Delegated subtasks finish in PARTIAL without adding PARTIAL to TERMINALIZED_TASK_STATES.
+            self._close_delegated_thread_rows_on_conn(
+                conn, team_id=team_id, owner_agent_id=owner_agent_id,
+                task_id=task.task_id, now_iso=datetime.now(timezone.utc).isoformat(),
             )
 
     @staticmethod
