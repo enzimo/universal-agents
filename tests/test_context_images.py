@@ -1470,9 +1470,19 @@ def test_deep_nested_json_and_surrogates_through_real_strands_agent(tmp_path: Pa
         openapi_dumps(formatted)  # Must not raise UnicodeEncodeError
 
 
-@pytest.mark.parametrize("depth", [150, 300])
+@pytest.mark.parametrize(
+    ("case_id", "raw_text"),
+    [
+        ("nested_150", '{"loaded_into_model_context": true, "x": ' + ("[" * 150) + ("]" * 150) + "}"),
+        ("nested_300", '{"loaded_into_model_context": true, "x": ' + ("[" * 300) + ("]" * 300) + "}"),
+        (
+            "flat_compact",
+            '{"message":"Shot taken","loaded_into_model_context":true,"path":"/srv/a.png"}',
+        ),
+    ],
+)
 def test_non_local_tool_nested_json_stays_byte_identical_in_real_agent(
-    tmp_path: Path, depth: int, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, case_id: str, raw_text: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from strands import Agent
     from strands.types.tools import AgentTool
@@ -1481,7 +1491,6 @@ def test_non_local_tool_nested_json_stays_byte_identical_in_real_agent(
 
     wire_agent_ports()
     img = make_png_bytes(1024, 768)
-    raw_text = '{"loaded_into_model_context": true, "x": ' + ("[" * depth) + ("]" * depth) + "}"
 
     class _McpShotTool(AgentTool):
         tool_name = "mcp_shot"
@@ -1523,7 +1532,7 @@ def test_non_local_tool_nested_json_stays_byte_identical_in_real_agent(
     offloader = TaskAwareToolResultOffloader(
         config=ToolResultOffloaderConfig(max_tokens_per_call=9000, hygiene_enabled=True),
         model=model,
-        artifact_root=tmp_path / f"mcp_tr_{depth}",
+        artifact_root=tmp_path / f"mcp_tr_{case_id}",
     )
     mgr = FilteredToolResultConversationManager(
         config={"max_images_per_request": 4},
@@ -1555,7 +1564,7 @@ def test_non_local_tool_nested_json_stays_byte_identical_in_real_agent(
         assert "image" in tr["content"][1]
 
     # Even on load_local_media_for_model_context, an error during json.dumps leaves sibling text untouched.
-    if depth == 150:
+    if case_id == "nested_150":
         original_label = json.dumps({"loaded_into_model_context": True, "message": "Included.", "path": "a.png"}, indent=2, sort_keys=True)
         err_msgs: list[dict[str, Any]] = [
             {"role": "user", "content": [{"text": "go"}]},
