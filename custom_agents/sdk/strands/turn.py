@@ -316,7 +316,10 @@ async def _finalize_objective_work_invocation(
         # would drop the pause. The usage up to the pause is recorded above;
         # the work after the resume is not counted against the session budget:
         # each resumed call gets this turn's per-call limits again, and the
-        # tool-call cap is not checked after a resume. The boundary applies
+        # work-session step's tool-call cap is not enforced after a resume
+        # (its handler runs with cancel_callback=None, unlike ordinary turns
+        # whose cumulative tool-call limit still cancels and pauses a resumed
+        # call). The boundary applies
         # after the resume: missing skills stop the resumed turn before its
         # decision is carried out (LLMTurnExecutor.yield_for_missing_work_skills),
         # and the saved session status refuses the next plan step

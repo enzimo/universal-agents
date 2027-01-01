@@ -2361,6 +2361,46 @@ model messages even when another task replaced the facade's current model.
 Copied child history stays available as history, but does not count as the
 parent's own work notes or waits.
 
+Two runtime guardrails bound tool-loop waste and preserve work when a delegated
+worker hits its tool-call cap:
+
+- **Repeated-call guard (`custom_agents/repeated_call_guard.py`,
+  `runtime_settings/repeated_call_guard_contract.py`):** configured by
+  `agent.repeated_call_guard` (`off`, `observe` default, or `enforce`) in team
+  defaults or per-agent-type overrides. `observe` is the default so operators
+  can inspect structured logs (`event=repeated_call_guard_would_warn` on the
+  3rd identical call and `event=repeated_call_guard_would_refuse` on the 4th
+  and later, naming tool, repeat count, and task id without argument text)
+  before enabling refusals. The guard unwraps `call_tool` and `run_tool_script`
+  to judge the inner tool and exact arguments, and compares tool results'
+  `status` and `content` as returned with three exceptions: the call's own
+  `toolUseId`, Universal Agents' appended warning notices, and `shell`'s own
+  `Duration Seconds:` header line. In `enforce` mode, the 3rd identical call in
+  a row appends a warning and the 4th and later are refused in
+  `BeforeToolCallEvent` ahead of `AccessDecisionHook` (`+inf`), so a refused
+  repeat spends no one-time access grant and does no broker or access work. A
+  changed argument, changed result, wait call, or successful different call in
+  between resets the streak; `wait`, `long_wait`, `shared_work(action="wait")`,
+  the structured turn answer, and read-only status checks on running work are
+  never refused. Per-task state is bounded in memory (LRU of fixed-size
+  digests) and keyed by task id so concurrent tasks stay isolated.
+- **Delegated worker tool-limit handover (`custom_agents/worker_limit_handover.py`,
+  `custom_agents/runtime_guardrails.py`):** when a delegated worker crosses 90%
+  of `agent.max_tool_calls_per_task`, `RuntimeGuardrailsPlugin` appends a brief
+  request to include a `Found:` / `Done:` / `Left:` handover in the same
+  assistant message as its next tool call (not alone, so Strands does not force
+  a structured turn answer immediately). `WorkerHandoverCollector` tracks
+  completed tool calls across live interrupt pauses so budget warnings stay
+  accurate for parallel batches and resumed turns, and captures streamed
+  post-warning text starting at the earliest `Found` / `Done` / `Left` label
+  (preserving it if a later tool call cancels the run). Fresh and resumed
+  ordinary turns share `LLMTurnExecutor.handle_tool_call_limit_exceeded`: if
+  the worker wrote no structured handover, `resolve_worker_limit_handover`
+  builds a concise summary from saved `turn_work_notes`, redacts secrets before
+  length trimming, and attaches the handover within Protocol 1's existing
+  2,000-character `outcome.detail` (or failure message when policy disallows
+  pausing), with no message contract change.
+
 As a backstop, one task may send something out and wait for it at most five
 times (`MAX_WAITS_PER_TASK` in `ua_kernel/task_wait_limit.py`): a
 delegation, an escalation, a question or a credential form. A turn that would
@@ -5675,8 +5715,12 @@ session's limit or with a required skill not yet activated
 (`event=objective_work_boundary_after_pause`). The session records the usage
 up to the pause. The work after the resume is not counted against the
 session budget: each resumed call gets the turn's per-call turn and token
-allowance again, and the step's tool-call cap is not checked after a resume;
-counting resumed work and checking its limits is a follow-up. A required
+allowance again, and the Objective work-session step's tool-call cap is not
+enforced after a resume (its limit handler runs with `cancel_callback=None`,
+unlike ordinary turns whose cumulative `agent.max_tool_calls_per_task` limit
+still cancels and pauses a resumed call via
+`LLMTurnExecutor.handle_tool_call_limit_exceeded`); counting resumed work and
+checking session limits is a follow-up. A required
 skill that is still missing stops the resumed turn before its decision is
 carried out, as it stops a fresh turn
 (`LLMTurnExecutor.yield_for_missing_work_skills`,

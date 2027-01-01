@@ -71,12 +71,14 @@ _DEFAULT_SENSITIVE_RULES = SensitiveContentRules()
 
 # Recognize structured handover labels without matching casual prose like "I found X" or "Not found: ...".
 _FOUND_LABEL_RE = re.compile(
-    r"(?im)(?:^[ \t]*#{1,6}[ \t]+(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:?[ \t]*$)"
-    r"|(?:(?:^[ \t]*(?:[-*•][ \t]+)?|[.;|][ \t]+)(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:)"
+    r"(?im)(?:^[ \t]*(?P<heading>#{1,6}[ \t]+(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:?[ \t]*)$)"
+    r"|(?:^[ \t]*(?P<line>(?:[-*•][ \t]+)?(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:))"
+    r"|(?:[.;|][ \t]+(?P<sep>(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:))"
 )
 _DONE_OR_LEFT_LABEL_RE = re.compile(
-    r"(?im)(?:^[ \t]*#{1,6}[ \t]+(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:?[ \t]*$)"
-    r"|(?:(?:^[ \t]*(?:[-*•][ \t]+)?|[.;|][ \t]+)(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:)"
+    r"(?im)(?:^[ \t]*(?P<heading>#{1,6}[ \t]+(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:?[ \t]*)$)"
+    r"|(?:^[ \t]*(?P<line>(?:[-*•][ \t]+)?(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:))"
+    r"|(?:[.;|][ \t]+(?P<sep>(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:))"
 )
 
 
@@ -86,13 +88,38 @@ def build_worker_budget_handover_instruction() -> str:
     return WORKER_HANDOVER_INSTRUCTION
 
 
-def is_structured_handover(text: str) -> bool:
-    """Return True when ``text`` contains a ``Found`` label plus at least ``Done`` or ``Left``."""
+def _label_match_start(match: re.Match[str]) -> int:
+    for group_name in ("heading", "line", "sep"):
+        start = match.start(group_name)
+        if start >= 0:
+            return start
+    return match.start()
+
+
+def extract_structured_handover(text: str) -> Optional[str]:
+    """Return the handover starting at the earliest ``Found``/``Done``/``Left`` label, or ``None``.
+
+    Slicing at the first label ensures a long preamble before ``Found:`` / ``Done:`` / ``Left:``
+    cannot push the handover itself past the 1,500-character truncation limit.
+    """
 
     cleaned = str(text or "").strip()
     if not cleaned:
-        return False
-    return bool(_FOUND_LABEL_RE.search(cleaned) and _DONE_OR_LEFT_LABEL_RE.search(cleaned))
+        return None
+    found_match = _FOUND_LABEL_RE.search(cleaned)
+    if found_match is None:
+        return None
+    done_or_left_match = _DONE_OR_LEFT_LABEL_RE.search(cleaned)
+    if done_or_left_match is None:
+        return None
+    start = min(_label_match_start(found_match), _label_match_start(done_or_left_match))
+    return cleaned[start:].strip() or None
+
+
+def is_structured_handover(text: str) -> bool:
+    """Return True when ``text`` contains a ``Found`` label plus at least ``Done`` or ``Left``."""
+
+    return extract_structured_handover(text) is not None
 
 
 def _extract_assistant_message_text(message: Mapping[str, Any]) -> str:
@@ -122,6 +149,7 @@ class WorkerHandoverCollector:
         self._current_chars = 0
         self._latest_handover: Optional[str] = None
         self._latest_post_warning_text: Optional[str] = None
+        self._completed_tool_keys: set[str] = set()
         self._tool_call_limit_handler = tool_call_limit_handler
 
     @property
@@ -131,10 +159,16 @@ class WorkerHandoverCollector:
 
     @property
     def observed_tool_calls(self) -> int:
-        handler = self._tool_call_limit_handler
-        if handler is None:
-            return 0
-        return len(handler.tool_sequence)
+        with self._lock:
+            return len(self._completed_tool_keys)
+
+    def record_finished_tool_call(self, tool_key: str) -> int:
+        """Record one completed tool call key across interrupt pauses and return the total."""
+
+        with self._lock:
+            if tool_key:
+                self._completed_tool_keys.add(tool_key)
+            return len(self._completed_tool_keys)
 
     def mark_handover_requested(self) -> None:
         """Enable handover capture once the 90% tool-call budget warning fires."""
@@ -158,6 +192,10 @@ class WorkerHandoverCollector:
                 return
             limit_tripped = (
                 self._tool_call_limit_handler is not None
+                and (
+                    self._tool_call_limit_handler.cancel_callback is not None
+                    or self._tool_call_limit_handler.raise_on_exceeded
+                )
                 and self._tool_call_limit_handler.limit_error is not None
             )
             if limit_tripped:
@@ -194,8 +232,9 @@ class WorkerHandoverCollector:
         if not cleaned:
             return
         self._latest_post_warning_text = cleaned
-        if is_structured_handover(cleaned):
-            self._latest_handover = cleaned
+        handover = extract_structured_handover(cleaned)
+        if handover is not None:
+            self._latest_handover = handover
 
     def snapshot(self) -> tuple[Optional[str], Optional[str]]:
         """Return ``(latest_labeled_handover, latest_stray_text)`` including uncommitted stream text."""
@@ -206,8 +245,9 @@ class WorkerHandoverCollector:
             pending = "".join(self._current_chunks).strip()
             if pending:
                 stray = pending
-                if is_structured_handover(pending):
-                    handover = pending
+                pending_handover = extract_structured_handover(pending)
+                if pending_handover is not None:
+                    handover = pending_handover
             return handover, stray
 
 
@@ -245,13 +285,17 @@ def find_worker_handover_collector(callback_handler: Any) -> Optional[WorkerHand
 def resolve_budget_observed_count(
     observed: int,
     invocation_state: Optional[Mapping[str, Any]],
+    *,
+    tool_key: Optional[str] = None,
 ) -> int:
-    """Keep the budget warning count in sync with cumulative tool calls across interrupt pauses."""
+    """Keep the budget warning count in sync with completed tool calls across interrupt pauses."""
 
     if not isinstance(invocation_state, Mapping):
         return observed
     collector = invocation_state.get(WORKER_HANDOVER_COLLECTOR_KEY)
     if isinstance(collector, WorkerHandoverCollector):
+        if tool_key:
+            return max(observed, collector.record_finished_tool_call(tool_key))
         return max(observed, collector.observed_tool_calls)
     return observed
 
@@ -506,6 +550,7 @@ __all__ = [
     "apply_worker_handover_to_budget_warning",
     "build_paused_subtask_answer",
     "build_worker_budget_handover_instruction",
+    "extract_structured_handover",
     "find_tool_call_limit_handler",
     "find_worker_handover_collector",
     "is_structured_handover",

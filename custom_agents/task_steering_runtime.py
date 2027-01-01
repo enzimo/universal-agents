@@ -106,7 +106,10 @@ from ua_kernel.provider_errors import (
     ProviderTimeoutError,
     classify_provider_error,
 )
-from access_catalog.tool_call_limits import ToolCallLimitExceeded
+from access_catalog.tool_call_limits import (
+    ToolCallLimitCallbackHandler,
+    ToolCallLimitExceeded,
+)
 from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls, call_paused
 from custom_agents.sdk.strands.turn import late_guidance_instruction
 from custom_agents.sdk.strands.turn_tool_stop import (
@@ -1100,6 +1103,23 @@ def _as_provider_timeout(error: Exception) -> Exception:
     return timeout
 
 
+def _tool_call_limit_cancelled_call(
+    limit_handler: Optional[ToolCallLimitCallbackHandler],
+) -> bool:
+    """Return True only when ``limit_handler`` exceeded its cap AND had a cancel callback to abort the call.
+
+    Objective work sessions intentionally configure ``cancel_callback=None`` so a resumed
+    step is allowed to finish its answer and still reach ``yield_for_missing_work_skills``
+    or ``decode_result`` instead of discarding completed work.
+    """
+
+    return (
+        limit_handler is not None
+        and limit_handler.cancel_callback is not None
+        and limit_handler.limit_error is not None
+    )
+
+
 async def _call_until_guidance_read(
     agent: Any, session: StrandsInterruptedTurnSession, prompt: Any, tool_stop: ToolStopHandle
 ) -> Any:
@@ -1136,19 +1156,19 @@ async def _call_until_guidance_read(
             )
             if call_paused(result):
                 return result
-            if limit_handler is not None and limit_handler.limit_error is not None:
-                return result
             hold_outcome = await wait_for_steering_hold_before_commit(
                 agent,
                 session.task_id,
                 poll_stop=tool_stop.is_requested,
             )
-            if hold_outcome == "stopped":
-                # C29: Treat registry 'stopped' as authoritative so a concurrent task.stop
-                # never lets the resumed turn commit its pre-stop decision.
+            if hold_outcome == "stopped" or tool_stop.is_requested():
+                # C29: Treat registry 'stopped' or an active tool stop as authoritative so a
+                # concurrent task.stop never lets the resumed turn commit or pause on stale work.
                 raise asyncio.CancelledError(
                     f"Task {session.task_id} stopped while held for steering."
                 )
+            if _tool_call_limit_cancelled_call(limit_handler):
+                return result
             guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
             if not guidance:
                 return result
@@ -1177,20 +1197,35 @@ async def _run_resumed_turn(
     decision_tool_name = getattr(session.invoke_kwargs.get("structured_output_model"), "__name__", "")
     limit_handler = find_tool_call_limit_handler(session.callback_handler)
     handover_collector = find_worker_handover_collector(session.callback_handler)
-    try:
-        result = await _call_until_guidance_read(agent, session, response_blocks, tool_stop)
-    except ToolCallLimitExceeded as exc:
+    partial_finalization_requested = bool(
+        session.start_notes is not None
+        and session.start_notes.partial_tool_call_limit is not None
+    )
+
+    async def _handle_limit_exceeded(limit_error: ToolCallLimitExceeded) -> Any:
+        if tool_stop.is_requested():
+            raise asyncio.CancelledError(
+                f"Task {task_id} stopped before handling tool-call limit."
+            )
         paused_or_query = await agent.turn_executor.handle_tool_call_limit_exceeded(
             msg_content=session.msg_content,
             msg_header=session.msg_header,
             msg_meta=session.msg_meta,
             active_task_id=task_id,
-            limit_error=exc,
+            limit_error=limit_error,
             strands_agent=session.strands_agent,
             decision_tool_name=decision_tool_name,
+            partial_finalization_requested=partial_finalization_requested,
             handover_collector=handover_collector,
         )
+        if session.start_notes is not None:
+            await agent.turn_executor._release_start_notes(session.start_notes, task_id)
         return await _finish_resumed_turn(agent, session, steering, task_info, paused_or_query)
+
+    try:
+        result = await _call_until_guidance_read(agent, session, response_blocks, tool_stop)
+    except ToolCallLimitExceeded as exc:
+        return await _handle_limit_exceeded(exc)
     result = agent.turn_executor._apply_agent_result_transformer(
         session.msg_content, result
     )
@@ -1206,18 +1241,9 @@ async def _run_resumed_turn(
             full_prompt=session.full_prompt,
             start_notes=session.start_notes,
         )
-    if limit_handler is not None and limit_handler.limit_error is not None:
-        paused_or_query = await agent.turn_executor.handle_tool_call_limit_exceeded(
-            msg_content=session.msg_content,
-            msg_header=session.msg_header,
-            msg_meta=session.msg_meta,
-            active_task_id=task_id,
-            limit_error=limit_handler.limit_error,
-            strands_agent=session.strands_agent,
-            decision_tool_name=decision_tool_name,
-            handover_collector=handover_collector,
-        )
-        return await _finish_resumed_turn(agent, session, steering, task_info, paused_or_query)
+    if _tool_call_limit_cancelled_call(limit_handler):
+        assert limit_handler is not None and limit_handler.limit_error is not None
+        return await _handle_limit_exceeded(limit_handler.limit_error)
     # A fresh turn whose call paused left the work session's required-skill
     # check to this turn (sdk.strands.turn._finalize_objective_work_invocation).
     work_yield = await agent.turn_executor.yield_for_missing_work_skills(

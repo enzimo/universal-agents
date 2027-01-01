@@ -354,7 +354,11 @@ class RuntimeGuardrailsPlugin:
             resolve_budget_observed_count,
         )
 
-        observed = resolve_budget_observed_count(observed, event.invocation_state)
+        observed = resolve_budget_observed_count(
+            observed,
+            event.invocation_state,
+            tool_key=tool_key,
+        )
         request_state[self._TOOL_CALL_COUNT_KEY] = observed
         ratio = observed / max_tool_calls
         level = _budget_pressure_level(ratio)

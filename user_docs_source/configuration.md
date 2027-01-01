@@ -2635,8 +2635,10 @@ decision or a setup step. Such a step keeps its pause even when the session
 reaches its limit or a required skill is not yet activated. The session
 records the usage up to the pause. The work after the person answers is not
 counted against the session budget yet: each resumed model call gets the
-step's per-call turn and token allowance again, and the step's tool-call
-limit is not checked after a resume. A step that pauses at the limit, once or
+step's per-call turn and token allowance again, and the Objective work-session
+step's tool-call limit is not enforced after a resume (unlike ordinary turns,
+which still pause when they reach `agent.max_tool_calls_per_task` after a
+resume). A step that pauses at the limit, once or
 several times, can therefore do more work than the budget allows; counting
 that work is planned. A required skill that is still missing stops the step
 when the person has answered, before its result is used, and the session ends
@@ -2678,7 +2680,13 @@ profile, but it cannot apply wider bounds without the same exact user acceptance
 flow.
 
 `agent.max_tool_calls_per_task` defaults to `150` cumulative calls across one
-ordinary task-processing invocation. It is not a per-turn allowance.
+ordinary task-processing invocation (including across live approval or wait
+resumes). It is not a per-turn allowance. When a delegated worker crosses 90%
+of this budget, the runtime asks it to include a brief `Found:` / `Done:` /
+`Left:` handover in the same message as its next tool call. If the worker hits
+the limit, the team lead receives that redacted handover (or, if the worker
+wrote none, a redacted summary of its saved work notes) inside the paused
+result within the existing 2,000-character detail limit.
 An accepted Objective work profile is separate: its `tool_calls` total is the
 authoritative session limit, while `checkpoint_reserve_tool_calls` holds at most
 five attempts for the checkpoint-only `record_objective_work_checkpoint` pass.
