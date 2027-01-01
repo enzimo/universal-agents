@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Iterator, Optional, TypeVar
 
-from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
+from strands.hooks import BeforeInvocationEvent, BeforeModelCallEvent, HookProvider, HookRegistry
 
 from access_control.person_settings import PersonSettings
 from access_control.task_identity import resolve_task_identity
@@ -732,6 +732,13 @@ def turn_context_window(agent: Any) -> int | None:
     return bundle.context_window_tokens if bundle is not None else None
 
 
+def turn_model(agent: Any) -> Any:
+    """The model the bound turn uses: the person's own model when active, else the team's."""
+
+    bundle = active_bundle(agent)
+    return bundle.model if bundle is not None else agent.strands_runtime.strands_model
+
+
 def turn_settings_with_person_model(agent: Any, settings: _Settings) -> _Settings:
     """The turn settings, showing the person's model while it is active (module docstring)."""
 
@@ -839,9 +846,11 @@ class PersonModelHook(HookProvider):
         self._agent = agent
 
     def register_hooks(self, registry: HookRegistry, **_kwargs: Any) -> None:
+        # Apply on BeforeInvocationEvent too so Strands' call-1 _estimate_input_tokens uses the person's model.
+        registry.add_callback(BeforeInvocationEvent, self._apply_turn_model, order=PERSON_MODEL_HOOK_ORDER)
         registry.add_callback(BeforeModelCallEvent, self._before_model_call, order=PERSON_MODEL_HOOK_ORDER)
 
-    def _before_model_call(self, event: BeforeModelCallEvent) -> None:
+    def _apply_turn_model(self, event: BeforeInvocationEvent | BeforeModelCallEvent) -> None:
         from custom_agents._ports import TURN_CONTEXT_PORT
 
         work = TURN_CONTEXT_PORT.require().current_task_work()
@@ -852,6 +861,9 @@ class PersonModelHook(HookProvider):
             if current is None or current.person_id != person:
                 work.person_model = bundle_for_person(self._agent, person)
         apply_model(self._agent, event.agent)
+
+    def _before_model_call(self, event: BeforeModelCallEvent) -> None:
+        self._apply_turn_model(event)
 
 
 __all__ = [
@@ -881,5 +893,6 @@ __all__ = [
     "summary_model_for",
     "team_system1_allowed",
     "turn_context_window",
+    "turn_model",
     "turn_settings_with_person_model",
 ]

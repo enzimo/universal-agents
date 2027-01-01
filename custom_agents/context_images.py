@@ -55,6 +55,9 @@ BINARY_DOCUMENT_ESTIMATE_TOKENS = 1_600
 
 _TEXT_DOCUMENT_FORMATS = frozenset({"txt", "md", "csv", "html"})
 _KNOWN_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_LOCAL_MEDIA_TOOL_NAME = "load_local_media_for_model_context"
+_MAX_PATH_CHARS, _MAX_FILENAME_CHARS, _MAX_ID_CHARS = 512, 255, 128
+_OMITTED_SIBLING_MESSAGE = "The image from this tool result was omitted to stay within the active image limit."
 _OPENAI_MODEL_ID_RE = re.compile(r"(?:^|[/:.])(?:gpt-|chatgpt|o[1-9](?:$|[-.])|grok|openai|xai)")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _SINGLE_VENDOR_CLASS_TO_FAMILY = {"AnthropicModel": "anthropic", "GeminiModel": "gemini"}
@@ -269,8 +272,19 @@ def rebind_media_token_counting(model: Any) -> Any:
     return model
 
 
-def _clean_text(value: Any) -> str:
+def _raw_nonblank(value: Any) -> str:
     return _CONTROL_CHARS_RE.sub("", value).strip() if isinstance(value, str) else ""
+
+
+def _clean_text(value: Any, *, max_chars: Optional[int] = None) -> str:
+    cleaned = _raw_nonblank(value)
+    if not cleaned or (max_chars is not None and len(cleaned) > max_chars):
+        return ""
+    try:
+        cleaned.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    return cleaned
 
 
 def _tool_uses_by_id(messages: Sequence[Mapping[str, Any]]) -> dict[str, tuple[str, Mapping[str, Any]]]:
@@ -279,10 +293,25 @@ def _tool_uses_by_id(messages: Sequence[Mapping[str, Any]]) -> dict[str, tuple[s
         for block in (message.get("content") if isinstance(message, Mapping) else None) or ():
             tu = block.get("toolUse") if isinstance(block, Mapping) else None
             if isinstance(tu, Mapping) and (tid := _clean_text(tu.get("toolUseId"))):
-                unwrapped = unwrap_tool_use(tu)
-                inputs = unwrapped.inputs if isinstance(unwrapped.inputs, Mapping) else {}
-                found[tid] = (_clean_text(unwrapped.name or tu.get("name")), inputs)
+                try:
+                    unwrapped = unwrap_tool_use(tu)
+                    name = _clean_text(unwrapped.name or tu.get("name"), max_chars=_MAX_ID_CHARS)
+                    inputs = unwrapped.inputs if isinstance(unwrapped.inputs, Mapping) else {}
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Skipping malformed toolUse during image replacement: %s", exc)
+                    name, inputs = _clean_text(tu.get("name"), max_chars=_MAX_ID_CHARS), {}
+                found[tid] = (name, inputs)
     return found
+
+
+def _generic_image_replacement_text(image_block: Mapping[str, Any], tool_name: str) -> str:
+    fmt = _clean_text(image_block.get("format"), max_chars=32) or "image"
+    source = _clean_text(tool_name, max_chars=_MAX_ID_CHARS) or "the tool"
+    return (
+        "This image is no longer included in the conversation. "
+        f"Earlier {fmt} image from {source} omitted to stay within the active image limit. "
+        f"Re-run {source} if you need to view it again."
+    )
 
 
 def _image_replacement_text(
@@ -290,46 +319,81 @@ def _image_replacement_text(
     image_block: Mapping[str, Any],
     tool_uses: Mapping[str, tuple[str, Mapping[str, Any]]],
 ) -> str:
-    attachment_id = filename = path = content_type = ""
-    for sibling in tool_result.get("content") or ():
-        if isinstance(sibling, Mapping) and isinstance(sibling.get("text"), str):
-            try:
-                parsed = json.loads(sibling["text"])
-            except (TypeError, ValueError):
-                continue
-            if isinstance(parsed, Mapping):
-                attachment_id = attachment_id or _clean_text(parsed.get("attachment_id"))
-                filename = filename or _clean_text(parsed.get("filename"))
-                path = path or _clean_text(parsed.get("path"))
-                content_type = content_type or _clean_text(parsed.get("content_type")).lower()
     tool_name, tool_inputs = tool_uses.get(_clean_text(tool_result.get("toolUseId")), ("", {}))
-    attachment_id = attachment_id or _clean_text(tool_inputs.get("attachment_id"))
-    content_type = content_type or _clean_text(tool_inputs.get("content_type")).lower()
-    if attachment_id:
-        # Uploads are named by attachment_id and basename only, never by storage path.
-        file_part = f" ({Path(filename).name})" if filename else ""
-        return (
-            f"This image is no longer included in the conversation{file_part}. "
-            f"Earlier image omitted to stay within the active image limit (attachment_id={attachment_id}). "
-            f"Call load_local_media_for_model_context(attachment_id={json.dumps(attachment_id)}) to load it again."
-        )
-    if path := (path or _clean_text(tool_inputs.get("path"))):
-        extra = (
-            f", content_type={json.dumps(content_type)}"
-            if Path(path).suffix.lower() not in _KNOWN_IMAGE_SUFFIXES and content_type
-            else ""
-        )
-        return (
-            f"This image is no longer included in the conversation. "
-            f"Earlier image omitted to stay within the active image limit (path={path}). "
-            f"Call load_local_media_for_model_context(path={json.dumps(path)}{extra}) to load it again."
-        )
-    fmt, source = _clean_text(image_block.get("format")) or "image", tool_name or "the tool"
-    return (
-        f"This image is no longer included in the conversation. "
-        f"Earlier {fmt} image from {source} omitted to stay within the active image limit. "
-        f"Re-run {source} if you need to view it again."
-    )
+    if tool_name != _LOCAL_MEDIA_TOOL_NAME:
+        return _generic_image_replacement_text(image_block, tool_name)
+    try:
+        raw_att = raw_fn = raw_path = raw_ct = ""
+        for sibling in tool_result.get("content") or ():
+            if isinstance(sibling, Mapping) and isinstance(sibling.get("text"), str):
+                try:
+                    parsed = json.loads(sibling["text"])
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if isinstance(parsed, Mapping):
+                    raw_att = raw_att or _raw_nonblank(parsed.get("attachment_id"))
+                    raw_fn = raw_fn or _raw_nonblank(parsed.get("filename"))
+                    raw_path = raw_path or _raw_nonblank(parsed.get("path"))
+                    raw_ct = raw_ct or _raw_nonblank(parsed.get("content_type"))
+        raw_att = raw_att or _raw_nonblank(tool_inputs.get("attachment_id"))
+        raw_path = raw_path or _raw_nonblank(tool_inputs.get("path"))
+        raw_ct = raw_ct or _raw_nonblank(tool_inputs.get("content_type"))
+        if raw_att:
+            # Uploads are named by attachment_id and basename only, never by storage path.
+            attachment_id = _clean_text(raw_att, max_chars=_MAX_ID_CHARS)
+            if not attachment_id or len(raw_fn) > _MAX_FILENAME_CHARS:
+                return _generic_image_replacement_text(image_block, tool_name)
+            base_name = _clean_text(Path(raw_fn).name, max_chars=_MAX_FILENAME_CHARS) if raw_fn else ""
+            file_part = f" ({json.dumps(base_name)})" if base_name else ""
+            q_id = json.dumps(attachment_id)
+            return (
+                f"This image is no longer included in the conversation{file_part}. "
+                f"Earlier image omitted to stay within the active image limit (attachment_id={q_id}). "
+                f"Call {_LOCAL_MEDIA_TOOL_NAME}(attachment_id={q_id}) to load it again."
+            )
+        if raw_path:
+            path = _clean_text(raw_path, max_chars=_MAX_PATH_CHARS)
+            if not path:
+                return _generic_image_replacement_text(image_block, tool_name)
+            content_type = _clean_text(raw_ct, max_chars=_MAX_ID_CHARS).lower()
+            q_path = json.dumps(path)
+            extra = (
+                f", content_type={json.dumps(content_type)}"
+                if Path(path).suffix.lower() not in _KNOWN_IMAGE_SUFFIXES and content_type
+                else ""
+            )
+            return (
+                "This image is no longer included in the conversation. "
+                f"Earlier image omitted to stay within the active image limit (path={q_path}). "
+                f"Call {_LOCAL_MEDIA_TOOL_NAME}(path={q_path}{extra}) to load it again."
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Falling back to generic image replacement text after error: %s", exc)
+    return _generic_image_replacement_text(image_block, tool_name)
+
+
+def _mark_omitted_sibling_labels(tool_result: Mapping[str, Any]) -> int:
+    content = tool_result.get("content")
+    if not isinstance(content, list) or any(
+        isinstance(b, Mapping) and ("image" in b or "document" in b) for b in content
+    ):
+        return 0
+    delta = 0
+    for item in content:
+        if not (isinstance(item, dict) and isinstance(item.get("text"), str)):
+            continue
+        try:
+            parsed = json.loads(item["text"])
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if isinstance(parsed, dict) and parsed.get("loaded_into_model_context") is True:
+            before_tok = max(1, math.ceil(len(item["text"]) / 4))
+            parsed["loaded_into_model_context"] = False
+            if "message" in parsed:
+                parsed["message"] = _OMITTED_SIBLING_MESSAGE
+            item["text"] = json.dumps(parsed, indent=2, sort_keys=True)
+            delta += before_tok - max(1, math.ceil(len(item["text"]) / 4))
+    return delta
 
 
 def replace_old_context_images(
@@ -338,12 +402,15 @@ def replace_old_context_images(
     max_images: Optional[int],
     model: Any = None,
     force_to_limit: bool = False,
+    overflow_free_tokens: int = 0,
 ) -> ImageReplacementSummary:
     """Replace oldest already-seen tool-result images in batches.
 
     The limit, trigger, and replacement count apply only to images loaded in
     tool results; direct images in the person's own messages are never counted
-    toward the limit and are never replaced.
+    toward the limit and are never replaced. When ``overflow_free_tokens > 0``
+    (after a real provider overflow), already-seen tool images may be replaced
+    below ``max_images`` oldest-first until that many tokens are freed.
     """
     if not isinstance(messages, list) or max_images is None or isinstance(max_images, bool) or max_images <= 0:
         return ImageReplacementSummary(0, 0, 0, 0, 0, 0, 0)
@@ -363,18 +430,27 @@ def replace_old_context_images(
                         total_live += 1
                         if msg_idx < last_assistant:
                             eligible.append((tr, item_idx, item))
-    if total_live <= (max_images if force_to_limit else max_images + batch_size) or not eligible:
+    if not eligible or (overflow_free_tokens <= 0 and total_live <= (max_images if force_to_limit else max_images + batch_size)):
         return ImageReplacementSummary(0, total_live, total_live, max_images, batch_size, 0, 0)
-    to_replace = min(len(eligible), total_live - max_images)
+    limit_count = len(eligible) if overflow_free_tokens > 0 else min(len(eligible), total_live - max_images)
     tool_uses, family = _tool_uses_by_id(messages), detect_provider_family(model)
-    tokens_freed = bytes_freed = 0
-    for tr, item_idx, item in eligible[:to_replace]:
+    replaced = tokens_freed = bytes_freed = 0
+    touched: dict[int, dict[str, Any]] = {}
+    for tr, item_idx, item in eligible[:limit_count]:
         image_block = item["image"]
         raw = image_block.get("source", {}).get("bytes") if isinstance(image_block.get("source"), Mapping) else None
         bytes_freed += len(raw) if isinstance(raw, (bytes, bytearray)) else 0
         replacement = _image_replacement_text(tr, image_block, tool_uses)
-        tokens_freed += max(0, _block_media_tokens(item, family=family) - max(1, math.ceil(len(replacement) / 4)))
+        tokens_freed += _block_media_tokens(item, family=family) - max(1, math.ceil(len(replacement) / 4))
         tr["content"][item_idx] = {"text": replacement}
+        touched[id(tr)] = tr
+        replaced += 1
+        if overflow_free_tokens > 0:
+            tokens_freed += _mark_omitted_sibling_labels(tr)
+            if tokens_freed >= overflow_free_tokens:
+                break
+    if overflow_free_tokens <= 0:
+        tokens_freed += sum(_mark_omitted_sibling_labels(tr) for tr in touched.values())
     return ImageReplacementSummary(
-        to_replace, total_live - to_replace, total_live, max_images, batch_size, tokens_freed, bytes_freed
+        replaced, total_live - replaced, total_live, max_images, batch_size, tokens_freed, bytes_freed
     )

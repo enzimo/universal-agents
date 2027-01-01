@@ -221,6 +221,7 @@ class DefaultContextEngine:
         system_prompt: str = "",
         context_window_tokens: Optional[int] = None,
         turn_context_window: Optional[Callable[[], Optional[int]]] = None,
+        turn_model: Optional[Callable[[], Any]] = None,
         soft_context_ratio: float = 0.85,
         reserved_output_tokens: int = 4096,
         model: Any = None,
@@ -261,6 +262,7 @@ class DefaultContextEngine:
         # the team's (a person's own model, custom_agents.person_model_runtime).
         # Read per assembly: one engine serves turns that run at once.
         self.turn_context_window = turn_context_window
+        self.turn_model = turn_model
         self.soft_context_ratio = self._bounded_ratio(soft_context_ratio, default=0.85)
         self.reserved_output_tokens = max(0, int(reserved_output_tokens or 0))
         self.model = model
@@ -1080,8 +1082,26 @@ class DefaultContextEngine:
                         current_request_context,
                         provider_prompt_suffix,
                     ],
-                    extra_reserved_tokens=post_history_reserve + direct_media_tokens,
+                    extra_reserved_tokens=post_history_reserve,
                 )
+                if available_thread_tokens is not None and direct_media_tokens > 0:
+                    # Cap media's deduction to at most half the available history budget
+                    # while keeping at least 4,096 tokens so summary and recent turns stay.
+                    protected = min(available_thread_tokens, max(4096, available_thread_tokens // 2))
+                    deducted = min(direct_media_tokens, max(0, available_thread_tokens - protected))
+                    if deducted < direct_media_tokens:
+                        self.logger.info(
+                            "[%s] Capped direct media deduction from history budget so summary and recent turns "
+                            "stay: event=direct_media_history_deduction_capped conversation_id=%s "
+                            "direct_media_tokens=%s deducted_tokens=%s available_before=%s available_after=%s",
+                            self.agent_id,
+                            conversation_id,
+                            direct_media_tokens,
+                            deducted,
+                            available_thread_tokens,
+                            available_thread_tokens - deducted,
+                        )
+                    available_thread_tokens -= deducted
                 projected = self.history_projector.project(
                     store=self.conversation_store,
                     conversation_id=conversation_id,
@@ -2540,16 +2560,21 @@ class DefaultContextEngine:
             return None
         return epoch if isinstance(epoch, dict) else None
 
+    def _active_model(self) -> Any:
+        override = self.turn_model() if self.turn_model is not None else None
+        return override if override is not None else self.model
+
     def _estimate_direct_media_tokens(self, blocks: Sequence[Mapping[str, Any]]) -> int:
         if not blocks:
             return 0
         messages = [{"role": "user", "content": list(blocks)}]
-        if callable(getattr(self.model, "count_tokens", None)):
-            return count_message_tokens(self.model, messages)
+        model = self._active_model()
+        if callable(getattr(model, "count_tokens", None)):
+            return count_message_tokens(model, messages)
         text_tokens = sum(
             estimate_tokens(b["text"]) for b in blocks if isinstance(b, Mapping) and isinstance(b.get("text"), str)
         )
-        return text_tokens + estimate_messages_media_tokens(messages)
+        return text_tokens + estimate_messages_media_tokens(messages, model=model)
 
     @staticmethod
     def _direct_media_section_tokens(sections: Sequence[ContextSection]) -> int:
@@ -3550,7 +3575,7 @@ class DefaultContextEngine:
                 self.logger.warning("[%s] Context plugin %s hook failed: %s", self.agent_id, hook_name, exc)
 
     def estimate_tokens(self, text: str) -> int:
-        return count_text_tokens(self.model, text)
+        return count_text_tokens(self._active_model(), text)
 
     @staticmethod
     def _bounded_ratio(value: float, *, default: float) -> float:

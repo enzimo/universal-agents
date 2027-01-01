@@ -443,7 +443,9 @@ class TaskAwareToolResultOffloader:
         if per_call_limit is None:
             return
         content = event.result.get("content") if isinstance(event.result, dict) else None
-        if isinstance(content, list) and content and len(replaced_indices) == len(content):
+        if isinstance(content, list) and content and all(
+            idx in replaced_indices for idx, block in enumerate(content) if not _is_media_block(block)
+        ):
             return
 
         non_media_result, media_blocks = _split_media_blocks(event.result)

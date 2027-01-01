@@ -828,6 +828,9 @@ def test_real_before_model_call_event_handles_readonly_projected_tokens_conserva
     # Projected pressure still fired and reduced the large seen text block.
     reduced_text = messages[2]["content"][0]["toolResult"]["content"][0]["text"]
     assert "artifact_only_context_reduction" in reduced_text
+    accounting = invocation_state["request_state"][manager._PROJECTED_ACCOUNTING_KEY]
+    assert accounting["projected_input_tokens"] < 95_000
+    assert accounting["projected_input_tokens"] >= accounting["message_tokens"]
     # Structured log records event, count, and task_id.
     assert any(
         "event=context_images_replaced" in rec.message
@@ -835,6 +838,47 @@ def test_real_before_model_call_event_handles_readonly_projected_tokens_conserva
         and "replaced_count=3" in rec.message
         for rec in caplog.records
     )
+
+    # F9 case 1: freeing old images drops adjusted_projected below threshold_ratio (85%),
+    # so the large seen text block must NOT be reduced.
+    mgr_below = FilteredToolResultConversationManager(
+        config={"max_images_per_request": 4},
+        storage=_make_storage(tmp_path / "below", task_id="task-proj-below"),
+        model=model,
+    )
+    msgs_below: list[dict[str, Any]] = [{"role": "user", "content": [{"text": "Start"}]}]
+    msgs_below.append({"role": "assistant", "content": [{"toolUse": {"toolUseId": "tu-bigtext", "name": "read", "input": {}}}]})
+    msgs_below.append({"role": "user", "content": [{"toolResult": {"toolUseId": "tu-bigtext", "status": "success", "content": [{"text": big_seen_text}]}}]})
+    mgr_below._seen_tool_result_ids.add("tu-bigtext")
+    for idx in range(1, 8):
+        msgs_below.extend(_tool_image_pair(f"tu-img-{idx}", img, attachment_id=f"att-{idx}", filename=f"f{idx}.png"))
+    state_below: dict[str, Any] = {}
+    mgr_below._on_before_model_call(
+        BeforeModelCallEvent(agent=SimpleNamespace(model=model, messages=msgs_below), invocation_state=state_below, projected_input_tokens=88_000)
+    )
+    acct_below = state_below["request_state"][mgr_below._PROJECTED_ACCOUNTING_KEY]
+    assert acct_below["projected_input_tokens"] < 85_000
+    assert msgs_below[2]["content"][0]["toolResult"]["content"][0]["text"] == big_seen_text
+
+    # F9 case 2: when raw_projected - freed < remaining_tokens <= raw_projected,
+    # adjusted_projected stays clamped at remaining_tokens.
+    mgr_floor = FilteredToolResultConversationManager(
+        config={"max_images_per_request": 4},
+        storage=_make_storage(tmp_path / "floor", task_id="task-proj-floor"),
+        model=model,
+    )
+    msgs_floor: list[dict[str, Any]] = [{"role": "user", "content": [{"text": "Start"}]}]
+    for idx in range(1, 8):
+        msgs_floor.extend(_tool_image_pair(f"tu-f-{idx}", img, attachment_id=f"att-f-{idx}"))
+    rem_est = mgr_floor._message_token_count(msgs_floor[0:1] + msgs_floor[7:], agent=SimpleNamespace(model=model))
+    raw_near_rem = rem_est + 2_500  # larger than remaining_tokens, but raw - 3*2448 < remaining_tokens
+    state_floor: dict[str, Any] = {}
+    mgr_floor._on_before_model_call(
+        BeforeModelCallEvent(agent=SimpleNamespace(model=model, messages=msgs_floor), invocation_state=state_floor, projected_input_tokens=raw_near_rem)
+    )
+    acct_floor = state_floor["request_state"][mgr_floor._PROJECTED_ACCOUNTING_KEY]
+    assert acct_floor["projected_input_tokens"] == acct_floor["message_tokens"]
+    assert acct_floor["projected_input_tokens"] < raw_near_rem
 
 
 # ---------------------------------------------------------------------------
@@ -1013,6 +1057,11 @@ def test_replaced_images_reload_via_suggested_call_and_never_leak_storage_path(
     assert "secret-tenant-bucket" not in upload_replacement
     assert "state/uploads" not in upload_replacement
     assert str(upload_storage_file) not in upload_replacement
+    # Sibling JSON label updated in the same batch (F5).
+    upload_sibling = json.loads(messages[2]["content"][0]["toolResult"]["content"][0]["text"])
+    assert upload_sibling["loaded_into_model_context"] is False
+    assert "included" not in upload_sibling["message"].lower()
+    assert upload_sibling["attachment_id"] == "att-upload-42"
 
     leaked_path_msgs = [
         {"role": "user", "content": [{"text": "Check"}]},
@@ -1036,8 +1085,8 @@ def test_replaced_images_reload_via_suggested_call_and_never_leak_storage_path(
     ]
     assert replace_old_context_images(leaked_path_msgs, max_images=1, force_to_limit=True).replaced_count == 1
     priv_text = leaked_path_msgs[2]["content"][0]["toolResult"]["content"][1]["text"]
-    assert "att-priv" in priv_text
-    assert "(id_card.png)" in priv_text
+    assert 'attachment_id="att-priv"' in priv_text
+    assert '("id_card.png")' in priv_text
     assert "/srv/state/uploads" not in priv_text
     assert "private_blob.bin" not in priv_text
     assert "nested/dir" not in priv_text
@@ -1284,3 +1333,897 @@ def test_max_images_per_request_setting_defaults_validation_and_docs() -> None:
     assert example_doc["agent"]["inner_loop_context"]["max_images_per_request"] == 4
     matching_lines = [line for line in example_path.read_text(encoding="utf-8").splitlines() if "max_images_per_request:" in line]
     assert len(matching_lines) == 1 and "#" in matching_lines[0]
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for review findings F1-F13 (real hooks & real Strands Agent)
+# ---------------------------------------------------------------------------
+
+
+def test_deep_nested_json_and_surrogates_through_real_strands_agent_f1_f2(tmp_path: Path) -> None:
+    from openai._utils._json import openapi_dumps
+    from strands import Agent
+    from strands.types.tools import AgentTool
+
+    from runtime_wiring import wire_agent_ports
+
+    wire_agent_ports()
+    img = make_png_bytes(64, 64)
+    # Unclosed deeply nested JSON (~19k chars, ~4.8k tokens, under 9k cap and not matched by hygiene)
+    # triggers RecursionError in json.loads on Python 3.13 (and deep valid JSON with offloader off).
+    deep_text = "".join(
+        "[" + (f'"{i // 40} item",\n' if i % 40 == 39 else (" " if i % 5 == 4 else ""))
+        for i in range(15_000)
+    )
+    deep_closed = ("[" * 15_000) + ("]" * 15_000)
+
+    class _NestedLocalMediaTool(AgentTool):
+        tool_name = "load_local_media_for_model_context"
+        tool_type = "python"
+        tool_spec = {
+            "name": "load_local_media_for_model_context",
+            "description": "Load media",
+            "inputSchema": {"json": {"type": "object", "properties": {"step": {"type": "integer"}}}},
+        }
+
+        def __init__(self, mode: str) -> None:
+            super().__init__()
+            self._mode = mode
+
+        async def stream(self, tool_use: dict[str, Any], invocation_state: dict[str, Any], **kwargs: Any):
+            step = int((tool_use.get("input") or {}).get("step") or 1)
+            if self._mode == "nested":
+                text = deep_text
+            elif step == 1:
+                text = json.dumps({"attachment_id": f"att-{step}", "filename": "party \ud83c.png"})
+            elif step == 2:
+                text = json.dumps({"path": f"shots/bad-\ud83c-{step}.png"})
+            else:
+                text = json.dumps({"attachment_id": f"att-\ud83c-{step}", "filename": "ok.png"})
+            yield {
+                "toolUseId": tool_use["toolUseId"],
+                "status": "success",
+                "content": [{"text": text}, {"image": {"format": "png", "source": {"bytes": img}}}],
+            }
+
+    class _ScriptedLoopModel(_DummyStrandsModel):
+        def __init__(self, total_steps: int) -> None:
+            super().__init__("claude-sonnet-4-7", context_window_limit=200_000)
+            self.total_steps = total_steps
+            self.calls = 0
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.calls += 1
+            yield {"messageStart": {"role": "assistant"}}
+            if self.calls <= self.total_steps:
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"tu-{self.calls}", "name": "load_local_media_for_model_context"}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps({"step": self.calls})}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+            else:
+                yield {"contentBlockStart": {"start": {}}}
+                yield {"contentBlockDelta": {"delta": {"text": "done"}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"metadata": {"usage": {"inputTokens": 2000, "outputTokens": 20, "totalTokens": 2020}, "metrics": {"latencyMs": 1}}}
+
+    # F1: deeply nested JSON sibling text beside image never raises RecursionError (3.13 & 3.14).
+    model_f1 = install_media_token_counting(_ScriptedLoopModel(total_steps=7))
+    offloader_f1 = TaskAwareToolResultOffloader(
+        config=ToolResultOffloaderConfig(max_tokens_per_call=9000, hygiene_enabled=True),
+        model=model_f1,
+        artifact_root=tmp_path / "f1_tr",
+    )
+    mgr_f1 = FilteredToolResultConversationManager(
+        config={"max_images_per_request": 4},
+        storage=offloader_f1.storage,
+        model=model_f1,
+    )
+    agent_f1 = Agent(
+        model=model_f1,
+        tools=[_NestedLocalMediaTool("nested")],
+        conversation_manager=mgr_f1,
+        hooks=[offloader_f1],
+        callback_handler=None,
+    )
+    result_f1 = asyncio.run(agent_f1.invoke_async("Inspect 7 images."))
+    assert result_f1.stop_reason == "end_turn"
+    assert _count_live_images_and_bytes(agent_f1.messages)[0] == 4
+    first_rep = agent_f1.messages[2]["content"][0]["toolResult"]["content"][1]["text"]
+    assert "Re-run load_local_media_for_model_context" in first_rep
+
+    # Also verify closed 15,000-level JSON directly through replace_old_context_images (3.13 RecursionError path).
+    closed_msgs: list[dict[str, Any]] = [
+        {"role": "user", "content": [{"text": "go"}]},
+        {"role": "assistant", "content": [{"toolUse": {"toolUseId": "tu-c1", "name": "load_local_media_for_model_context", "input": {}}}]},
+        {"role": "user", "content": [{"toolResult": {"toolUseId": "tu-c1", "status": "success", "content": [
+            {"text": deep_closed},
+            {"image": {"format": "png", "source": {"bytes": img}}},
+        ]}}]},
+        *_tool_image_pair("tu-c2", img, attachment_id="att-c2"),
+    ]
+    assert replace_old_context_images(closed_msgs, max_images=1, force_to_limit=True).replaced_count == 1
+    assert "Re-run load_local_media_for_model_context" in closed_msgs[2]["content"][0]["toolResult"]["content"][1]["text"]
+
+    # F2: lone surrogates in filename/path/attachment_id produce valid UTF-8 that OpenAI serializes cleanly.
+    model_f2 = install_media_token_counting(_ScriptedLoopModel(total_steps=7))
+    mgr_f2 = FilteredToolResultConversationManager(
+        config={"max_images_per_request": 4},
+        storage=_make_storage(tmp_path / "f2"),
+        model=model_f2,
+    )
+    agent_f2 = Agent(
+        model=model_f2,
+        tools=[_NestedLocalMediaTool("surrogate")],
+        conversation_manager=mgr_f2,
+        callback_handler=None,
+    )
+    result_f2 = asyncio.run(agent_f2.invoke_async("Inspect surrogate images."))
+    assert result_f2.stop_reason == "end_turn"
+    assert _count_live_images_and_bytes(agent_f2.messages)[0] == 4
+    for provider, mid in (("openai", "gpt-5.6"), ("custom-openai-chat", "gpt-4o")):
+        real_model = build_strands_model(StrandsModelFactoryConfig(provider=provider, model_id=mid))
+        try:
+            formatted = real_model.format_request(agent_f2.messages) if hasattr(real_model, "format_request") else real_model._format_request(agent_f2.messages)
+        except TypeError:
+            formatted = real_model._format_request(agent_f2.messages, None, None, None)
+        openapi_dumps(formatted)  # Must not raise UnicodeEncodeError
+
+
+def test_reference_scoping_quoting_length_limits_sibling_update_and_growth_log_f3_f4_f5(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    img = make_png_bytes(64, 64)
+    # F3: non-local tools (direct, via call_tool, and run_tool_script) never suggest
+    # load_local_media_for_model_context and copy no value from input or output.
+    non_local_cases = [
+        ("mcp_playwright_screenshot", {"path": "/srv/secret/shot.png"}, {"path": "/srv/secret/shot.png"}, "mcp_playwright_screenshot"),
+        ("gmail_get_attachment", {"attachment_id": "GMAIL-99"}, {"attachment_id": "GMAIL-99", "filename": "x.png"}, "gmail_get_attachment"),
+        ("call_tool", {"name": "mcp_fs_read", "inputs": {"path": "/etc/hosts.png"}}, {"path": "/etc/hosts.png"}, "mcp_fs_read"),
+        ("run_tool_script", {"code": "load_local_media_for_model_context(path='a.png')"}, {"path": "a.png"}, "run_tool_script"),
+        ("call_tool", {"name": "run_tool_script", "inputs": {"code": "x"}}, {"attachment_id": "att-x"}, "run_tool_script"),
+    ]
+    for tool_name, tool_input, sibling_payload, expected_source in non_local_cases:
+        msgs: list[dict[str, Any]] = [
+            {"role": "user", "content": [{"text": "go"}]},
+            {"role": "assistant", "content": [{"toolUse": {"toolUseId": "tu-1", "name": tool_name, "input": tool_input}}]},
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "tu-1", "status": "success", "content": [
+                {"text": json.dumps(sibling_payload)},
+                {"image": {"format": "png", "source": {"bytes": img}}},
+            ]}}]},
+            *_tool_image_pair("tu-keep", img, attachment_id="att-keep"),
+        ]
+        assert replace_old_context_images(msgs, max_images=1, force_to_limit=True).replaced_count == 1
+        rep = msgs[2]["content"][0]["toolResult"]["content"][1]["text"]
+        assert "load_local_media_for_model_context" not in rep
+        assert f"Re-run {expected_source}" in rep
+        for forbidden in ("/srv/secret/shot.png", "GMAIL-99", "/etc/hosts.png", "att-x", "a.png"):
+            assert forbidden not in rep
+
+    # F4: overlong path, attachment_id, or filename on load_local_media_for_model_context falls back to short generic text.
+    for payload in (
+        {"path": "shots/" + ("a" * 600) + ".png"},
+        {"attachment_id": "att-" + ("b" * 200)},
+        {"attachment_id": "att-ok", "filename": ("c" * 300) + ".png"},
+    ):
+        msgs_f4: list[dict[str, Any]] = [
+            {"role": "user", "content": [{"text": "go"}]},
+            {"role": "assistant", "content": [{"toolUse": {"toolUseId": "tu-big", "name": "load_local_media_for_model_context", "input": payload}}]},
+            {"role": "user", "content": [{"toolResult": {"toolUseId": "tu-big", "status": "success", "content": [
+                {"text": json.dumps(payload)},
+                {"image": {"format": "png", "source": {"bytes": img}}},
+            ]}}]},
+            *_tool_image_pair("tu-keep", img, attachment_id="att-keep"),
+        ]
+        assert replace_old_context_images(msgs_f4, max_images=1, force_to_limit=True).replaced_count == 1
+        rep = msgs_f4[2]["content"][0]["toolResult"]["content"][1]["text"]
+        assert len(rep) < 260
+        assert "Re-run load_local_media_for_model_context" in rep
+
+    # F3 quoting: path is quoted in both places on load_local_media_for_model_context.
+    msgs_q: list[dict[str, Any]] = [
+        {"role": "user", "content": [{"text": "go"}]},
+        *_tool_image_pair("tu-q1", img, path="team/my chart.png"),
+        *_tool_image_pair("tu-q2", img, path="team/other.png"),
+    ]
+    assert replace_old_context_images(msgs_q, max_images=1, force_to_limit=True).replaced_count == 1
+    rep_q = msgs_q[2]["content"][0]["toolResult"]["content"][1]["text"]
+    assert rep_q.count('"team/my chart.png"') == 2
+
+    # F5: sibling JSON stays loaded=True while a live image remains in the same toolResult,
+    # and flips only loaded_into_model_context + message once all media blocks are replaced.
+    sibling_label = {
+        "loaded_into_model_context": True,
+        "message": "The following native content block is included in this tool result.",
+        "path": "team/two.png",
+        "sha256": "abc123",
+    }
+    msgs_f5: list[dict[str, Any]] = [
+        {"role": "user", "content": [{"text": "go"}]},
+        {"role": "assistant", "content": [{"toolUse": {"toolUseId": "tu-two", "name": "load_local_media_for_model_context", "input": {"path": "team/two.png"}}}]},
+        {"role": "user", "content": [{"toolResult": {"toolUseId": "tu-two", "status": "success", "content": [
+            {"text": json.dumps(sibling_label, indent=2, sort_keys=True)},
+            {"image": {"format": "png", "source": {"bytes": img}}},
+            {"image": {"format": "png", "source": {"bytes": img}}},
+        ]}}]},
+        {"role": "assistant", "content": [{"text": "saw both"}]},
+    ]
+    assert replace_old_context_images(msgs_f5, max_images=1, force_to_limit=True).replaced_count == 1
+    mid_sibling = json.loads(msgs_f5[2]["content"][0]["toolResult"]["content"][0]["text"])
+    assert mid_sibling["loaded_into_model_context"] is True
+    msgs_f5.extend(_tool_image_pair("tu-3", img, path="team/three.png"))
+    assert replace_old_context_images(msgs_f5, max_images=1, force_to_limit=True).replaced_count == 1
+    final_sibling = json.loads(msgs_f5[2]["content"][0]["toolResult"]["content"][0]["text"])
+    assert final_sibling["loaded_into_model_context"] is False
+    assert "included" not in final_sibling["message"].lower()
+    assert final_sibling["path"] == "team/two.png" and final_sibling["sha256"] == "abc123"
+
+    # Real growth logging: tiny 16x16 Anthropic image (1 token) replaced by longer text reports negative estimated_tokens_freed.
+    tiny = make_png_bytes(16, 16)
+    anthropic_model = install_media_token_counting(_DummyStrandsModel("claude-sonnet-4-7", context_window_limit=200_000))
+    mgr = FilteredToolResultConversationManager(
+        config={"max_images_per_request": 1},
+        storage=_make_storage(tmp_path / "growth", task_id="task-growth"),
+        model=anthropic_model,
+    )
+    msgs_grow: list[dict[str, Any]] = [
+        {"role": "user", "content": [{"text": "go"}]},
+        *_tool_image_pair("tu-g1", tiny, path="team/a_reasonably_long_file_name_for_growth_check.png"),
+        *_tool_image_pair("tu-g2", tiny, path="team/b.png"),
+    ]
+    with caplog.at_level(logging.INFO):
+        summary = mgr._maybe_replace_old_images(SimpleNamespace(model=anthropic_model, messages=msgs_grow), force_to_limit=True)
+    assert summary.estimated_tokens_freed < 0
+    assert any(
+        f"estimated_tokens_freed={summary.estimated_tokens_freed}" in rec.message
+        and "task_id=task-growth" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_person_model_used_for_direct_media_and_strands_call1_projection_f6(tmp_path: Path) -> None:
+    from strands import Agent
+
+    from custom_agents.person_model_runtime import PersonModelBundle, PersonModelHook
+    from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
+    from custom_messages.endpoints import EndpointKind
+    from custom_tools.runtime_context import task_work
+    from runtime_wiring import wire_agent_ports
+
+    wire_agent_ports()
+
+    # Part A: DefaultContextEngine uses turn_model (person's OpenAI) rather than team's Anthropic.
+    team_anthropic = build_strands_model(
+        StrandsModelFactoryConfig(provider="anthropic", model_id="claude-sonnet-4-7", context_window_tokens=200_000)
+    )
+    person_openai = build_strands_model(
+        StrandsModelFactoryConfig(provider="openai", model_id="gpt-5.6", context_window_tokens=128_000)
+    )
+    engine = DefaultContextEngine(
+        agent_id="agent_1",
+        logger=logging.getLogger("test.f6"),
+        task_manager=SimpleNamespace(
+            get_task_info=lambda _tid: None,
+            get_agent_execution_digest=lambda **_kw: "",
+            render_earlier_turn_work_markdown=lambda _tid: "",
+            render_execution_digest_markdown=lambda **_kw: "",
+            summarize_task_history_markdown=lambda **_kw: "",
+            render_task_query_history_markdown=lambda **_kw: "",
+            render_task_runtime_timing_markdown=lambda *_a, **_kw: "",
+        ),
+        conversation_store=SimpleNamespace(
+            get_latest_context_epoch=lambda _cid: None,
+            get_turn_history=lambda **_kw: [],
+            get_recent_turns=lambda *_a, **_kw: [],
+        ),
+        conversation_compactor=None,
+        system_prompt="System prompt",
+        context_window_tokens=200_000,
+        turn_context_window=lambda: 128_000,
+        turn_model=lambda: person_openai,
+        reserved_output_tokens=4096,
+        model=team_anthropic,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: None,
+        ),
+    )
+    photo = make_jpeg_bytes(4032, 3024)
+    task = Task(task_id="t-f6", task_type=MessageMetaType.REQUEST, problem_statement="Inspect 4 photos.")
+    header = MessageHeader(from_agent_id="user", to_agent_id="agent_1", message_type=MessageMetaType.REQUEST)
+    meta = MessageMeta(conversation_id="conv-f6")
+    asm = engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=task,
+            incoming_header=header,
+            incoming_meta=meta,
+            identity_meta=meta,
+            execution_task_id=task.task_id,
+            incoming_message_json="{}",
+            direct_media_blocks=tuple({"image": {"format": "jpeg", "source": {"bytes": photo}}} for _ in range(4)),
+        )
+    )
+    direct_est = next(s["estimated_tokens"] for s in asm.source_lengths if s["name"] == "direct_media_attachments")
+    assert direct_est == 4 * 14_364
+
+    # Part B: Real Strands Agent + real PersonModelHook + real FilteredToolResultConversationManager.
+    # Team model = OpenAI (14,364/photo -> 6 photos = 86k > 85% of 100k); person model = Anthropic (4,784/photo -> 28.7k).
+    class _EndTurnModel(_DummyStrandsModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockStart": {"start": {}}}
+            yield {"contentBlockDelta": {"delta": {"text": "Done."}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"metadata": {"usage": {"inputTokens": 29_000, "outputTokens": 10, "totalTokens": 29_010}, "metrics": {"latencyMs": 1}}}
+
+    team_oai = install_media_token_counting(_EndTurnModel("gpt-5.6", context_window_limit=200_000))
+    person_claude = install_media_token_counting(_EndTurnModel("claude-sonnet-4-7", context_window_limit=100_000))
+    fake_bundle = PersonModelBundle(
+        person_id="usr_alice",
+        profile=PersonModelProfileV1(
+            kind=EndpointKind.ANTHROPIC,
+            base_url="https://api.anthropic.com",
+            model_id="claude-sonnet-4-7",
+            tested_at_utc="2027-01-01T00:00:00Z",
+            context_window_tokens=100_000,
+            supports_images=True,
+        ),
+        provider="anthropic",
+        model=person_claude,
+        context_window_tokens=100_000,
+    )
+    from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
+    from custom_agents.person_model_runtime import PersonModelState
+
+    pm_state = PersonModelState()
+    pm_state.person_by_task["task-f6-call1"] = "usr_alice"
+    host_agent = SimpleNamespace(
+        id="agent_1",
+        strands_runtime=AgentStrandsRuntimeState(strands_model=team_oai, person_models=pm_state),
+    )
+    conv_mgr = FilteredToolResultConversationManager(
+        config={"max_images_per_request": 4},
+        storage=_make_storage(tmp_path / "f6_call1"),
+        model=team_oai,
+    )
+    strands_agent = Agent(
+        model=team_oai,
+        system_prompt="You are helpful.",
+        tools=[],
+        conversation_manager=conv_mgr,
+        hooks=[PersonModelHook(host_agent)],
+        callback_handler=None,
+    )
+    prompt_blocks = [{"text": "Compare these 6 photos."}] + [
+        {"image": {"format": "jpeg", "source": {"bytes": photo}}} for _ in range(6)
+    ]
+    inv_state: dict[str, Any] = {}
+    with task_work("task-f6-call1") as work:
+        work.person_model = fake_bundle
+        asyncio.run(strands_agent.invoke_async(prompt_blocks, invocation_state=inv_state))
+
+    acct = inv_state["request_state"][conv_mgr._PROJECTED_ACCOUNTING_KEY]
+    assert acct["projected_input_tokens"] < 35_000
+    assert acct["fixed_overhead_tokens"] < 1_000
+    assert not inv_state["request_state"].get(conv_mgr._PROJECTED_PRESSURE_WARNING_KEY)
+    assert strands_agent.model is person_claude
+
+
+def test_real_conversation_store_history_preserved_with_six_phone_photos_f7(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from strands import Agent
+    from strands.types.exceptions import ContextWindowOverflowException
+
+    from custom_agents.conversation_store import ConversationStore
+
+    store = ConversationStore(
+        db_path=str(tmp_path / "conv_f7.db"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    conv_id = "conv_f7_photos"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_agent_id="agent_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="t1",
+    )
+    for idx in range(1, 7):
+        tid = f"t{idx}"
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=tid,
+            followup_to_task_id=f"t{idx - 1}" if idx > 1 else None,
+            owner_agent_id="agent_1",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c{idx}",
+            problem_text=f"Turn {idx} question about architecture decision #{idx}.",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text=f"Turn {idx} answer: agreed on option B for decision #{idx}.",
+            turn_summary_text=f"Summary {idx}",
+        )
+    store.commit_context_epoch(
+        conversation_id=conv_id,
+        trigger="manual_test",
+        through_turn_index=2,
+        summary_markdown="Compacted epoch summary: user prefers PostgreSQL and concise answers.",
+        created_by_agent_id="agent_1",
+    )
+
+    photo = make_jpeg_bytes(4032, 3024)
+    task = Task(task_id="t-now", task_type=MessageMetaType.REQUEST, problem_statement="Compare these 6 photos with our earlier discussion.")
+    header = MessageHeader(from_agent_id="user", to_agent_id="agent_1", message_type=MessageMetaType.REQUEST)
+    meta = MessageMeta(conversation_id=conv_id)
+
+    for model_id in ("gpt-4o", "custom-litellm-alias"):
+        model = install_media_token_counting(_DummyStrandsModel(model_id, context_window_limit=128_000))
+        engine = DefaultContextEngine(
+            agent_id="agent_1",
+            logger=logging.getLogger("test.f7"),
+            task_manager=SimpleNamespace(
+                get_task_info=lambda _tid: None,
+                get_agent_execution_digest=lambda **_kw: "",
+                render_earlier_turn_work_markdown=lambda _tid: "",
+                render_execution_digest_markdown=lambda **_kw: "",
+                summarize_task_history_markdown=lambda **_kw: "",
+                render_task_query_history_markdown=lambda **_kw: "",
+                render_task_runtime_timing_markdown=lambda *_a, **_kw: "",
+            ),
+            conversation_store=store,
+            conversation_compactor=None,
+            system_prompt="System prompt",
+            context_window_tokens=128_000,
+            reserved_output_tokens=55_296,
+            model=model,
+            adapters=ContextEngineAdapters(
+                build_request_time_context=lambda _m: "",
+                build_request_conversation_context=lambda _m, _t: "",
+                build_team_routing_prompt_context=lambda: "",
+                verified_person_of=lambda _m: None,
+            ),
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="test.f7"):
+            asm = engine.assemble(
+                ContextAssemblyRequest(
+                    incoming_content=task,
+                    incoming_header=header,
+                    incoming_meta=meta,
+                    identity_meta=meta,
+                    execution_task_id=task.task_id,
+                    incoming_message_json="{}",
+                    direct_media_blocks=tuple({"image": {"format": "jpeg", "source": {"bytes": photo}}} for _ in range(6)),
+                )
+            )
+        joined = "\n".join(str(m.get("content")) for m in asm.history_messages)
+        assert "Compacted epoch summary: user prefers PostgreSQL" in joined
+        assert "Turn 6 question" in joined
+        assert len(asm.history_messages) >= 8
+        assert any("event=direct_media_history_deduction_capped" in rec.message for rec in caplog.records)
+
+    # If the provider then really rejects the request, Strands' normal overflow path handles it.
+    class _OverflowOnceModel(_DummyStrandsModel):
+        def __init__(self) -> None:
+            super().__init__("gpt-4o", context_window_limit=128_000)
+            self.attempts = 0
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise ContextWindowOverflowException("provider rejected oversized input")
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockStart": {"start": {}}}
+            yield {"contentBlockDelta": {"delta": {"text": "Recovered."}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    overflow_model = install_media_token_counting(_OverflowOnceModel())
+    mgr = FilteredToolResultConversationManager(
+        config={"max_images_per_request": 4, "max_total_tokens": 10_000},
+        storage=_make_storage(tmp_path / "f7_overflow"),
+        model=overflow_model,
+    )
+    # Seed a large reducible seen tool result in prior history so reduce_context makes progress on real overflow.
+    seeded = [
+        {"role": "user", "content": [{"text": "Earlier"}]},
+        {"role": "assistant", "content": [{"toolUse": {"toolUseId": "tu-old", "name": "read", "input": {}}}]},
+        {"role": "user", "content": [{"toolResult": {"toolUseId": "tu-old", "status": "success", "content": [{"text": "log " * 8000}]}}]},
+        {"role": "assistant", "content": [{"text": "Noted."}]},
+    ]
+    agent = Agent(model=overflow_model, messages=seeded, tools=[], conversation_manager=mgr, callback_handler=None)
+    res = asyncio.run(
+        agent.invoke_async([{"text": "Compare photos."}, {"image": {"format": "jpeg", "source": {"bytes": photo}}}])
+    )
+    assert res.stop_reason == "end_turn"
+    assert overflow_model.attempts == 2
+
+
+def test_projected_input_never_raised_and_preserved_across_throttle_retry_f8(tmp_path: Path) -> None:
+    from strands import Agent, tool
+    from strands.event_loop._retry import ModelRetryStrategy
+    from strands.types.exceptions import ModelThrottledException
+
+    big_text = "\n".join(f"line {i}: the quick brown fox jumps over item {i * 7}" for i in range(700))[:32_000]
+    assert len(big_text) == 32_000
+    photo = make_png_bytes(4032, 3024)
+
+    class _ScriptedF8Model(_DummyStrandsModel):
+        def __init__(self, model_id: str, limit: int, plan: list[str], real_img_tok: int, *, throttle_at: int | None = None, overhead: int = 0) -> None:
+            super().__init__(model_id, context_window_limit=limit)
+            self.plan = plan
+            self.real_img_tok = real_img_tok
+            self.throttle_at = throttle_at
+            self.overhead = overhead
+            self.calls = 0
+            self.full_text_counts: list[int] = []
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            items = [c for m in messages for b in m["content"] if "toolResult" in b for c in b["toolResult"]["content"]]
+            imgs = sum("image" in c for c in items)
+            chars = sum(len(c.get("text", "")) for c in items)
+            self.full_text_counts.append(sum(len(c.get("text", "")) >= 31_000 for c in items))
+            exact = self.overhead + chars // 4 + imgs * self.real_img_tok
+            if self.throttle_at == self.calls:
+                self.throttle_at = None
+                raise ModelThrottledException("throttled")
+            idx = self.calls
+            self.calls += 1
+            yield {"messageStart": {"role": "assistant"}}
+            if idx < len(self.plan):
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"t{idx}", "name": self.plan[idx]}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+            else:
+                yield {"contentBlockStart": {"start": {}}}
+                yield {"contentBlockDelta": {"delta": {"text": "done"}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"metadata": {"usage": {"inputTokens": exact, "outputTokens": 10, "totalTokens": exact + 10}, "metrics": {"latencyMs": 1}}}
+
+    @tool
+    def read_chunk() -> dict[str, Any]:
+        """Read chunk."""
+        return {"status": "success", "content": [{"text": big_text}]}
+
+    @tool
+    def take_photo() -> dict[str, Any]:
+        """Take photo."""
+        return {"status": "success", "content": [{"text": "{}"}, {"image": {"format": "png", "source": {"bytes": photo}}}]}
+
+    # Trigger 1: gpt-4o 128k (real 765 vs est 14,364) — replacing images never raises adjusted above raw.
+    m1 = install_media_token_counting(_ScriptedF8Model("gpt-4o", 128_000, ["read_chunk"] * 7 + ["take_photo"] * 8, 765))
+    mgr1 = FilteredToolResultConversationManager(storage=_make_storage(tmp_path / "f8a"), model=m1, config={"max_images_per_request": 4})
+    seen1: list[tuple[int | None, int | None, bool]] = []
+    orig1 = mgr1._projected_pressure_metadata
+
+    def spy1(event, *, projected_input_tokens=None):
+        res = orig1(event, projected_input_tokens=projected_input_tokens)
+        seen1.append((event.projected_input_tokens, projected_input_tokens, bool(res)))
+        return res
+
+    mgr1._projected_pressure_metadata = spy1  # type: ignore[method-assign]
+    asyncio.run(Agent(model=m1, tools=[read_chunk, take_photo], conversation_manager=mgr1, callback_handler=None).invoke_async("go"))
+    assert all(adj <= raw for raw, adj, _ in seen1 if raw is not None and adj is not None)
+    assert all(not fired for _, _, fired in seen1)
+    assert m1.full_text_counts[-1] == 7
+
+    # Trigger 2: throttle retry on call 14 keeps subtracting pending freed image tokens.
+    m2 = install_media_token_counting(
+        _ScriptedF8Model("claude-sonnet-4-7", 200_000, ["read_chunk"] * 7 + ["take_photo"] * 9, 4_784, throttle_at=14, overhead=82_500)
+    )
+    mgr2 = FilteredToolResultConversationManager(storage=_make_storage(tmp_path / "f8b"), model=m2, config={"max_images_per_request": 4})
+    seen2: list[tuple[int | None, int | None, bool]] = []
+    orig2 = mgr2._projected_pressure_metadata
+
+    def spy2(event, *, projected_input_tokens=None):
+        res = orig2(event, projected_input_tokens=projected_input_tokens)
+        seen2.append((event.projected_input_tokens, projected_input_tokens, bool(res)))
+        return res
+
+    mgr2._projected_pressure_metadata = spy2  # type: ignore[method-assign]
+    asyncio.run(
+        Agent(
+            model=m2,
+            tools=[read_chunk, take_photo],
+            conversation_manager=mgr2,
+            callback_handler=None,
+            retry_strategy=ModelRetryStrategy(max_attempts=3, initial_delay=0.005, max_delay=0.01),
+        ).invoke_async("go")
+    )
+    # Call 14 attempt 1 AND retry (index 14 and 15) must both stay below 170k (85% of 200k) with zero pressure firing.
+    assert seen2[14][1] == seen2[15][1] and (seen2[15][1] or 0) < 170_000
+    assert not any(fired for _, _, fired in seen2)
+    assert m2.full_text_counts[-1] == 7
+
+
+@pytest.mark.asyncio
+async def test_turn_prepare_wires_direct_media_and_per_agent_type_null_persists_f10(tmp_path: Path) -> None:
+    from config_loader import Config, resolve_agent_type_settings
+    from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
+    from custom_agents.sdk.strands.turn import _TurnState
+    from runtime_settings.agent_types import AgentTypeRuntimeSettings
+    from runtime_settings.instance_config import GatewayInstanceConfig, read_upgraded_instance_config
+    from team_transfer.sections import RecordOutcome
+    from team_transfer.service import export_source, export_team, import_team
+    from team_transfer.settings import SettingsSection
+    from tests.llm_turn_fixtures import turn_executor_for
+    from tests.pinned_memory_support import new_instance
+    from tests.test_llm_turn_runtime import _MemoryBlobStore, _image_attachment, _quiet_logger, _write
+    from ua_kernel.transfer.container import TransferReader
+    from ua_kernel.transfer.crypto import new_key_derivation
+
+    # Part A: LLMTurnExecutor._prepare_turn passes direct_media_blocks into ContextAssemblyRequest / DefaultContextEngine.
+    photo_bytes = make_png_bytes(1024, 1024)
+    blobs = _MemoryBlobStore()
+    img_path = _write(tmp_path / "state" / "uploads" / "conv_f10" / "snap.png", photo_bytes)
+    att = _image_attachment(img_path, blobs=blobs)
+    captured_requests: list[ContextAssemblyRequest] = []
+    engine_model = install_media_token_counting(_DummyStrandsModel("gpt-5.6", context_window_limit=128_000))
+    real_engine = _make_context_engine(model=engine_model, context_window_tokens=128_000, reserved_output_tokens=4096)
+    real_assemble = real_engine.assemble
+
+    def _recording_assemble(req: ContextAssemblyRequest):
+        captured_requests.append(req)
+        return real_assemble(req)
+
+    real_engine.assemble = _recording_assemble  # type: ignore[method-assign]
+    task = Task(task_id="t-f10", task_type=MessageMetaType.REQUEST, problem_statement="Inspect snap.", attachments=[att])
+    header = MessageHeader(from_agent_id="user", to_agent_id="agent_1", message_type=MessageMetaType.REQUEST)
+    meta = MessageMeta(conversation_id="conv_f10")
+
+    class _StopAfterAssembly(Exception):
+        pass
+
+    subject = SimpleNamespace(
+        id="agent_1",
+        name="Lead",
+        team_id="team_1",
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        supports_image_input=True,
+        instance_root=str(tmp_path),
+        blob_store=blobs,
+        logger=_quiet_logger(),
+        strands_runtime=AgentStrandsRuntimeState(context_engine=real_engine, strands_agent=SimpleNamespace(model=engine_model)),
+        task_manager=SimpleNamespace(
+            is_isolated_recovery_task=lambda _tid: False,
+            is_plan_step_task=lambda _tid: False,
+            get_task_info=lambda _tid: None,
+            read_runtime_resume_directive=lambda _tid: None,
+            read_partial_tool_call_limit=lambda _tid: None,
+        ),
+        refresh_runtime_llm_selection=lambda: None,
+        refresh_shared_work_count=lambda _m=None, _t=None: asyncio.sleep(0),
+        history_task_id_for_content=lambda c: c.task_id,
+        _resolve_objective_work_context=lambda _m, _t: asyncio.sleep(0, result=(None, None)),
+    )
+    executor = turn_executor_for(subject)
+
+    async def _assemble_and_stop(*, request: ContextAssemblyRequest, original_content: Any):
+        real_engine.assemble(request)
+        raise _StopAfterAssembly()
+
+    executor._assemble_context_with_recovery = _assemble_and_stop  # type: ignore[method-assign]
+    turn = _TurnState(msg_content=task, msg_header=header, msg_meta=meta)
+    with pytest.raises(_StopAfterAssembly):
+        await executor._prepare_turn(turn)
+
+    assert len(captured_requests) == 1
+    assert len(captured_requests[0].direct_media_blocks) >= 1
+    assert any("image" in b for b in captured_requests[0].direct_media_blocks)
+
+    # Part B: Per-agent-type explicit None, 0, and positive int survive save/load, resolve_agent_type_settings,
+    # and team_transfer export/import round-trip (plus top-level None + worker partial override).
+    src_dir = tmp_path / "src_inst"
+    dst_dir = tmp_path / "dst_inst"
+    src_path, cfg = new_instance(src_dir, "alpha", "team_a")
+    cfg.agent.inner_loop_context["max_images_per_request"] = 4
+    cfg.agent_types["vision_unlimited"] = AgentTypeRuntimeSettings(
+        agent=AgentRuntimeOverrideSettings(inner_loop_context={"max_images_per_request": None})
+    )
+    cfg.agent_types["vision_zero"] = AgentTypeRuntimeSettings(
+        agent=AgentRuntimeOverrideSettings(inner_loop_context={"max_images_per_request": 0})
+    )
+    cfg.agent_types["vision_six"] = AgentTypeRuntimeSettings(
+        agent=AgentRuntimeOverrideSettings(inner_loop_context={"max_images_per_request": 6})
+    )
+    cfg.save(src_path)
+
+    raw_yaml = yaml.safe_load(src_path.read_text(encoding="utf-8"))
+    assert "max_images_per_request" in raw_yaml["agent_types"]["vision_unlimited"]["agent"]["inner_loop_context"]
+    assert raw_yaml["agent_types"]["vision_unlimited"]["agent"]["inner_loop_context"]["max_images_per_request"] is None
+
+    reloaded = GatewayInstanceConfig.load(src_path)
+    assert reloaded.agent_types["vision_unlimited"].agent.inner_loop_context["max_images_per_request"] is None
+    assert reloaded.agent_types["vision_zero"].agent.inner_loop_context["max_images_per_request"] == 0
+    assert reloaded.agent_types["vision_six"].agent.inner_loop_context["max_images_per_request"] == 6
+
+    resolved_cfg = Config(read_upgraded_instance_config(src_path))
+    assert resolve_agent_type_settings(resolved_cfg, "vision_unlimited")["inner_loop_context"]["max_images_per_request"] is None
+    assert resolve_agent_type_settings(resolved_cfg, "vision_zero")["inner_loop_context"]["max_images_per_request"] == 0
+    assert resolve_agent_type_settings(resolved_cfg, "vision_six")["inner_loop_context"]["max_images_per_request"] == 6
+
+    archive = tmp_path / "f10.uatransfer"
+    export_team(
+        export_source(src_path),
+        archive,
+        "correct horse battery staple",
+        owner_person_id="usr_owner",
+        sections=(SettingsSection(),),
+        key_derivation=new_key_derivation(opslimit=1, memlimit=8192),
+    )
+    with TransferReader.open(archive, "correct horse battery staple") as reader:
+        plan = import_team(reader, dst_dir, dry_run=False, sections=(SettingsSection(),))
+    assert not list(plan.by_outcome(RecordOutcome.REFUSED))
+    imported_cfg = Config(read_upgraded_instance_config(dst_dir / "instance_config.yaml"))
+    assert resolve_agent_type_settings(imported_cfg, "vision_unlimited")["inner_loop_context"]["max_images_per_request"] is None
+    assert resolve_agent_type_settings(imported_cfg, "vision_zero")["inner_loop_context"]["max_images_per_request"] == 0
+    assert resolve_agent_type_settings(imported_cfg, "vision_six")["inner_loop_context"]["max_images_per_request"] == 6
+
+
+def test_overflow_recovery_evicts_seen_tool_images_below_limit_via_real_agent_f11(tmp_path: Path) -> None:
+    from strands import Agent, tool
+    from strands.types.exceptions import ContextWindowOverflowException
+
+    huge_photo = make_jpeg_bytes(4032, 3024)  # 14,364 tokens each on OpenAI
+
+    class _OverflowAt4ImagesModel(_DummyStrandsModel):
+        def __init__(self) -> None:
+            super().__init__("gpt-5.6", context_window_limit=64_000)
+            self.step = 0
+            self.overflowed_once = False
+            self.live_counts_seen: list[int] = []
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            live_imgs = _count_live_images_and_bytes(messages)[0]
+            self.live_counts_seen.append(live_imgs)
+            # Simulate provider rejecting 4 live huge photos (~57.5k + overhead > 64k window).
+            if live_imgs >= 4:
+                self.overflowed_once = True
+                raise ContextWindowOverflowException("context length exceeded")
+            self.step += 1
+            yield {"messageStart": {"role": "assistant"}}
+            if self.step <= 4:
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"tu-{self.step}", "name": "load_photo"}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps({"idx": self.step})}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+            else:
+                yield {"contentBlockStart": {"start": {}}}
+                yield {"contentBlockDelta": {"delta": {"text": "Recovered from image overflow."}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"metadata": {"usage": {"inputTokens": 2000 + live_imgs * 14_364, "outputTokens": 20, "totalTokens": 2020 + live_imgs * 14_364}, "metrics": {"latencyMs": 1}}}
+
+    @tool
+    def load_photo(idx: int) -> dict[str, Any]:
+        """Load huge photo."""
+        return {"status": "success", "content": [{"text": json.dumps({"idx": idx})}, {"image": {"format": "jpeg", "source": {"bytes": huge_photo}}}]}
+
+    model = install_media_token_counting(_OverflowAt4ImagesModel())
+    mgr = FilteredToolResultConversationManager(
+        config={"max_images_per_request": 4},
+        storage=_make_storage(tmp_path / "f11"),
+        model=model,
+    )
+    agent = Agent(model=model, tools=[load_photo], conversation_manager=mgr, callback_handler=None)
+    result = asyncio.run(agent.invoke_async("Inspect 4 large photos."))
+    assert result.stop_reason == "end_turn"
+    assert model.overflowed_once is True
+    # Oldest seen photo(s) evicted below max_images=4, while unseen 4th photo remained live!
+    assert _count_live_images_and_bytes(agent.messages)[0] < 4
+    # Last toolResult (tu-4, unseen during overflow) kept its image intact.
+    tu4_items = [
+        b["toolResult"]["content"]
+        for m in agent.messages
+        for b in m["content"]
+        if isinstance(b, dict) and b.get("toolResult", {}).get("toolUseId") == "tu-4"
+    ][0]
+    assert any("image" in item for item in tu4_items)
+
+    # Unseen-only overflow must NEVER replace the unseen image and must re-raise.
+    unseen_msgs = [
+        {"role": "user", "content": [{"text": "go"}]},
+        {"role": "assistant", "content": [{"toolUse": {"toolUseId": "tu-u1", "name": "load_photo", "input": {}}}]},
+        {"role": "user", "content": [{"toolResult": {"toolUseId": "tu-u1", "status": "success", "content": [{"image": {"format": "jpeg", "source": {"bytes": huge_photo}}}]}}]},
+    ]
+    unseen_agent = SimpleNamespace(model=model, messages=unseen_msgs)
+    with pytest.raises(ContextWindowOverflowException):
+        mgr.reduce_context(unseen_agent, e=ContextWindowOverflowException("overflow"), invocation_state={})
+    assert _count_live_images_and_bytes(unseen_msgs)[0] == 1
+
+
+def test_coding_clarity_ignores_image_estimates_via_real_agent_f12(tmp_path: Path) -> None:
+    from strands import Agent, tool
+
+    big_text = "\n".join(f"line {i}: the quick brown fox jumps over coding item {i * 11}" for i in range(700))[:32_000]
+    assert len(big_text) == 32_000
+    photo = make_png_bytes(4032, 3024)
+
+    class _CodingModel(_DummyStrandsModel):
+        def __init__(self, plan: list[str]) -> None:
+            super().__init__("gpt-4o", context_window_limit=800_000)
+            self.plan = plan
+            self.calls = 0
+            self.full_texts_per_call: list[int] = []
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            items = [c for m in messages for b in m["content"] if "toolResult" in b for c in b["toolResult"]["content"]]
+            self.full_texts_per_call.append(sum(len(c.get("text", "")) >= 31_000 for c in items))
+            idx = self.calls
+            self.calls += 1
+            yield {"messageStart": {"role": "assistant"}}
+            if idx < len(self.plan):
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"c{idx}", "name": self.plan[idx]}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+            else:
+                yield {"contentBlockStart": {"start": {}}}
+                yield {"contentBlockDelta": {"delta": {"text": "done"}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+
+    @tool
+    def read_code() -> dict[str, Any]:
+        """Read code."""
+        return {"status": "success", "content": [{"text": big_text}]}
+
+    @tool
+    def screenshot() -> dict[str, Any]:
+        """Screenshot."""
+        return {"status": "success", "content": [{"text": "{}"}, {"image": {"format": "png", "source": {"bytes": photo}}}]}
+
+    # 2 text blocks (~15.6k) + 4 huge photos (~57.5k media): images alone must NOT trigger coding clarity clearing.
+    m = install_media_token_counting(_CodingModel(["read_code"] * 2 + ["screenshot"] * 4 + ["read_code"] * 3))
+    mgr = FilteredToolResultConversationManager(storage=_make_storage(tmp_path / "f12"), model=m, workload_profile="coding")
+    asyncio.run(Agent(model=m, tools=[read_code, screenshot], conversation_manager=mgr, callback_handler=None).invoke_async("go"))
+    assert m.full_texts_per_call == [0, 1, 2, 2, 2, 2, 2, 3, 4, 5]
+
+
+def test_offloader_does_not_double_offload_hygiene_replaced_text_with_image_f13(tmp_path: Path) -> None:
+    from custom_tools.runtime_context import task_work
+
+    photo = make_jpeg_bytes(4032, 3024)
+    html_noise = "<html><body>" + ("<div class='row'><span>item content value</span></div>\n" * 600) + "</body></html>"
+    model = install_media_token_counting(_DummyStrandsModel("gpt-5.6"))
+    offloader = TaskAwareToolResultOffloader(
+        config=ToolResultOffloaderConfig(max_tokens_per_call=400, hygiene_enabled=True),
+        model=model,
+        artifact_root=tmp_path / "f13_tr",
+    )
+    inv_state: dict[str, Any] = {}
+    event = AfterToolCallEvent(
+        agent=SimpleNamespace(model=model, id="a1", team_id="t1", named_agent_type="worker"),
+        selected_tool=None,
+        tool_use={"toolUseId": "tu-f13", "name": "web_fetch", "input": {}},
+        invocation_state=inv_state,
+        result={
+            "toolUseId": "tu-f13",
+            "status": "success",
+            "content": [{"text": html_noise}, {"image": {"format": "jpeg", "source": {"bytes": photo}}}],
+        },
+    )
+    with task_work("task-f13"):
+        offloader._after_tool_call(event)
+
+    events = inv_state["request_state"][offloader._EVENTS_KEY]
+    assert len(events) == 1
+    assert events[0]["offload_kind"] == "ingestion_hygiene"
+    assert [list(b.keys())[0] for b in event.result["content"]] == ["text", "image"]
+    payload = json.loads(event.result["content"][0]["text"])
+    assert payload["filtered_tool_result"] is True
+    assert event.result["content"][1]["image"]["source"]["bytes"] == photo
