@@ -8,6 +8,10 @@ build bounded heading outlines for navigation.
 Design invariants:
 - Known filename suffixes decide before MIME types so mislabeled files (such as
   ``.csv`` sent with ``application/vnd.ms-excel``) keep their expected format.
+  When a ``text/*`` upload carries a legacy OLE binary suffix (``.doc``,
+  ``.pot``, ``.ppt``, ``.pps``, ``.xls``) and its leading bytes are inspected,
+  non-OLE plain-text files such as ``README.doc`` or gettext ``messages.pot``
+  stay plain text while real OLE binaries convert through ``anydoc``.
 - Text paging returns each character once inside ``lines`` plus
   ``last_line_has_newline`` rather than duplicating the slice in a separate
   ``text`` field, keeping maximum-size parts comfortably under the per-call
@@ -16,6 +20,9 @@ Design invariants:
 - PDFs go through the same sandboxed ``anydoc`` conversion as Office files and
   carry an explicit note that page numbers are not included and scanned pages
   are not OCRed.
+- Outline extraction is strictly linear and bounded to the first
+  ``MAX_OUTLINE_SCAN_CHARS`` characters so crafted inputs cannot stall the
+  agent process.
 """
 
 from __future__ import annotations
@@ -44,13 +51,12 @@ TEXT_SUFFIXES: frozenset[str] = frozenset(
 _STRUCTURED_TEXT_SUFFIXES: frozenset[str] = frozenset(
     {".csv", ".json", ".xml", ".yaml", ".yml"}
 )
-_STRUCTURED_TEXT_CONTENT_TYPES: frozenset[str] = frozenset(
-    {
-        "application/json",
-        "application/xml",
-        "text/csv",
-        "text/xml",
-    }
+
+# Legacy OLE2 compound-document magic bytes and suffixes that occasionally
+# collide with plain-text filenames (such as README.doc or gettext .pot files).
+OLE_COMPOUND_SIGNATURE: bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+LEGACY_OLE_SUFFIXES: frozenset[str] = frozenset(
+    {".doc", ".pot", ".ppt", ".pps", ".xls"}
 )
 
 # Extensions converted via sandboxed `anydoc`. Each entry maps a lowercase
@@ -121,13 +127,14 @@ PDF_CONVERSION_NOTE = (
 
 MAX_OUTLINE_ENTRIES = 30
 MAX_OUTLINE_TITLE_CHARS = 120
+MAX_OUTLINE_SCAN_CHARS = 1_000_000
+MAX_HTML_OPEN_TAG_ATTR_CHARS = 200
+MAX_HTML_HEADING_INNER_CHARS = 500
+MAX_HTML_FAILED_CANDIDATES = 500
+MAX_FRONT_MATTER_LINES = 100
+MAX_FRONT_MATTER_CHARS = 16_384
 
 _ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+)$")
-# Bounded inner match prevents quadratic scanning on malformed unclosed tags.
-_HTML_HEADING_RE = re.compile(
-    r"<h([1-6])(?:\s[^<>]{0,200})?>(.{1,500}?)</h\1>",
-    re.IGNORECASE | re.DOTALL,
-)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -149,21 +156,36 @@ def normalize_content_type(content_type: str) -> str:
 
 
 def classify_document(
-    *, filename: str = "", content_type: str = ""
+    *,
+    filename: str = "",
+    content_type: str = "",
+    header: bytes | None = None,
 ) -> DocumentClassification:
     """Classify a file as text, sandbox-convertible document, or metadata only.
 
     A recognized filename suffix decides first so files like ``report.csv``
     uploaded with ``application/vnd.ms-excel`` stay plain text, while ``.rtf``
-    sent as ``text/plain`` converts through ``anydoc``. The MIME type is used
-    only when the filename has no recognized suffix.
+    sent as ``text/plain`` converts through ``anydoc``. When ``content_type``
+    is ``text/*``, the suffix is a legacy OLE binary one (``.doc``, ``.pot``,
+    ``.ppt``, ``.pps``, ``.xls``), and leading ``header`` bytes are provided
+    that do not start with ``OLE_COMPOUND_SIGNATURE``, the file stays plain
+    text so files like ``README.doc`` and gettext ``messages.pot`` keep working.
+    The MIME type is used only when the suffix is missing or unknown.
     """
 
     suffix = Path(str(filename or "")).suffix.lower()
+    normalized_ct = normalize_content_type(content_type)
     if suffix in TEXT_SUFFIXES:
         return DocumentClassification(mode="text")
     convertible = CONVERTIBLE_SUFFIX_TO_FORMAT.get(suffix)
     if convertible is not None:
+        if (
+            suffix in LEGACY_OLE_SUFFIXES
+            and normalized_ct.startswith("text/")
+            and header is not None
+            and not header.startswith(OLE_COMPOUND_SIGNATURE)
+        ):
+            return DocumentClassification(mode="text")
         ext, fmt = convertible
         return DocumentClassification(
             mode="convertible",
@@ -172,7 +194,6 @@ def classify_document(
             is_pdf=(fmt == "pdf"),
         )
 
-    normalized_ct = normalize_content_type(content_type)
     convertible = CONVERTIBLE_CONTENT_TYPES.get(normalized_ct)
     if convertible is not None:
         ext, fmt = convertible
@@ -227,19 +248,30 @@ def _outline_mode_for_text(*, content_type: str, suffix: str) -> str | None:
     lower_suffix = suffix.lower()
     if lower_suffix in _STRUCTURED_TEXT_SUFFIXES:
         return None
-    if lower_suffix == ".md":
+    if lower_suffix in {".md", ".markdown"}:
         return "markdown"
-    if lower_suffix == ".html":
+    if lower_suffix in {".html", ".htm"}:
         return "html"
+    if lower_suffix == ".txt":
+        return "atx"
 
     normalized_ct = normalize_content_type(content_type)
-    if normalized_ct in _STRUCTURED_TEXT_CONTENT_TYPES:
-        return None
     if normalized_ct == "text/markdown":
         return "markdown"
     if normalized_ct == "text/html":
         return "html"
-    return "markdown"
+    if not lower_suffix and normalized_ct == "text/plain":
+        return "atx"
+    return None
+
+
+def _attach_outline(result: dict[str, Any], text: str, *, mode: str) -> None:
+    outline, scanned_chars, partial = _extract_outline_with_coverage(text, mode=mode)
+    if outline:
+        result["outline"] = outline
+    if partial:
+        result["outline_partial"] = True
+        result["outline_scanned_chars"] = scanned_chars
 
 
 def page_text(
@@ -321,9 +353,7 @@ def page_text(
     if offset == 0 and truncated:
         outline_mode = _outline_mode_for_text(content_type=content_type, suffix=suffix)
         if outline_mode is not None:
-            outline = extract_outline(text, mode=outline_mode)
-            if outline:
-                result["outline"] = outline
+            _attach_outline(result, text, mode=outline_mode)
     return result
 
 
@@ -376,9 +406,7 @@ def page_markdown(
         "text": chunk,
     }
     if offset == 0 and truncated:
-        outline = extract_outline(text, mode="markdown")
-        if outline:
-            result["outline"] = outline
+        _attach_outline(result, text, mode="markdown")
     if is_pdf:
         result["note"] = PDF_CONVERSION_NOTE
     return result
@@ -419,12 +447,11 @@ def _fence_marker(line: str) -> tuple[str, int] | None:
 
 def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
     stripped = line.lstrip(" ")
-    if len(line) - len(stripped) > 3:
-        return False
-    if not stripped.startswith(fence_char * fence_len):
+    if len(line) - len(stripped) > 3 or not stripped or stripped[0] != fence_char:
         return False
     rest = stripped.lstrip(fence_char)
-    return rest.strip(" \t") == ""
+    count = len(stripped) - len(rest)
+    return count >= fence_len and rest.strip(" \t") == ""
 
 
 def _setext_level(line: str) -> int | None:
@@ -448,23 +475,74 @@ def _is_setext_heading_candidate(line: str) -> bool:
     return not stripped.startswith(("#", ">", "|", "- ", "* ", "+ "))
 
 
-def _extract_markdown_outline(text: str) -> list[dict[str, Any]]:
+def _skip_front_matter(text: str, scan_limit: int) -> int:
+    """Return the offset right after a leading YAML/TOML front matter block, or 0."""
+
+    nl = text.find("\n", 0, scan_limit)
+    if nl == -1:
+        return 0
+    first = text[:nl]
+    if first.endswith("\r"):
+        first = first[:-1]
+    if first.startswith("\ufeff"):
+        first = first[1:]
+    first = first.rstrip(" \t")
+    if first == "---":
+        closers = ("---", "...")
+    elif first == "+++":
+        closers = ("+++",)
+    else:
+        return 0
+
+    pos = nl + 1
+    limit = min(scan_limit, MAX_FRONT_MATTER_CHARS)
+    seen_body_line = False
+    for line_index in range(MAX_FRONT_MATTER_LINES):
+        if pos >= limit:
+            return 0
+        next_nl = text.find("\n", pos, limit)
+        if next_nl == -1:
+            raw = text[pos:limit]
+            next_pos = limit
+        else:
+            raw = text[pos:next_nl]
+            next_pos = next_nl + 1
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if line_index == 0 and (not line.strip() or _ATX_HEADING_RE.match(line)):
+            # A horizontal rule followed by a blank line or heading is not front matter.
+            return 0
+        if line.rstrip(" \t") in closers:
+            return next_pos if seen_body_line else 0
+        if line.strip():
+            seen_body_line = True
+        pos = next_pos
+    return 0
+
+
+def _extract_markdown_outline(
+    text: str,
+    *,
+    allow_setext: bool = True,
+    max_scan_chars: int = MAX_OUTLINE_SCAN_CHARS,
+) -> tuple[list[dict[str, Any]], int, bool]:
     entries: list[dict[str, Any]] = []
-    pos = 0
-    length = len(text)
+    scan_limit = min(len(text), max_scan_chars)
+    pos = _skip_front_matter(text, scan_limit) if allow_setext else 0
     in_fence: tuple[str, int] | None = None
     prev_line: str | None = None
     prev_offset = 0
 
-    while pos < length and len(entries) < MAX_OUTLINE_ENTRIES:
-        nl = text.find("\n", pos)
+    while pos < scan_limit and len(entries) < MAX_OUTLINE_ENTRIES:
+        nl = text.find("\n", pos, scan_limit)
         if nl == -1:
-            raw_line = text[pos:]
-            next_pos = length
+            raw_line = text[pos:scan_limit]
+            next_pos = scan_limit
         else:
             raw_line = text[pos:nl]
             next_pos = nl + 1
         line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+        if pos == 0 and line.startswith("\ufeff"):
+            line = line[1:]
 
         if in_fence is not None:
             if _is_fence_close(line, in_fence[0], in_fence[1]):
@@ -479,7 +557,7 @@ def _extract_markdown_outline(text: str) -> list[dict[str, Any]]:
             pos = next_pos
             continue
 
-        if prev_line is not None:
+        if allow_setext and prev_line is not None:
             level = _setext_level(line)
             if level is not None and _is_setext_heading_candidate(prev_line):
                 title = _clean_outline_title(prev_line)
@@ -502,55 +580,125 @@ def _extract_markdown_outline(text: str) -> list[dict[str, Any]]:
             pos = next_pos
             continue
 
-        if line.strip():
+        if allow_setext and line.strip():
             prev_line = line
             prev_offset = pos
         else:
             prev_line = None
         pos = next_pos
 
-    return entries
+    return entries, pos, pos < len(text)
 
 
-def _extract_html_outline(text: str) -> list[dict[str, Any]]:
+def _match_html_heading_open(text: str, pos: int, scan_limit: int) -> tuple[int, int] | None:
+    """If ``text[pos:]`` starts an ``<h1..h6 ...>`` tag, return ``(level, body_start)``."""
+
+    if pos + 3 >= scan_limit:
+        return None
+    if text[pos + 1] not in ("h", "H"):
+        return None
+    level_ch = text[pos + 2]
+    if level_ch not in "123456":
+        return None
+    after = text[pos + 3]
+    if after == ">":
+        return int(level_ch), pos + 4
+    if after not in (" ", "\t", "\r", "\n"):
+        return None
+    attr_end = min(scan_limit, pos + 4 + MAX_HTML_OPEN_TAG_ATTR_CHARS)
+    gt = text.find(">", pos + 4, attr_end)
+    if gt == -1:
+        return None
+    if text.find("<", pos + 4, gt) != -1:
+        return None
+    return int(level_ch), gt + 1
+
+
+def _extract_html_outline(
+    text: str,
+    *,
+    max_scan_chars: int = MAX_OUTLINE_SCAN_CHARS,
+) -> tuple[list[dict[str, Any]], int, bool]:
     entries: list[dict[str, Any]] = []
-    for match in _HTML_HEADING_RE.finditer(text):
-        if len(entries) >= MAX_OUTLINE_ENTRIES:
+    scan_limit = min(len(text), max_scan_chars)
+    pos = 0
+    failed_candidates = 0
+
+    while pos < scan_limit and len(entries) < MAX_OUTLINE_ENTRIES:
+        lt = text.find("<", pos, scan_limit)
+        if lt == -1:
+            pos = scan_limit
             break
-        raw_inner = _HTML_TAG_RE.sub(" ", match.group(2))
-        title = _clean_outline_title(html.unescape(raw_inner))
-        if not title:
+        opened = _match_html_heading_open(text, lt, scan_limit)
+        if opened is None:
+            pos = lt + 1
             continue
-        entries.append(
-            {
-                "level": int(match.group(1)),
-                "title": title,
-                "start_char": match.start(),
-            }
+        level, body_start = opened
+        close_tag = f"</h{level}>"
+        close_limit = min(scan_limit, body_start + MAX_HTML_HEADING_INNER_CHARS + len(close_tag))
+        window = text[body_start:close_limit]
+        close_idx = window.lower().find(close_tag)
+        if close_idx == -1:
+            failed_candidates += 1
+            pos = body_start
+            if failed_candidates >= MAX_HTML_FAILED_CANDIDATES:
+                break
+            continue
+
+        raw_inner = _HTML_TAG_RE.sub(" ", window[:close_idx])
+        title = _clean_outline_title(html.unescape(raw_inner))
+        pos = body_start + close_idx + len(close_tag)
+        if title:
+            entries.append({"level": level, "title": title, "start_char": lt})
+
+    return entries, pos, pos < len(text)
+
+
+def _extract_outline_with_coverage(
+    text: str,
+    *,
+    mode: str = "markdown",
+    max_scan_chars: int = MAX_OUTLINE_SCAN_CHARS,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    if not text:
+        return [], 0, False
+    if mode == "html":
+        return _extract_html_outline(text, max_scan_chars=max_scan_chars)
+    if mode == "markdown":
+        return _extract_markdown_outline(
+            text, allow_setext=True, max_scan_chars=max_scan_chars
         )
-    return entries
+    if mode == "atx":
+        return _extract_markdown_outline(
+            text, allow_setext=False, max_scan_chars=max_scan_chars
+        )
+    return [], len(text), False
 
 
 def extract_outline(
-    text: str, *, mode: str = "markdown"
+    text: str,
+    *,
+    mode: str = "markdown",
+    max_scan_chars: int = MAX_OUTLINE_SCAN_CHARS,
 ) -> list[dict[str, Any]]:
     """Extract up to ``MAX_OUTLINE_ENTRIES`` headings with 0-based ``start_char`` offsets."""
 
-    if not text:
-        return []
-    if mode == "html":
-        return _extract_html_outline(text)
-    if mode == "markdown":
-        return _extract_markdown_outline(text)
-    return []
+    entries, _, _ = _extract_outline_with_coverage(
+        text, mode=mode, max_scan_chars=max_scan_chars
+    )
+    return entries
 
 
 __all__ = [
     "CONVERTIBLE_CONTENT_TYPES",
     "CONVERTIBLE_SUFFIX_TO_FORMAT",
     "DocumentClassification",
+    "LEGACY_OLE_SUFFIXES",
+    "MAX_HTML_FAILED_CANDIDATES",
     "MAX_OUTLINE_ENTRIES",
+    "MAX_OUTLINE_SCAN_CHARS",
     "MAX_OUTLINE_TITLE_CHARS",
+    "OLE_COMPOUND_SIGNATURE",
     "PDF_CONVERSION_NOTE",
     "TEXT_CONTENT_TYPES",
     "TEXT_SUFFIXES",

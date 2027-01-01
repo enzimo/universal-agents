@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -84,10 +85,21 @@ REMOTE_COPY_NEXT_STEP = (
 )
 
 
-def tool_result(status: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """A Strands tool result with ``payload`` as its JSON text (``status``: success or error)."""
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
-    return {"status": status, "content": [{"text": json.dumps(payload, indent=2, sort_keys=True)}]}
+
+def tool_result(status: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """A Strands tool result with ``payload`` as UTF-8 JSON text (``status``: success or error).
+
+    Uses ``ensure_ascii=False`` so non-Latin scripts (Cyrillic, CJK, etc.) stay
+    compact instead of expanding into 6-character ``\\uXXXX`` escapes, and
+    replaces any lone surrogates (for example from non-UTF-8 disk filenames)
+    with ``U+FFFD`` so the text always encodes cleanly as UTF-8.
+    """
+
+    rendered = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+    safe_rendered = _LONE_SURROGATE_RE.sub("\ufffd", rendered)
+    return {"status": status, "content": [{"text": safe_rendered}]}
 
 
 def described(attachment: UserTaskAttachment) -> dict[str, Any]:
