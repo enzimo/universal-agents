@@ -30,6 +30,15 @@ STRUCTURED_OUTPUT_TOOL_NAMES = {
     "StructuredAgentTurnDecision",
 }
 
+WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT = "structured_output_repair_hint"
+WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE = "tool_call_budget_pressure"
+UA_WARNING_STAGES: frozenset[str] = frozenset(
+    {
+        WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT,
+        WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
+    }
+)
+
 MODEL_ACTION_PAYLOAD_FIELD_BY_TYPE = {
     "delegate_task": "task",
     "task_response": "task",
@@ -159,7 +168,7 @@ def _model_turn_decision_repair_hint(tool_name: str, input_diagnostics: Dict[str
 
     warning = {
         "status": "warning",
-        "warning_stage": "structured_output_repair_hint",
+        "warning_stage": WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT,
         "message": (
             f"Your {tool_name} tool input did not include the required non-empty actions list. "
             f"Call {tool_name} again with at least one ordered action. For a normal user-visible "
@@ -350,7 +359,7 @@ class RuntimeGuardrailsPlugin:
         percent = round(ratio * 100)
         warning = {
             "status": "warning",
-            "warning_stage": "tool_call_budget_pressure",
+            "warning_stage": WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
             "warning_level": level,
             "message": (
                 f"Tool call budget pressure is {_budget_pressure_label(level)}. "

@@ -34,18 +34,17 @@ from config_loader import (
 from custom_agents.repeated_call_guard import (
     ACTION_SCOPED_STATUS_CHECK_EXEMPT_TOOLS,
     ACTION_SCOPED_WAIT_EXEMPT_TOOLS,
-    IGNORED_JSON_RESULT_FIELDS,
-    IGNORED_TEXT_RESULT_PATTERNS,
     REPEATED_CALL_GUARD_AFTER_RECORD_ORDER,
     REPEATED_CALL_GUARD_AFTER_WARN_ORDER,
     REPEATED_CALL_GUARD_BEFORE_TOOL_ORDER,
     STATUS_CHECK_EXEMPT_TOOLS,
     WAIT_EXEMPT_TOOLS,
     RepeatedCallGuardPlugin,
-    ToolJsonFieldException,
-    ToolTextPatternException,
     compute_result_hash,
-    find_unknown_exception_tools,
+)
+from custom_agents.runtime_guardrails import (
+    WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT,
+    WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
 )
 from custom_agents.runtime_setting_registry import RUNTIME_SETTING_REGISTRY
 from custom_agents.runtime_settings_summary import SETTING_WORDS
@@ -792,54 +791,10 @@ def test_parallel_calls_passing_third_both_get_warning_and_warning_survives_offl
 # ---------------------------------------------------------------------------
 
 
-def test_result_exception_tables_reference_only_catalog_tools_and_repo_producers() -> None:
-    """Every registered result exception names a catalog UA tool and a real producer in this repo."""
+def test_result_comparison_ignores_only_three_exceptions() -> None:
+    """Only toolUseId, UA's own appended warning blocks, and shell's Duration Seconds header are ignored."""
 
-    catalog = load_catalog()
-    assert find_unknown_exception_tools(catalog.functions) == ()
-
-    # Proof that an entry naming a tool outside the catalog fails validation.
-    bad_json_entry = ToolJsonFieldException(
-        tool_name="mcp_external_monitor",
-        paths=(("latency_ms",),),
-        producer="external",
-    )
-    assert find_unknown_exception_tools(catalog.functions, json_fields=(bad_json_entry,)) == (
-        "mcp_external_monitor",
-    )
-    bad_text_entry = ToolTextPatternException(
-        tool_name="not_in_catalog_tool",
-        pattern=IGNORED_TEXT_RESULT_PATTERNS[0].pattern,
-        replacement=r"\1<DURATION>",
-        producer="external",
-    )
-    assert find_unknown_exception_tools(catalog.functions, text_patterns=(bad_text_entry,)) == (
-        "not_in_catalog_tool",
-    )
-
-    # Every table entry has non-empty fixed paths/pattern and points to an existing repo file.
-    referenced_tools: set[str] = set()
-    for entry in IGNORED_JSON_RESULT_FIELDS:
-        referenced_tools.add(entry.tool_name)
-        assert entry.paths and all(path and all(isinstance(part, str) and part for part in path) for path in entry.paths)
-        source_file = entry.producer.split(":", 1)[0]
-        assert Path(source_file).is_file(), f"Producer file missing for {entry}"
-
-    for entry in IGNORED_TEXT_RESULT_PATTERNS:
-        referenced_tools.add(entry.tool_name)
-        assert entry.count == 1
-        source_file = entry.producer.split(":", 1)[0]
-        assert Path(source_file).is_file(), f"Producer file missing for {entry}"
-
-    # External web API and broker tools never appear in the exception tables.
-    for forbidden in ("exa_search", "exa_get_contents", "use_tools"):
-        assert forbidden not in referenced_tools
-
-
-def test_result_normalization_ignores_only_per_call_metadata() -> None:
-    """Only toolUseId, UA warning blocks, and exact registered UA producer positions are ignored."""
-
-    # 1. toolUseId and UA warning blocks are always ignored for every tool (including unknown/MCP).
+    # 1. toolUseId and UA's own appended warning blocks (not the first block) are ignored for every tool.
     base_mcp = {
         "toolUseId": "tooluse_11111111",
         "status": "success",
@@ -851,11 +806,61 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
         "content": [
             {"text": "plain body"},
             {"text": "Repeated call notice: you have called mcp_tool 3 times in a row."},
-            {"text": json.dumps({"status": "warning", "warning_stage": "tool_call_budget_pressure", "message": "90%"})},
+            {
+                "text": json.dumps(
+                    {
+                        "status": "warning",
+                        "warning_stage": WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
+                        "message": "90%",
+                    }
+                )
+            },
+            {
+                "text": json.dumps(
+                    {
+                        "status": "warning",
+                        "warning_stage": WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT,
+                        "message": "Add actions",
+                    }
+                )
+            },
         ],
     }
     assert compute_result_hash(base_mcp, tool_name="mcp_tool") == compute_result_hash(
         with_warnings, tool_name="mcp_tool"
+    )
+
+    # A tool's own warning block as the first content block (even with a UA stage name) is NEVER ignored.
+    first_block_warn_1 = _text_result(
+        json.dumps({"status": "warning", "warning_stage": WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE, "used_percent": 91})
+    )
+    first_block_warn_2 = _text_result(
+        json.dumps({"status": "warning", "warning_stage": WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE, "used_percent": 92})
+    )
+    assert compute_result_hash(first_block_warn_1, tool_name="monitor") != compute_result_hash(
+        first_block_warn_2, tool_name="monitor"
+    )
+
+    # An appended block with status='warning' and a non-UA warning_stage is NEVER ignored either.
+    other_stage_1 = {
+        "status": "success",
+        "content": [
+            {"text": "summary"},
+            {"text": json.dumps({"status": "warning", "warning_stage": 1, "used_percent": 91})},
+        ],
+    }
+    other_stage_2 = {
+        "status": "success",
+        "content": [
+            {"text": "summary"},
+            {"text": json.dumps({"status": "warning", "warning_stage": 2, "used_percent": 92})},
+        ],
+    }
+    assert compute_result_hash(other_stage_1, tool_name="monitor") != compute_result_hash(
+        other_stage_2, tool_name="monitor"
+    )
+    assert compute_result_hash(other_stage_1, tool_name="monitor") != compute_result_hash(
+        {"status": "success", "content": [{"text": "summary"}]}, tool_name="monitor"
     )
 
     # 2. Plain text: real shell tool output differing only in Duration Seconds header matches.
@@ -906,7 +911,7 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
         {"status": shell_status_2, "content": shell_content_2}, tool_name="file_read"
     )
 
-    # 3. Registered UA JSON tools ignore only their exact per-call wrapper fields.
+    # 3. Every JSON result is compared exactly as returned — no tool has JSON field exceptions.
     brave_1 = {
         "status": "success",
         "artifact_id": "20270101T010101Z-brave-web-search-q",
@@ -933,23 +938,13 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
             "markdown": "/users/u1/tasks/t1/20270101T020202Z-brave-web-search-q/brave.md",
         },
     }
-    assert compute_result_hash(
-        _text_result(json.dumps(brave_1)), tool_name="brave_web_search_artifact"
-    ) == compute_result_hash(
-        _text_result(json.dumps(brave_2)), tool_name="brave_web_search_artifact"
-    )
-    assert compute_result_hash(
-        _json_result(brave_1), tool_name="brave_web_search_artifact"
-    ) == compute_result_hash(
-        _json_result(brave_2), tool_name="brave_web_search_artifact"
-    )
-    # Presence vs absence of raw_json (str vs None) still counts as different.
-    brave_no_raw = {**brave_1, "files": {**brave_1["files"], "raw_json": None}}
-    assert compute_result_hash(
-        _text_result(json.dumps(brave_1)), tool_name="brave_web_search_artifact"
-    ) != compute_result_hash(
-        _text_result(json.dumps(brave_no_raw)), tool_name="brave_web_search_artifact"
-    )
+    for web_tool in ("brave_web_search_artifact", "brave_llm_context_artifact"):
+        assert compute_result_hash(_text_result(json.dumps(brave_1)), tool_name=web_tool) != compute_result_hash(
+            _text_result(json.dumps(brave_2)), tool_name=web_tool
+        )
+        assert compute_result_hash(_json_result(brave_1), tool_name=web_tool) != compute_result_hash(
+            _json_result(brave_2), tool_name=web_tool
+        )
 
     shot_1 = {
         "status": "success",
@@ -969,20 +964,34 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
     }
     assert compute_result_hash(
         _text_result(json.dumps(shot_1)), tool_name="capture_web_screenshot"
-    ) == compute_result_hash(
+    ) != compute_result_hash(
         _text_result(json.dumps(shot_2)), tool_name="capture_web_screenshot"
     )
-    assert compute_result_hash(
-        _text_result(json.dumps(shot_1)), tool_name="capture_web_screenshot"
-    ) != compute_result_hash(
-        _text_result(json.dumps({**shot_2, "bytes": 4097})), tool_name="capture_web_screenshot"
+
+    searx_1 = {
+        "status": "success",
+        "artifact_id": "20270101T010101000001Z-searxng-search-q",
+        "artifact_dir": "/users/u1/tasks/t1/s1",
+        "raw_file": "/users/u1/tasks/t1/s1/searxng_results.json",
+        "normalized_file": "/users/u1/tasks/t1/s1/searxng_results.normalized.json",
+        "manifest": "/users/u1/tasks/t1/s1/manifest.json",
+    }
+    searx_2 = {
+        **searx_1,
+        "artifact_id": "20270101T020202000002Z-searxng-search-q",
+        "artifact_dir": "/users/u1/tasks/t1/s2",
+        "raw_file": "/users/u1/tasks/t1/s2/searxng_results.json",
+        "normalized_file": "/users/u1/tasks/t1/s2/searxng_results.normalized.json",
+        "manifest": "/users/u1/tasks/t1/s2/manifest.json",
+    }
+    assert compute_result_hash(_text_result(json.dumps(searx_1)), tool_name="searxng") != compute_result_hash(
+        _text_result(json.dumps(searx_2)), tool_name="searxng"
     )
 
-    # Request / notification ID tools ignore only their exact top-level generated IDs.
     req_1 = _text_result(json.dumps({"status": "denied", "request_id": "ar_111", "message": "Denied"}))
     req_2 = _text_result(json.dumps({"status": "denied", "request_id": "ar_222", "message": "Denied"}))
     for access_tool in ("request_access", "propose_access_change", "apply_change", "ask_about_change"):
-        assert compute_result_hash(req_1, tool_name=access_tool) == compute_result_hash(
+        assert compute_result_hash(req_1, tool_name=access_tool) != compute_result_hash(
             req_2, tool_name=access_tool
         )
 
@@ -992,7 +1001,7 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
     notify_2 = _text_result(
         json.dumps({"status": "success", "notification_id": "n_2", "correlation_id": "notify_2", "message": "hi"})
     )
-    assert compute_result_hash(notify_1, tool_name="notify_user") == compute_result_hash(
+    assert compute_result_hash(notify_1, tool_name="notify_user") != compute_result_hash(
         notify_2, tool_name="notify_user"
     )
 
@@ -1027,7 +1036,7 @@ def test_mcp_web_broker_and_nested_ua_data_fields_always_count_as_different() ->
                 f"{tool_name!r} JSON text wrongly ignored {field!r}"
             )
 
-    # Nested inside a UA tool's data (even a UA tool that ignores top-level artifact_id or request_id).
+    # Nested inside a UA tool's JSON data.
     ua_nested_base = {
         "status": "success",
         "artifact_id": "20270101T010101Z-brave-web-search-q",
@@ -1070,7 +1079,7 @@ def test_mcp_web_broker_and_nested_ua_data_fields_always_count_as_different() ->
             != ua_nested_hash
         ), f"Nested dict {field!r} in brave_web_search_artifact was wrongly ignored"
 
-    # Cross-tool isolation: a key ignored for tool A is NOT ignored for tool B.
+    # Top-level generated IDs on UA tools always count as different too.
     assert compute_result_hash(
         _text_result(json.dumps({"status": "ok", "request_id": "req-1"})),
         tool_name="brave_web_search_artifact",
@@ -1303,6 +1312,212 @@ def test_growing_grep_counts_next_to_saved_paths_never_warn_or_refuse_in_real_ag
         assert res["status"] == "success"
         text = _result_text(res)
         assert text == f"workspace/tool_results/a.log:{i}\n/tmp/ua-build/run.log:{i + 6}"
+        assert "Repeated call notice:" not in text
+        assert "Refused repeated call" not in text
+
+
+def test_real_searxng_with_changing_saved_results_never_warns_or_refuses_in_real_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real searxng tool in a real Strands Agent (enforce mode): changing saved CSV/JSON never warns or refuses."""
+
+    from custom_tools import web_service_tools as web_tools
+    from tests.task_work_support import set_agent_ref
+
+    class _FakeTaskManager:
+        current_task_id = "task_searxng_guard"
+
+        def get_task_info(self, _task_id: str):
+            return SimpleNamespace(meta=SimpleNamespace(conversation_id="conv_searxng_guard"))
+
+    class _FakeResearchAgent:
+        team_id = "team_searxng_guard"
+        id = "agent_searxng_guard"
+        named_agent_type = "WebResearchAgent"
+        task_manager = _FakeTaskManager()
+        authorization_config = {"enabled": False}
+
+        def __init__(self, workspace_dir: Path) -> None:
+            self.workspace_dir = str(workspace_dir)
+
+    class _FakeHttpResponse:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def __init__(self, *, text: str = "", payload: Any = None) -> None:
+            self._payload = payload
+            self.text = text if payload is None else json.dumps(payload)
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._payload
+
+    set_agent_ref(_FakeResearchAgent(tmp_path))
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://searxng.test:8080")
+    monkeypatch.setenv("SEARXNG_TIMEOUT_SECONDS", "5")
+
+    # Case 1: output_format="csv", where a row after the first 4,000 chars changes each call with constant length.
+    csv_prefix = "title,url\n" + ("row-static,https://example.com/static-item-0000000000\n" * 80)
+    assert len(csv_prefix) > web_tools.DEFAULT_INLINE_CHARS
+    csv_calls = 0
+
+    def _fake_csv_post(url: str, **_kwargs: Any) -> _FakeHttpResponse:
+        nonlocal csv_calls
+        assert url == "http://searxng.test:8080/search"
+        csv_calls += 1
+        return _FakeHttpResponse(text=f"{csv_prefix}tail-row-{csv_calls},https://example.com/tail-{csv_calls}\n")
+
+    monkeypatch.setattr(web_tools.requests, "post", _fake_csv_post)
+    guard_csv = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    csv_args = {"operation": "search", "query": "status csv", "output_format": "csv"}
+    csv_agent = Agent(
+        model=_ScriptedStepsModel([[(f"sc_{i}", "searxng", csv_args)] for i in range(1, 6)]),
+        tools=[web_tools.searxng],
+        hooks=[guard_csv],
+        callback_handler=None,
+    )
+    asyncio.run(csv_agent.invoke_async("search csv"))
+
+    assert csv_calls == 5
+    csv_results = _collect_tool_results(csv_agent)
+    saved_csv_bodies: list[str] = []
+    for i in range(1, 6):
+        res = csv_results[f"sc_{i}"]
+        assert res["status"] == "success"
+        text = _result_text(res)
+        assert "Repeated call notice:" not in text
+        assert "Refused repeated call" not in text
+        payload = json.loads(res["content"][0]["text"])
+        saved_csv_bodies.append(Path(payload["path"]).read_text(encoding="utf-8"))
+    assert len(set(saved_csv_bodies)) == 5
+
+    # Case 2: output_format="json" with max_results=5, where only the 6th saved result changes each call.
+    static_top_five = [
+        {"title": f"Top {k}", "url": f"https://example.com/top-{k}", "content": f"snippet {k}"}
+        for k in range(1, 6)
+    ]
+    json_calls = 0
+
+    def _fake_json_post(url: str, **_kwargs: Any) -> _FakeHttpResponse:
+        nonlocal json_calls
+        assert url == "http://searxng.test:8080/search"
+        json_calls += 1
+        return _FakeHttpResponse(
+            payload={
+                "query": "status json",
+                "number_of_results": 6,
+                "results": [
+                    *static_top_five,
+                    {
+                        "title": f"Sixth v{json_calls}",
+                        "url": f"https://example.com/sixth-{json_calls}",
+                        "content": f"changing body {json_calls}",
+                    },
+                ],
+            }
+        )
+
+    monkeypatch.setattr(web_tools.requests, "post", _fake_json_post)
+    guard_json = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    json_args = {"operation": "search", "query": "status json", "output_format": "json", "max_results": 5}
+    json_agent = Agent(
+        model=_ScriptedStepsModel([[(f"sj_{i}", "searxng", json_args)] for i in range(1, 6)]),
+        tools=[web_tools.searxng],
+        hooks=[guard_json],
+        callback_handler=None,
+    )
+    asyncio.run(json_agent.invoke_async("search json"))
+
+    assert json_calls == 5
+    json_results = _collect_tool_results(json_agent)
+    saved_sixth_titles: list[str] = []
+    for i in range(1, 6):
+        res = json_results[f"sj_{i}"]
+        assert res["status"] == "success"
+        text = _result_text(res)
+        assert "Repeated call notice:" not in text
+        assert "Refused repeated call" not in text
+        payload = json.loads(res["content"][0]["text"])
+        raw_saved = json.loads(Path(payload["raw_file"]).read_text(encoding="utf-8"))
+        saved_sixth_titles.append(raw_saved["results"][5]["title"])
+    assert saved_sixth_titles == [f"Sixth v{i}" for i in range(1, 6)]
+
+
+def test_monitoring_tool_warning_result_never_warns_or_refuses_in_real_agent() -> None:
+    """Real Strands Agent in enforce mode: a tool's own warning JSON rising each call is never ignored or refused."""
+
+    # Case 1: monitoring tool with numeric warning_stage and rising used_percent.
+    call_n = 0
+
+    @tool
+    def check_disk_pressure(host: str) -> str:
+        """Return a monitoring JSON warning whose values rise on every call."""
+        nonlocal call_n
+        call_n += 1
+        return json.dumps(
+            {
+                "status": "warning",
+                "warning_stage": call_n,
+                "used_percent": 90 + call_n,
+                "host": host,
+            }
+        )
+
+    guard1 = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    agent1 = Agent(
+        model=_ScriptedStepsModel([[(f"m1_{i}", "check_disk_pressure", {"host": "db-1"})] for i in range(1, 6)]),
+        tools=[check_disk_pressure],
+        hooks=[guard1],
+        callback_handler=None,
+    )
+    asyncio.run(agent1.invoke_async("check disk"))
+
+    assert call_n == 5
+    results1 = _collect_tool_results(agent1)
+    for i in range(1, 6):
+        res = results1[f"m1_{i}"]
+        assert res["status"] == "success"
+        text = _result_text(res)
+        assert f'"used_percent": {90 + i}' in text
+        assert "Repeated call notice:" not in text
+        assert "Refused repeated call" not in text
+
+    # Case 2: even if a tool's own first block uses a UA warning_stage name, it is NOT skipped.
+    call_k = 0
+
+    @tool
+    def check_budget_mirror(scope: str) -> str:
+        """Return a first-block warning using a UA warning_stage value with rising usage."""
+        nonlocal call_k
+        call_k += 1
+        return json.dumps(
+            {
+                "status": "warning",
+                "warning_stage": WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
+                "used_percent": 90 + call_k,
+                "scope": scope,
+            }
+        )
+
+    guard2 = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    agent2 = Agent(
+        model=_ScriptedStepsModel([[(f"m2_{i}", "check_budget_mirror", {"scope": "prod"})] for i in range(1, 6)]),
+        tools=[check_budget_mirror],
+        hooks=[guard2],
+        callback_handler=None,
+    )
+    asyncio.run(agent2.invoke_async("check mirror"))
+
+    assert call_k == 5
+    results2 = _collect_tool_results(agent2)
+    for i in range(1, 6):
+        res = results2[f"m2_{i}"]
+        assert res["status"] == "success"
+        text = _result_text(res)
+        assert f'"used_percent": {90 + i}' in text
         assert "Repeated call notice:" not in text
         assert "Refused repeated call" not in text
 
