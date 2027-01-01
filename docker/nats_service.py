@@ -54,7 +54,6 @@ from ua_kernel.nats_service_config import (
     NATS_URL_ENV,
     local_nats_url,
     read_nats_startup_output,
-    resolve_nats_service_root,
 )
 from runtime_settings.transport import reject_removed_nats_auth_env_vars
 
@@ -374,6 +373,9 @@ def start_local_nats(
     NKeys in ``layout.trust_authority_dir`` (mode 0600), writes the operator-mode server config,
     and records ``BUNDLED_NATS_STORE_DIR_ENV`` in ``env`` once the server is ready.
 
+    The server keeps everything in ``layout.nats_service_dir``. The bundle, whose service
+    folders do not follow the instance folder, names its own ``service_root``.
+
     A start that fails after launching the server (it timed out, its startup log
     could not be read, or it was interrupted) stops and reaps that server before
     raising. The caller never receives the process when the start fails, and the
@@ -387,7 +389,7 @@ def start_local_nats(
             "Rebuild the image with INSTALL_NATS=true or set TEAM_LOCAL_NATS_ENABLED=false "
             "and configure NATS_URL/NATS_SERVERS for an external server."
         )
-    root = service_root or resolve_nats_service_root(env)
+    root = service_root or layout.nats_service_dir
     data_dir = root / _STORE_DIR_NAME
     log_dir = root / "log"
     data_dir.mkdir(parents=True, exist_ok=True)
