@@ -126,7 +126,11 @@ lines:
   steps for `ScriptedEvalModel`.
 - `_reply_from_kv(keys, ...)` and `_last_tool_text(ctx)` — read actual tool
   results inside the scripted model so replay breaks if a tool or fixture stops
-  working. Never hardcode the expected answer inside the replay script.
+  working. Never hardcode the expected answer inside the replay script. Note
+  that `file_read` starts its output with a `Path: <file>` line followed by a
+  blank line, so read the file body after `\n\n`
+  (`_last_tool_text(ctx).partition("\n\n")[2]`) when parsing raw lines instead
+  of `NAME=value` fields.
 - `_build_scorer(fields=..., required_tools=..., extra=...)` — checks standalone
   `NAME=value` lines at the end of the answer, checks required tool calls, and
   runs any extra workspace checks using `read_workspace_text` (which uses
@@ -139,7 +143,7 @@ def _model_count_entries(_l: InstanceLayout, _t: str) -> ScriptedEvalModel:
     state: dict[str, int] = {}
 
     def _write(ctx: ScriptedStepContext) -> ScriptedReply:
-        lines = [line for line in _last_tool_text(ctx).splitlines() if line.strip()]
+        lines = [line for line in _last_tool_text(ctx).partition("\n\n")[2].splitlines() if line.strip()]
         state["count"] = len(lines)
         return _tool_step("file_write", {"path": "summary.txt", "content": f"COUNT={state['count']}\n"})
 

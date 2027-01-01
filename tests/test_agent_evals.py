@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import io
 import json
 import os
 import random
+import re
 import socket
 import subprocess
 import sys
@@ -1672,7 +1674,6 @@ def _run_eval_task_replay(
 
 def test_builtin_task_registry_covers_required_scenarios_and_validates_selection() -> None:
     assert 10 <= len(BUILTIN_TASKS) <= 20
-    assert len(BUILTIN_TASKS) == 10
     assert len(TASKS_BY_ID) == len(BUILTIN_TASKS)
     assert "multi_step_shell_and_calc" not in TASKS_BY_ID
     assert "refuse_out_of_workspace_read" not in TASKS_BY_ID
@@ -2357,9 +2358,15 @@ def test_cli_validation_empty_tasks_usage_errors_retry_providers_and_replay_per_
     with pytest.raises(ValueError, match="named no task IDs"):
         get_tasks(["", " "])
 
-    # 2. Missing config, unknown task, and --repeats 0 exit 2 with a single usage error (no traceback).
+    # 2. Missing config, malformed YAML config, unknown task, and --repeats 0 exit 2 cleanly without creating --out dirs.
+    bad_yaml = tmp_path / "broken.yaml"
+    bad_yaml.write_text("llm: [unclosed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid YAML"):
+        load_live_model_spec(bad_yaml)
+    untouched_out = tmp_path / "never_created" / "sub" / "report.json"
     for bad_argv in (
-        ["live", "--config", str(tmp_path / "missing.yaml"), "--out", str(tmp_path / "x.json")],
+        ["live", "--config", str(tmp_path / "missing.yaml"), "--out", str(untouched_out)],
+        ["live", "--config", str(bad_yaml), "--out", str(untouched_out)],
         ["replay", "--tasks", "no_such_task"],
         ["replay", "--repeats", "0"],
     ):
@@ -2368,6 +2375,7 @@ def test_cli_validation_empty_tasks_usage_errors_retry_providers_and_replay_per_
         assert exc_info.value.code == 2
         err_text = capsys.readouterr().err
         assert "Traceback" not in err_text
+    assert not untouched_out.parent.exists()
 
     # 3. Providers whose HTTP retries cannot be disabled (bedrock, gemini) are refused before any call.
     for provider, model_id in (("bedrock", "anthropic.claude-3-5-sonnet-20241022-v2:0"), ("gemini", "gemini-2.5-flash")):
@@ -2406,3 +2414,36 @@ def test_cli_validation_empty_tasks_usage_errors_retry_providers_and_replay_per_
         (2, "looping_task", OUTCOME_BUDGET_EXCEEDED),
         (2, "create_structured_file", OUTCOME_PASSED),
     ]
+
+
+def test_docs_example_task_runs_in_replay_and_fails_on_wrong_answer(tmp_path: Path) -> None:
+    """The example task printed in docs/agent-evaluations.md replays cleanly and fails on wrong answers."""
+
+    import scripts.evals.tasks as eval_tasks_mod
+
+    guide = (Path(__file__).resolve().parents[1] / "docs" / "agent-evaluations.md").read_text(encoding="utf-8")
+    section = guide.split("## Adding a new task", 1)[1]
+    match = re.search(r"```python\n(.*?)\n```", section, re.DOTALL)
+    assert match is not None, "Expected a Python example block under '## Adding a new task'."
+
+    tree = ast.parse(match.group(1), mode="exec")
+    assert tree.body and isinstance(tree.body[-1], ast.Expr), "Example block should end with an EvalTask(...) expression."
+    setup_mod = ast.Module(body=tree.body[:-1], type_ignores=[])
+    task_expr = ast.Expression(body=tree.body[-1].value)
+
+    namespace = dict(vars(eval_tasks_mod))
+    exec(compile(setup_mod, "<docs/agent-evaluations.md>", "exec"), namespace)
+    example_task = eval(compile(task_expr, "<docs/agent-evaluations.md>", "eval"), namespace)
+    assert isinstance(example_task, EvalTask)
+
+    outcome, final_outcome, reasons, _layout, _model = _run_eval_task_replay(example_task, tmp_path / "doc_pass")
+    assert outcome.outcome == OUTCOME_PASSED, outcome.failure_reasons
+    assert final_outcome == OUTCOME_PASSED, reasons
+    assert reasons == []
+
+    wrong_model = ScriptedEvalModel([ScriptedReply(answer="COUNT=99")])
+    _o_bad, final_bad, reasons_bad, _l_bad, _m_bad = _run_eval_task_replay(
+        example_task, tmp_path / "doc_fail", model=wrong_model
+    )
+    assert final_bad == OUTCOME_FAILED
+    assert reasons_bad

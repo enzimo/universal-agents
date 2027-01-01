@@ -510,10 +510,14 @@ def load_live_model_spec(config_path: str | Path, *, env_file: str | Path | None
     else:
         env_values = {v: r.strip() for v in _SHELL_MODEL_KEY_VARS if (r := get_env_with_file_fallback(v)) and r.strip()}
 
+    import yaml
     from config_loader import load_runtime_config_file
 
     with isolated_eval_environment(None, allow_proxy=False):
-        cfg = load_runtime_config_file(resolved_cfg)
+        try:
+            cfg = load_runtime_config_file(resolved_cfg)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid YAML in --config {resolved_cfg}: {exc}") from exc
 
     llm, agent_cfg = cfg.llm, getattr(cfg, "agent", None)
     api_base = str(getattr(llm, "litellm_api_base", None) or "").strip() or None

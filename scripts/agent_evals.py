@@ -152,8 +152,6 @@ def _prepare_live(
     selected = list(tasks) if tasks is not None else eval_tasks.get_tasks()
     if not selected:
         raise ValueError("No evaluation tasks selected.")
-    validated_out = _validate_out_path(out_path, required=True)
-    assert validated_out is not None
     spec, env_values = harness.load_live_model_spec(config_path, env_file=env_file)
     harness.require_live_retry_control(spec.provider)
     harness.require_code_sandbox()
@@ -162,6 +160,8 @@ def _prepare_live(
         if max_model_calls is not None
         else sum(task.suggested_max_model_calls for task in selected) * repeats
     )
+    validated_out = _validate_out_path(out_path, required=True)
+    assert validated_out is not None
     return selected, validated_out, spec, env_values, call_limit
 
 
