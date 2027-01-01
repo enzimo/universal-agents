@@ -101,6 +101,12 @@ start none of them, and nothing runs on a schedule except the nightly check of
 `main`. The runner is shared and the full set takes over an hour, so it is spent
 on candidates that are published.
 
+A manual **Test Profiles** run leaves out the two parts that mostly repeat others:
+the upgrade profile (the fast tests again, on the previous minor version's
+databases) and the image stages (26 minutes without a cache). Release candidates
+always run both. Tick **release_checks** when starting a run by hand to include
+them, for example after changing a store's tables or a Dockerfile.
+
 The real-browser probes (`tests/test_*_browser.py`, such as
 `tests/test_broker_card_browser.py` for the broker cards in Web Chat, and
 `tests/test_knowledge_workspace_browser.py` for `/knowledge`) are

@@ -8,6 +8,11 @@ on:
     tags:
       - 'v*.*.*-rc.*'
   workflow_dispatch:
+    inputs:
+      release_checks:
+        description: Also run the checks release candidates get (upgrade tests, image stages)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,7 +27,9 @@ defaults:
 
 jobs:
   docs-image-build:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # A cold build takes 26 minutes and only a release needs it, so a manual run
+    # leaves it out unless asked.
+    if: (github.event_name == 'push' || inputs.release_checks)
     runs-on: [self-hosted, Linux, X64, ua-heavy, ua-linux]
     # Dockerfile and Dockerfile.bundle hold the same two stages, which
     # tests/test_ci_test_profiles.py checks, so building one file covers both.
@@ -86,7 +93,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [fast, upgrade]
+        # The upgrade tests repeat the fast ones on the previous minor version's
+        # databases, so a manual run leaves them out unless asked.
+        profile: ${{ fromJSON((github.event_name == 'push' || inputs.release_checks) && '["fast", "upgrade"]' || '["fast"]') }}
     # Each profile gets its own budget: one suite plus setup and cleanup
     # took 63 minutes on the shared runner. Never run both within that budget.
     # Checks that do not depend on the database run once, in the fast profile.

@@ -94,8 +94,7 @@ holders rather than private fields on the facade classes:
 
 `tests/test_runtime_architecture_boundaries.py` enforces zero external access to
 declared private fields on these three owners (`test_r1_external_private_field_access_ratchet`),
-permanently bans all 122 migrated private names across code and tests
-(`test_removed_agent_context_private_names_are_not_referenced`), freezes remaining
+freezes remaining
 pre-existing dynamic/undeclared private attributes and dynamic-name lookups on owner
 receivers shrink-only (`test_dynamic_owner_private_attr_ratchet`), enforces canonical
 ownership for moved helpers (with zero non-owner imports or `__all__` re-exports in

@@ -638,6 +638,19 @@ def test_ci_builds_every_image_stage_both_dockerfiles_share() -> None:
         )
 
 
+def test_release_candidates_run_the_upgrade_tests_and_image_stages_and_manual_runs_only_on_request() -> None:
+    workflow = _load_tests_workflow()
+    triggers = workflow[True]  # YAML reads the key "on" as a boolean.
+    assert triggers["push"] == {"tags": ["v*.*.*-rc.*"]}
+    assert triggers["workflow_dispatch"]["inputs"]["release_checks"]["default"] is False
+
+    wanted = "(github.event_name == 'push' || inputs.release_checks)"
+    assert workflow["jobs"]["docs-image-build"]["if"] == wanted
+    assert workflow["jobs"]["fast"]["strategy"]["matrix"]["profile"] == (
+        "${{ fromJSON(" + wanted + """ && '["fast", "upgrade"]' || '["fast"]') }}"""
+    )
+
+
 def test_policy_and_port_type_checks_run_in_one_workflow() -> None:
     """Both workflows start together, so each of these checks belongs to the fast test job only."""
 
