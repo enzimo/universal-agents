@@ -9697,14 +9697,19 @@ CI runs on a labeled self-hosted Linux runner, including the WSL 2 build host sh
 runner that scores agents on 10 small, code-checked tasks without changing
 production agent behavior. Each attempt runs through the real turn execution
 path (`custom_agents.sdk.strands`) and real tools inside a fresh throwaway
-instance folder, metering every model built during the turn (including
-compaction and inspection subagents) under a shared call counter. Offline replay
-runs in the fast test suite (`tests/test_agent_evals.py`) with scripted model
-replies and no network; opt-in live runs require explicit `--config` and `--out`
-paths, an active code sandbox, a hard model-call limit, and zero client HTTP
-retries, saving results atomically after every attempt; `compare` compares two
-versioned JSON reports while treating differences inside the baseline spread or
-below three repeats as `no difference shown`. See
+instance folder with isolated `HOME`/`XDG_*` and `config_loader`, Landlock
+network-blocked code execution (`network=False`, seccomp socket blocking),
+refusal of host-process network/external tools on call (while keeping them
+visible to the model), and attempt-wide metering across every model built
+during the turn. Offline replay runs in the fast test suite
+(`tests/test_agent_evals.py`) with scripted replies and request-derived token
+estimates; opt-in live runs validate settings, provider, API keys (including
+`*_FILE`), and non-existing `--out` up front, refuse personal sign-in and
+unbounded-retry providers, require Landlock ABI >= 4, and save results
+atomically after every attempt; `compare` compares two versioned JSON reports
+using Fisher exact for per-task completion, baseline spread + non-overlap for
+overall completion and figures, and marks errored, cut-off, unfinished, or
+provider-retried metrics `not comparable`. See
 [Agent evaluations](docs/agent-evaluations.md).
 
 ## Visual workflow coordination

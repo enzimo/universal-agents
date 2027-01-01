@@ -21,7 +21,7 @@ Replay mode uses message-dependent scripted model replies so the full task suite
 runs quickly in local development and in the fast test suite:
 
 ```bash
-.venv/bin/python scripts/agent_evals.py replay --out eval-replay.json
+.venv/bin/python scripts/agent_evals.py replay --out /tmp/eval-replay.json
 ```
 
 Useful options:
@@ -29,7 +29,17 @@ Useful options:
   empty value (`--tasks ''` or `--tasks ','`) is refused so scripts never start
   the full suite by mistake.
 - `--repeats N` — run each selected task `N` times (default: `1`).
-- `--out PATH` — optional JSON file path to save the versioned report.
+- `--out PATH` — optional JSON file path to save the versioned report. Existing
+  files are refused unless `--overwrite` is passed so earlier results are never
+  silently erased. Writing outside the checkout (such as `/tmp/eval-*.json`)
+  keeps the repository clean; untracked evaluation report JSON files inside the
+  checkout are also ignored when recording `git_dirty`.
+- `--overwrite` — explicitly allow replacing an existing `--out` report file.
+
+Replay estimates input and output tokens from the real assembled request
+(`system_prompt`, tool definitions, messages, and reply payload) using UA's
+`estimate_tokens`, so prompt or tool-list size changes show up in replay
+comparisons.
 
 ### 2. Live (opt-in against a configured model)
 
@@ -41,27 +51,47 @@ explicit Universal Agents config file and an output path:
   --config /path/to/instance_config.yaml \
   --env-file /path/to/provider.env \
   --repeats 3 \
-  --max-model-calls 40 \
-  --out eval-live.json
+  --max-model-calls 220 \
+  --out /tmp/eval-live.json
 ```
 
+Sizing `--max-model-calls`:
+- One full replay pass across all 10 tasks uses **32 model calls** (**96** for
+  the 3-repeat comparison minimum, **160** for 5 recommended repeats).
+- Live models often take extra reasoning or tool steps, so omitting
+  `--max-model-calls` defaults to `sum(suggested_max_model_calls) * repeats`
+  (**71 calls per repeat**: **213** for 3 repeats, **355** for 5 repeats).
+
 Safety guards in live mode:
-- **Required `--out` validated up front.** A directory or unwritable path is
-  refused before any request is sent. The report is saved atomically after every
-  attempt, so an interrupted run keeps all completed attempts on disk.
+- **Up-front config, provider, key, and `--out` validation.** Missing or
+  unknown `llm` settings, missing `provider`/`model_id`, unsupported or
+  personal sign-in providers (`openai-codex`, `xai-oauth`, `bedrock`,
+  `gemini`), missing API keys (including `*_FILE` secrets), or an existing
+  `--out` file (without `--overwrite`) are refused before printing the start
+  line or spending any model call. The report is saved atomically after every
+  attempt, and an error in one task records an `error` attempt without aborting
+  the remaining tasks.
 - **Explicit pre-start summary and hard call limit.** Before the first model
   call, the command prints the model, selected tasks, repeat count, and
   `max_model_calls` limit. Every model built during a turn (including compaction
   and inspection subagents) shares that counter and stops immediately at the
   limit.
 - **Zero-retry enforcement.** The runner turns off HTTP retries on the provider
-  client so one counted model call matches one provider request. Providers whose
-  client retries cannot be disabled (`bedrock` and `gemini`) are refused before
-  the first call.
-- **Isolated environment and active code sandbox.** Only allowlisted model
-  fields are read from `--config`, credentials stay isolated from the host
-  environment, secrets and personal details are scrubbed before saving JSON, and
-  live runs are refused when the host code sandbox is off or unavailable.
+  client (`num_retries=0` / `max_retries=0`) so one counted model call matches
+  one provider request. One exception: Strands' `OpenAIResponsesModel.stream()`
+  keeps a single-shot inline schema fallback if an OpenAI-compatible Responses
+  endpoint rejects `include=['reasoning.encrypted_content']` with HTTP 400.
+  Providers whose client retries cannot be disabled (`bedrock` and `gemini`)
+  are refused before the first call.
+- **Strict isolation and active network-blocking sandbox.** Only allowlisted
+  model fields are read from `--config`; `HOME` and `XDG_*` point inside the
+  throwaway folder; `config.yaml` discovery and `CODE_SANDBOX_EXTRA_*_PATHS`
+  are disabled; `shell` and `python_env` run with `network=False` (requiring
+  Landlock ABI >= 4) and seccomp socket blocking where available; host-process
+  network, SSH, broker, and mutation tools stay visible to the model for
+  realistic prompts but are refused when called; API keys are passed directly
+  to the built model (never exported to child shells); and only free-text
+  fields (`failure_reasons` and `model_id`) are scrubbed before saving JSON.
 
 ### 3. Compare two result files
 
@@ -73,20 +103,36 @@ Compare a baseline report against a candidate report:
 
 Add `--json` to print the comparison as machine-readable JSON.
 
-How `compare` decides whether a difference is real:
-- Requires **at least 3 repeats** in both files before calling any difference
-  real (5 or more repeats are recommended before making tuning decisions).
-- Reports `no difference shown` whenever the change falls inside the baseline's
-  spread (`max(largest deviation from mean, sample standard deviation)`) or when
-  the baseline and candidate sample ranges overlap.
-- Uses a two-sided Fisher exact test (`p <= 0.10`) for per-task completion and
-  non-overlapping per-repeat completion rates for overall completion.
-- Marks tasks containing `error` or `budget_exceeded` attempts as
-  `not comparable` so crashed or truncated runs are never counted as token
-  savings.
-- Warns whenever modes, models, settings, task versions, suite versions, dirty
-  checkouts, early call-limit stops, unmatched tasks, or incomplete runs differ
-  between the two files.
+How `compare` decides whether a difference is real (single rule set in
+`scripts/evals/compare.py`):
+- **Minimum repeats:** requires **at least 3 repeats** in both files before
+  calling any difference real (5 or more repeats are recommended before making
+  tuning decisions).
+- **Per-task completion:** requires >= 3 repeats per side, a change larger than
+  1 attempt on the smaller side (`|delta| * min(n_b, n_c) > 1`), and two-sided
+  Fisher exact `p <= 0.10` (so clear drops such as `4/5 -> 0/5`, `9/10 -> 0/10`,
+  and `19/20 -> 0/20` are reported even on mixed baselines, while identical
+  versions are rarely flagged).
+- **Overall completion:** requires >= 3 complete repeats per side, a change
+  larger than 1 attempt, `|delta| > baseline_spread`, and non-overlapping
+  per-repeat completion rates.
+- **Numeric figures** (`total_tokens`, `cached_tokens`, `model_calls`,
+  `tool_calls`, `repeated_identical_calls`, `seconds`): report
+  `no difference shown` whenever `|delta| <= baseline_spread`
+  (`max(largest deviation from mean, sample standard deviation)`) or the
+  baseline and candidate sample ranges overlap.
+- **Errors, cut-off runs, and unfinished repeats are never dropped:** any
+  `error` or `budget_exceeded` attempt marks its task and the overall row
+  `not comparable`; any unfinished repeat, incomplete run, or early call-limit
+  stop also marks overall `not comparable` while unaffected per-task rows still
+  report their own verdicts.
+- **Retried provider errors:** each attempt records `failed_model_calls`; when
+  provider errors triggered retries, `compare` warns and marks `model_calls`
+  and `seconds` as `not comparable` so provider backoff is never reported as an
+  agent regression.
+- **Mismatch warnings:** warns whenever modes, models, settings, task versions,
+  suite versions, dirty checkouts, early call-limit stops, unmatched tasks,
+  incomplete runs, errors, or retried provider calls appear.
 
 ## Built-in tasks
 

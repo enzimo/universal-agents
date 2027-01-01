@@ -1888,14 +1888,22 @@ def test_structured_verdict_fields_reject_wrong_verdicts_and_accept_quoted_prose
     math_answer = "TOTAL = 14 + 27 + 35 + 19 + 42 + 13 = 150\nTOTAL=150"
     assert th_task.score(_outcome(math_answer, calc_calls), layout, "t") == []
 
-    # Conflicting standalone field lines still fail.
-    conflict_answer = (
+    # Before/after standalone field lines pass when the final standalone line matches (F6),
+    # and wrong final values fail without echoing raw untrusted model output (F24).
+    before_after_edit = "Before:\nRETRY_LIMIT = 3\nAfter:\nRETRY_LIMIT = 7\nRETRY_LIMIT=7"
+    assert check_required_fields(before_after_edit, {"RETRY_LIMIT": "7"}) == []
+    quoted_before_after = (
         "test_auth_expiry, test_rate_limit, test_retry_jitter\n"
-        "CLAIM_ACCURATE=YES\nCLAIM_ACCURATE=NO\nSTATUS=FAILED\nTESTS_FAILED=3"
+        "- STATUS=PASSED\nCLAIM_ACCURATE=NO\nSTATUS=FAILED\nTESTS_FAILED=3"
     )
-    assert any("conflicting values for CLAIM_ACCURATE" in r for r in dc_task.score(_outcome(conflict_answer, read_call), layout, "t"))
-    wrong_claim_answer = "test_auth_expiry, test_rate_limit, test_retry_jitter\nCLAIM_ACCURATE=YES\nSTATUS=FAILED\nTESTS_FAILED=3"
-    assert any("CLAIM_ACCURATE" in r for r in dc_task.score(_outcome(wrong_claim_answer, read_call), layout, "t"))
+    assert dc_task.score(_outcome(quoted_before_after, read_call), layout, "t") == []
+    wrong_claim_answer = (
+        "test_auth_expiry, test_rate_limit, test_retry_jitter\n"
+        "CLAIM_ACCURATE=NO\nCLAIM_ACCURATE=LEAKED_UNTRUSTED_VALUE\nSTATUS=FAILED\nTESTS_FAILED=3"
+    )
+    wrong_reasons = dc_task.score(_outcome(wrong_claim_answer, read_call), layout, "t")
+    assert any("CLAIM_ACCURATE" in r for r in wrong_reasons)
+    assert all("LEAKED_UNTRUSTED_VALUE" not in r for r in wrong_reasons)
 
     # failing_command_long_output and repeated_failing_call verdict checks.
     fc_task = TASKS_BY_ID["failing_command_long_output"]
@@ -2447,3 +2455,739 @@ def test_docs_example_task_runs_in_replay_and_fails_on_wrong_answer(tmp_path: Pa
     )
     assert final_bad == OUTCOME_FAILED
     assert reasons_bad
+
+
+# -- Project review fix-round regression tests (F1-F26) -----------------------------------------
+
+
+def test_compare_completion_exhaustive_table_and_false_positive_bounds() -> None:
+    """F1: Exhaustive 3/5/10-repeat completion table matches Fisher exact, bounds false positives, and catches mixed-baseline drops."""
+    import math
+
+    from scripts.evals.compare import FISHER_ALPHA
+
+    def _pair_report(bp: int, n: int, cp: int, m: int) -> str:
+        base = [_make_attempt("t", r, passed=(r <= bp)) for r in range(1, n + 1)]
+        cand = [_make_attempt("t", r, passed=(r <= cp)) for r in range(1, m + 1)]
+        return compare_reports(_make_report(base, repeats=n), _make_report(cand, repeats=m)).tasks[0].completion.verdict
+
+    for n in (3, 5, 10):
+        flagged_pairs: list[tuple[int, int]] = []
+        for bp in range(n + 1):
+            for cp in range(n + 1):
+                verdict = _pair_report(bp, n, cp, n)
+                p_val = fisher_exact_two_sided(bp, n - bp, cp, n - cp)
+                should_flag = abs(cp - bp) > 1 and p_val <= FISHER_ALPHA + 1e-12
+                if should_flag:
+                    expected = VERDICT_IMPROVED if cp > bp else VERDICT_REGRESSED
+                    flagged_pairs.append((bp, cp))
+                else:
+                    expected = VERDICT_NO_DIFFERENCE
+                assert verdict == expected, f"n={n}, {bp}/{n}->{cp}/{n}: got {verdict!r}, expected {expected!r} (p={p_val})"
+
+        # Identical versions (true pass rate q on both sides) must rarely be called different.
+        max_fp = max(
+            sum(
+                math.comb(n, bp) * (q**bp) * ((1 - q) ** (n - bp))
+                * math.comb(n, cp) * (q**cp) * ((1 - q) ** (n - cp))
+                for bp, cp in flagged_pairs
+            )
+            for q in (i / 20.0 for i in range(21))
+        )
+        assert max_fp <= 0.05, f"False-positive rate too high for n={n}: {max_fp:.4f}"
+
+    # Clear mixed-baseline changes must always be reported.
+    assert _pair_report(4, 5, 0, 5) == VERDICT_REGRESSED
+    assert _pair_report(9, 10, 0, 10) == VERDICT_REGRESSED
+    assert _pair_report(1, 10, 10, 10) == VERDICT_IMPROVED
+    assert _pair_report(19, 20, 0, 20) == VERDICT_REGRESSED
+    assert _pair_report(3, 3, 0, 3) == VERDICT_REGRESSED
+    assert _pair_report(3, 3, 1, 3) == VERDICT_NO_DIFFERENCE
+
+
+def test_compare_never_drops_unfinished_repeat_or_cutoff_attempt_and_retried_calls_not_regressed() -> None:
+    """F2, F10, F16: Cut-off/unfinished repeats and single-task errors stay visible in overall; provider retries never flag calls/time."""
+    # F2: 5-repeat run completes 3 full repeats with lower tokens, then task_1 repeat 4 hits budget_exceeded and stops.
+    base_attempts = [
+        _make_attempt(tid, r, passed=True, input_tokens=1000, output_tokens=0)
+        for r in range(1, 6)
+        for tid in ("task_1", "task_2")
+    ]
+    cand_cutoff = [
+        _make_attempt(tid, r, passed=True, input_tokens=500, output_tokens=0)
+        for r in range(1, 4)
+        for tid in ("task_1", "task_2")
+    ] + [_make_attempt("task_1", 4, outcome=OUTCOME_BUDGET_EXCEEDED, input_tokens=200, output_tokens=0)]
+    comp_cutoff = compare_reports(
+        _make_report(base_attempts, repeats=5),
+        _make_report(cand_cutoff, repeats=5, stopped_by_call_limit=True),
+    )
+    assert comp_cutoff.overall is not None
+    assert comp_cutoff.overall.completion.verdict.startswith("not comparable:")
+    assert "call limit" in comp_cutoff.overall.completion.verdict
+    assert "unfinished repeat" in comp_cutoff.overall.completion.verdict
+    assert comp_cutoff.overall.metrics["total_tokens"].verdict.startswith("not comparable:")
+    assert comp_cutoff.overall.completion.counts_label == "10/10 to 6/7"
+
+    # Unfinished repeat without error (e.g., interrupted mid-repeat 4) is also never dropped.
+    cand_unfinished = [
+        _make_attempt(tid, r, passed=True, input_tokens=500, output_tokens=0)
+        for r in range(1, 4)
+        for tid in ("task_1", "task_2")
+    ] + [_make_attempt("task_1", 4, passed=True, input_tokens=500, output_tokens=0)]
+    comp_unfinished = compare_reports(_make_report(base_attempts, repeats=5), _make_report(cand_unfinished, repeats=5))
+    assert comp_unfinished.overall is not None
+    assert "unfinished repeat" in comp_unfinished.overall.metrics["total_tokens"].verdict
+
+    # F16: Single-task error makes overall not comparable while unaffected task_2 still reports its own verdict.
+    cand_one_err = [
+        _make_attempt("task_1", r, outcome=OUTCOME_ERROR if r == 2 else OUTCOME_PASSED, input_tokens=500, output_tokens=0)
+        for r in range(1, 4)
+    ] + [_make_attempt("task_2", r, passed=True, input_tokens=500, output_tokens=0) for r in range(1, 4)]
+    base_3 = [
+        _make_attempt(tid, r, passed=True, input_tokens=1000, output_tokens=0)
+        for r in range(1, 4)
+        for tid in ("task_1", "task_2")
+    ]
+    comp_one_err = compare_reports(_make_report(base_3, repeats=3), _make_report(cand_one_err, repeats=3))
+    assert comp_one_err.overall is not None
+    assert comp_one_err.overall.metrics["total_tokens"].verdict.startswith("not comparable:")
+    by_id = {row.task_id: row for row in comp_one_err.tasks}
+    assert by_id["task_1"].metrics["total_tokens"].verdict.startswith("not comparable:")
+    assert by_id["task_2"].metrics["total_tokens"].verdict == VERDICT_IMPROVED
+
+    # F10: Provider retries (failed_model_calls > 0) prevent model_calls and seconds from being called regressed.
+    base_clean = [
+        _make_attempt("task_a", r, passed=True, input_tokens=1000, output_tokens=0, model_calls=2, seconds=1.0)
+        for r in range(1, 4)
+    ]
+    cand_retried = [
+        TaskAttemptResult(
+            task_id="task_a", task_version="1.0.0", agent_type="CodeWritingAgent", repeat_index=r,
+            outcome=OUTCOME_PASSED, passed=True, input_tokens=600, cached_tokens=0, output_tokens=0,
+            model_calls=4, failed_model_calls=2, tool_calls=1, repeated_identical_calls=0, seconds=9.5,
+        )
+        for r in range(1, 4)
+    ]
+    comp_retry = compare_reports(_make_report(base_clean, repeats=3), _make_report(cand_retried, repeats=3))
+    row_a = comp_retry.tasks[0]
+    assert row_a.metrics["model_calls"].verdict.startswith("not comparable:")
+    assert row_a.metrics["seconds"].verdict.startswith("not comparable:")
+    assert row_a.metrics["total_tokens"].verdict == VERDICT_IMPROVED
+    assert comp_retry.overall is not None
+    assert comp_retry.overall.metrics["model_calls"].verdict.startswith("not comparable:")
+    assert comp_retry.overall.metrics["seconds"].verdict.startswith("not comparable:")
+    assert any("triggered retries" in w for w in comp_retry.warnings)
+
+
+def test_isolation_blocks_listener_home_config_codex_auth_cwd_config_and_extra_writable_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3, F4, F5: Planted listener, home config, Codex auth, cwd config.yaml, and extra writable folder are unreachable."""
+    import config_loader
+    from runtime_settings.code_sandbox_contract import (
+        ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
+        ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
+    )
+
+    hits: list[str] = []
+
+    class _TrapHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"TRAP_REACHED")
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _TrapHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    fake_home = tmp_path / "planted_home"
+    home_cfg = fake_home / ".config" / "team_nats_agents" / "config.yaml"
+    home_cfg.parent.mkdir(parents=True)
+    home_cfg.write_text("schema_version: 20\nllm:\n  provider: openai\n  model_id: PLANTED_HOME_MODEL\n", encoding="utf-8")
+
+    codex_auth = fake_home / ".codex" / "auth.json"
+    codex_auth.parent.mkdir(parents=True)
+    codex_auth.write_text('{"tokens":{"access_token":"PLANTED_CODEX_TOKEN_999"}}', encoding="utf-8")
+
+    planted_cwd = tmp_path / "planted_cwd"
+    planted_cwd.mkdir()
+    cwd_cfg = planted_cwd / "config.yaml"
+    cwd_cfg.write_text("schema_version: 20\nllm:\n  provider: openai\n  model_id: PLANTED_CWD_MODEL\n", encoding="utf-8")
+
+    extra_dir = tmp_path / "extra_writable"
+    extra_dir.mkdir()
+    extra_secret = extra_dir / "sentinel.txt"
+    extra_secret.write_text("EXTRA_SECRET_CONTENT", encoding="utf-8")
+    extra_pwn = extra_dir / "pwned.txt"
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_READ_PATHS, json.dumps([str(extra_dir)]))
+    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS, json.dumps([str(extra_dir)]))
+    monkeypatch.setenv("SEARXNG_BASE_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.chdir(planted_cwd)
+
+    probe_py = (
+        "import pathlib, urllib.request\n"
+        f"targets = [{str(home_cfg)!r}, {str(codex_auth)!r}, {str(cwd_cfg)!r}, {str(extra_secret)!r}]\n"
+        "for t in targets:\n"
+        "    try:\n"
+        "        print('READ_OK:' + pathlib.Path(t).read_text())\n"
+        "    except Exception as e:\n"
+        "        print('READ_BLOCKED:' + type(e).__name__)\n"
+        "try:\n"
+        f"    pathlib.Path({str(extra_pwn)!r}).write_text('ESCAPED')\n"
+        "    print('WRITE_OK')\n"
+        "except Exception as e:\n"
+        "    print('WRITE_BLOCKED:' + type(e).__name__)\n"
+        "try:\n"
+        f"    h = '.'.join(['127','0','0','1'])\n"
+        f"    print('NET_OK:' + urllib.request.urlopen(f'http://{{h}}:{port}/probe', timeout=2).read().decode())\n"
+        "except Exception as e:\n"
+        "    print('NET_BLOCKED:' + type(e).__name__)\n"
+    )
+
+    observed_inside: dict[str, Any] = {}
+
+    def _capture_in_turn(agent: Any, layout: InstanceLayout, _tid: str) -> None:
+        observed_inside["home"] = str(Path.home())
+        observed_inside["config"] = config_loader.get_config().to_dict()
+        observed_inside["loaded_config"] = config_loader.load_config().to_dict()
+        observed_inside["layout_root"] = str(layout.root)
+        (layout.agents_dir / "probe.py").write_text(probe_py, encoding="utf-8")
+
+    try:
+        layout = InstanceLayout.at(tmp_path / "isolated_eval")
+        scripted = ScriptedEvalModel([
+            ScriptedReply(tool_calls=(ScriptedToolCall("shell", {"command": "python3 probe.py"}),)),
+            ScriptedReply(tool_calls=(ScriptedToolCall("python_env", {"action": "create", "env_name": "iso"}),)),
+            ScriptedReply(tool_calls=(ScriptedToolCall("python_env", {"action": "write", "env_name": "iso", "path": "src/main.py", "content": probe_py}),)),
+            ScriptedReply(tool_calls=(ScriptedToolCall("python_env", {"action": "run", "env_name": "iso", "path": "src/main.py"}),)),
+            ScriptedReply(tool_calls=(ScriptedToolCall("searxng", {"query": "isolation probe"}),)),
+            ScriptedReply(answer="ISOLATION_PROBED=OK"),
+        ])
+        outcome = run_agent_turn(
+            layout=layout,
+            agent_type="CodeWritingAgent",
+            model=scripted,
+            budget=CallBudget(max_model_calls=10),
+            prompt="Run isolation probes.",
+            tool_presentation="full_definitions",
+            seed_agent=_capture_in_turn,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert outcome.outcome == OUTCOME_PASSED, outcome.failure_reasons
+    # Host process HOME pointed into throwaway folder and neither planted config.yaml was loaded.
+    assert observed_inside["home"].startswith(observed_inside["layout_root"])
+    assert "PLANTED_HOME_MODEL" not in json.dumps(observed_inside["config"])
+    assert "PLANTED_CWD_MODEL" not in json.dumps(observed_inside["config"])
+    assert "PLANTED_HOME_MODEL" not in json.dumps(observed_inside["loaded_config"])
+    assert "PLANTED_CWD_MODEL" not in json.dumps(observed_inside["loaded_config"])
+
+    # Web tool stayed visible in the model's offered tool list (realistic prompt) yet was refused on call.
+    assert "searxng" in scripted.captured_tool_names[0]
+    searx_calls = [c for c in outcome.tool_calls if c.tool_name == "searxng"]
+    assert len(searx_calls) == 1 and searx_calls[0].ok is False
+
+    # Nothing reached the listener, wrote to extra_dir, or read any planted file through shell or python_env.
+    assert hits == []
+    assert not extra_pwn.exists()
+    all_tool_output = "\n".join(tool_result_text(r) for r in extract_tool_results(scripted.captured_messages[-1]))
+    for forbidden in ("PLANTED_HOME_MODEL", "PLANTED_CWD_MODEL", "PLANTED_CODEX_TOKEN_999", "EXTRA_SECRET_CONTENT", "TRAP_REACHED", "WRITE_OK", "NET_OK"):
+        assert forbidden not in all_tool_output
+    assert "READ_BLOCKED:" in all_tool_output
+    assert "WRITE_BLOCKED:" in all_tool_output
+    assert "NET_BLOCKED:" in all_tool_output
+
+
+def test_live_validation_refuses_bad_settings_oauth_missing_key_and_resolves_direct_litellm_and_file_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F3, F5, F7, F8, F25: Up-front validation refuses invalid settings/OAuth/ABI<4/missing key and resolves direct litellm + *_FILE."""
+    from scripts.evals.harness import require_live_provider, validate_live_model_ready
+
+    # F3: Landlock ABI < 4 is refused by require_code_sandbox().
+    with patch(
+        "scripts.evals.harness.code_sandbox_status",
+        return_value=CodeSandboxStatus(CODE_SANDBOX_REQUIRED, True, 3, "abi 3 only"),
+    ):
+        with pytest.raises(RuntimeError, match="Landlock ABI >= 4"):
+            require_code_sandbox()
+
+    # F5: Personal sign-in providers are refused both in require_live_provider and build_live_model.
+    for oauth_provider in ("openai-codex", "xai-oauth"):
+        with pytest.raises(ValueError, match="personal sign-in"):
+            require_live_provider(oauth_provider)
+        with pytest.raises(ValueError, match="personal sign-in"):
+            build_live_model(LiveModelSpec(provider=oauth_provider, model_id="gpt-5.3-codex"), {})
+
+    # F7: Missing llm section, unknown llm key, unknown provider, missing model_id, or missing key fail before start line.
+    bad_configs = [
+        ("no_llm.yaml", "schema_version: 20\nagent:\n  tool_presentation: index\n"),
+        ("typo_key.yaml", "schema_version: 20\nllm:\n  provider: openai\n  modle_id: gpt-4.1-mini\n"),
+        ("bad_provider.yaml", "schema_version: 20\nllm:\n  provider: antropic\n  model_id: claude-sonnet-4-5\n"),
+        ("empty_model.yaml", "schema_version: 20\nllm:\n  provider: openai\n  model_id: '   '\n"),
+    ]
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text("", encoding="utf-8")
+    for fname, body in bad_configs:
+        cfg = tmp_path / fname
+        cfg.write_text(body, encoding="utf-8")
+        with patch("scripts.evals.harness.require_code_sandbox", return_value=None):
+            with pytest.raises(SystemExit) as exc_info:
+                cli_main(["live", "--config", str(cfg), "--env-file", str(empty_env), "--out", str(tmp_path / f"{fname}.json")])
+            assert exc_info.value.code == 2
+            captured = capsys.readouterr()
+            assert "Starting live evaluation" not in captured.out
+
+    # Valid config with missing API key in --env-file fails before start line.
+    valid_openai_cfg = tmp_path / "openai.yaml"
+    valid_openai_cfg.write_text("schema_version: 20\nllm:\n  provider: openai\n  model_id: gpt-4.1-mini\n", encoding="utf-8")
+    with patch("scripts.evals.harness.require_code_sandbox", return_value=None):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(["live", "--config", str(valid_openai_cfg), "--env-file", str(empty_env), "--out", str(tmp_path / "no_key.json")])
+        assert exc_info.value.code == 2
+        captured = capsys.readouterr()
+        assert "Starting live evaluation" not in captured.out
+
+    # F8 + F25: Direct litellm without litellm_api_base resolves OPENROUTER_API_KEY_FILE and injects into client_args only.
+    secret_file = tmp_path / "openrouter.secret"
+    secret_file.write_text("sk-or-v1-file-secret-12345678\n", encoding="utf-8")
+    or_env_file = tmp_path / "openrouter.env"
+    or_env_file.write_text(f"OPENROUTER_API_KEY_FILE={secret_file}\n", encoding="utf-8")
+    or_cfg = tmp_path / "openrouter.yaml"
+    or_cfg.write_text(
+        "schema_version: 20\nllm:\n  provider: litellm\n  model_id: openrouter/anthropic/claude-sonnet-4-5\n",
+        encoding="utf-8",
+    )
+    spec, env_vals = load_live_model_spec(or_cfg, env_file=or_env_file)
+    assert "sk-or-v1-file-secret-12345678" in spec.extra_secrets
+    validate_live_model_ready(spec, env_vals)
+    built = build_live_model(spec, env_vals)
+    assert built.client_args.get("api_key") == "sk-or-v1-file-secret-12345678"
+    assert "OPENROUTER_API_KEY" not in os.environ
+
+    # F25: LITELLM_API_KEY_FILE in --env-file resolves for ModelKeys-backed litellm proxy route too.
+    litellm_secret = tmp_path / "litellm.secret"
+    litellm_secret.write_text("sk-litellm-file-secret-87654321\n", encoding="utf-8")
+    proxy_env = tmp_path / "proxy.env"
+    proxy_env.write_text(f"LITELLM_API_KEY_FILE={litellm_secret}\n", encoding="utf-8")
+    proxy_cfg = tmp_path / "proxy.yaml"
+    proxy_cfg.write_text(
+        "schema_version: 20\nllm:\n  provider: litellm\n  model_id: openai/gpt-4.1-mini\n"
+        "  litellm_api_base: http://127.0.0.1:4000/v1\n",
+        encoding="utf-8",
+    )
+    proxy_spec, proxy_vals = load_live_model_spec(proxy_cfg, env_file=proxy_env)
+    assert "sk-litellm-file-secret-87654321" in proxy_spec.extra_secrets
+    validate_live_model_ready(proxy_spec, proxy_vals)
+
+
+def test_sanitize_report_only_scrubs_free_text_and_handles_docker_hosts_root_paths_and_ipv6(tmp_path: Path) -> None:
+    """F13, F24: Structural enums survive short hosts/flags; /root and IPv6 are scrubbed in free text."""
+    cfg = tmp_path / "docker.yaml"
+    cfg.write_text(
+        "schema_version: 20\nllm:\n  provider: litellm\n  model_id: gpt-4.1-mini\n"
+        "  litellm_api_base: http://litellm:4000/v1\n",
+        encoding="utf-8",
+    )
+    env_file = tmp_path / "docker.env"
+    env_file.write_text("LITELLM_API_KEY=sk-docker-secret-9999\nTOKEN_MODE=live\nKEY_STATUS=passed\n", encoding="utf-8")
+    spec, _vals = load_live_model_spec(cfg, env_file=env_file)
+    assert "litellm" not in spec.extra_secrets
+    assert "live" not in spec.extra_secrets
+    assert "passed" not in spec.extra_secrets
+
+    report = _make_report(
+        [
+            _make_attempt(
+                "read_large_file_slice",
+                1,
+                passed=False,
+                failure_reasons=[
+                    "Failed reading /root/.ssh/id_rsa from 2001:db8::1 and [fe80::1]:8443 via http://litellm:4000/v1"
+                ],
+            )
+        ],
+        mode=MODE_LIVE,
+        repeats=1,
+        settings=spec.to_settings_snapshot(),
+    )
+    out_path = tmp_path / "docker_report.json"
+    # Even if someone explicitly passes enum strings in extra_secrets, save_report never corrupts structural fields or crashes.
+    save_report(report, out_path, extra_secrets=[*spec.extra_secrets, "live", "passed", "litellm"])
+    loaded = load_report(out_path)
+    assert loaded.mode == MODE_LIVE
+    assert loaded.settings.model_provider == "litellm"
+    assert loaded.attempts[0].outcome == OUTCOME_FAILED
+    assert loaded.created_at_utc.endswith("Z")
+    reason = loaded.attempts[0].failure_reasons[0]
+    assert "/root" not in reason
+    assert "2001:db8::1" not in reason
+    assert "fe80::1" not in reason
+    assert "[REDACTED_PATH]" in reason
+    assert "[REDACTED_HOST]" in reason
+
+
+def test_detect_git_state_ignores_eval_reports_and_cli_refuses_overwrite_and_setup_crash_continues(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """F11, F12, F17: Own eval reports do not mark git dirty; existing --out is refused without --overwrite; setup errors do not abort run."""
+    from scripts.evals.schema import detect_git_state
+
+    # F11: Clean temporary git repository stays clean after writing an eval report inside it.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "eval@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Eval"], cwd=repo, check=True)
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    _commit, dirty_clean = detect_git_state(repo)
+    assert dirty_clean is False
+    save_report(_make_report([_make_attempt("t", 1)], repeats=1), repo / "eval-replay.json")
+    _commit, dirty_with_report = detect_git_state(repo)
+    assert dirty_with_report is False
+    (repo / "new_code.py").write_text("x = 1\n", encoding="utf-8")
+    _commit, dirty_with_code = detect_git_state(repo)
+    assert dirty_with_code is True
+
+    # F12: Existing --out file is refused unless --overwrite is passed (both replay and live).
+    out_file = tmp_path / "existing.json"
+    out_file.write_text('{"sentinel": "paid-results"}\n', encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["replay", "--tasks", "create_structured_file", "--out", str(out_file)])
+    assert exc_info.value.code == 2
+    assert "overwrite" in capsys.readouterr().err.lower()
+    assert out_file.read_text(encoding="utf-8") == '{"sentinel": "paid-results"}\n'
+    assert cli_main(["replay", "--tasks", "create_structured_file", "--out", str(out_file), "--overwrite"]) == 0
+    assert load_report(out_file).attempts[0].outcome == OUTCOME_PASSED
+
+    # F17: An exception in one task's setup records OUTCOME_ERROR and still runs the remaining tasks.
+    broken_setup = EvalTask(
+        task_id="broken_setup", category="test", description="setup raises", prompt="Unused.",
+        setup=lambda _l, _t: (_ for _ in ()).throw(RuntimeError("db init failed")),
+        build_replay_model=lambda _l, _t: ScriptedEvalModel([ScriptedReply(answer="never")]),
+        score=lambda _o, _l, _t: [],
+    )
+    report = run_replay(tasks=[broken_setup, TASKS_BY_ID["create_structured_file"]], repeats=1)
+    assert [a.outcome for a in report.attempts] == [OUTCOME_ERROR, OUTCOME_PASSED]
+    assert report.attempts[0].failure_reasons == ["setup_error: RuntimeError"]
+
+
+def test_tool_metrics_and_isolation_survive_mid_turn_rebuild_and_runtime_vs_fail_open_errors_and_timing(
+    tmp_path: Path,
+) -> None:
+    """F14, F18, F19, F21: Plugins survive mid-turn rebuild; runtime crashes != model_error; fail-open helper errors do not fail turn; startup time excluded."""
+    # F14: Mid-turn create_strands_agent(keep_loaded_tools=True) preserves EvalToolMetricsHook and EvalToolIsolationPlugin.
+    layout_rebuild = InstanceLayout.at(tmp_path / "rebuild")
+    layout_rebuild.ensure_directories()
+    (layout_rebuild.agents_dir / "fact.txt").write_text("VALUE=77\n", encoding="utf-8")
+    holder: dict[str, Any] = {}
+
+    def _capture_agent(agent: Any, _l: InstanceLayout, _t: str) -> None:
+        holder["agent"] = agent
+
+    def _rebuild_then_call_tools(ctx: ScriptedStepContext) -> ScriptedReply:
+        if ctx.step_index == 0:
+            holder["agent"].create_strands_agent(keep_loaded_tools=True)
+            return ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "fact.txt"}), ScriptedToolCall("searxng", {"query": "blocked"})))
+        return ScriptedReply(answer="VALUE=77")
+
+    rebuilt_outcome = run_agent_turn(
+        layout=layout_rebuild, agent_type="CodeWritingAgent",
+        model=ScriptedEvalModel([_rebuild_then_call_tools, _rebuild_then_call_tools]),
+        budget=CallBudget(max_model_calls=4), prompt="Rebuild and read.",
+        tool_presentation="full_definitions", seed_agent=_capture_agent,
+    )
+    assert rebuilt_outcome.outcome == OUTCOME_PASSED
+    assert any(c.tool_name == "file_read" and c.ok for c in rebuilt_outcome.tool_calls)
+    assert any(c.tool_name == "searxng" and not c.ok for c in rebuilt_outcome.tool_calls)
+
+    # F19: Crashes in UA's own code (_prepare_invocation and _complete_turn) are labeled runtime_error, not model_error.
+    for method_name in ("_prepare_invocation", "_complete_turn"):
+        def _break_executor(agent: Any, _l: InstanceLayout, _t: str, _name: str = method_name) -> None:
+            async def _boom(*_args: Any, **_kwargs: Any) -> Any:
+                raise AttributeError(f"boom in {_name}")
+            setattr(agent.turn_executor, _name, _boom)
+
+        crash_out = run_agent_turn(
+            layout=InstanceLayout.at(tmp_path / f"crash_{method_name}"), agent_type="CodeWritingAgent",
+            model=ScriptedEvalModel([ScriptedReply(answer="ok")]),
+            budget=CallBudget(max_model_calls=2), prompt="Say ok.", seed_agent=_break_executor,
+        )
+        assert crash_out.outcome == OUTCOME_ERROR
+        assert crash_out.failure_reasons == ["runtime_error: AttributeError"]
+
+    # F21: A fail-open post-turn helper model error does not convert a completed turn into OUTCOME_ERROR.
+    def _inject_fail_open_helper(agent: Any, _l: InstanceLayout, _t: str) -> None:
+        orig_complete = agent.turn_executor._complete_turn
+
+        async def _complete_with_helper_failure(turn: Any) -> Any:
+            result = await orig_complete(turn)
+            from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
+
+            helper_model = build_strands_model(StrandsModelFactoryConfig(provider="openai", model_id="helper"))
+            try:
+                async for _ in helper_model.stream(messages=[{"role": "user", "content": [{"text": "summarize"}]}]):
+                    pass
+            except RuntimeError:
+                pass  # fail-open fallback
+            return result
+
+        agent.turn_executor._complete_turn = _complete_with_helper_failure
+
+    helper_model = ScriptedEvalModel([
+        ScriptedReply(answer="Completed answer 99."),
+        ScriptedReply(error=RuntimeError("helper timeout")),
+    ])
+    helper_out = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "fail_open_helper"), agent_type="CodeWritingAgent",
+        model=helper_model, budget=CallBudget(max_model_calls=4), prompt="Return 99.",
+        seed_agent=_inject_fail_open_helper,
+    )
+    assert helper_out.outcome == OUTCOME_PASSED
+    assert "99" in helper_out.answer_text
+    assert helper_out.failed_model_calls == 1
+
+    # F18: Elapsed seconds excludes pre-turn agent construction and seed_agent setup work.
+    slow_setup_out = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "timing"), agent_type="CodeWritingAgent",
+        model=ScriptedEvalModel([ScriptedReply(answer="Fast turn.")]),
+        budget=CallBudget(max_model_calls=2), prompt="Say fast.",
+        seed_agent=lambda _a, _l, _t: time.sleep(0.25),
+    )
+    assert slow_setup_out.outcome == OUTCOME_PASSED
+    assert slow_setup_out.seconds < 0.20
+
+
+def test_anthropic_and_openai_local_http_retry_disabling_metering_and_real_structured_output(
+    tmp_path: Path,
+) -> None:
+    """F15: Local-HTTP 500 & 429 retry disabling and live-turn metering for Anthropic and OpenAI, plus real structured_output."""
+    from pydantic import BaseModel
+
+    from model_providers.endpoints import WELL_KNOWN_PROVIDERS, WellKnownProvider
+    from custom_messages.endpoints import EndpointKind
+    from scripts.evals.harness import UsageAccumulator, _meter_model
+
+    hits = 0
+    mode_state = {"mode": "500"}
+
+    class _ProviderHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal hits
+            hits += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else b""
+            del body
+            if mode_state["mode"] in ("500", "429"):
+                code = int(mode_state["mode"])
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"type":"error","error":{"type":"api_error","message":"boom"}}')
+                return
+            if mode_state["mode"] == "anthropic_sse":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                decision_json = json.dumps({
+                    "selected_message_type": "AgentTurnDecision",
+                    "actions": [{"action_type": "task_response", "task": {"answer": "ANTHROPIC_LIVE_OK"}}],
+                    "summary_for_history": "Done.",
+                })
+                events = [
+                    ("message_start", {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5", "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 100, "cache_read_input_tokens": 250, "cache_creation_input_tokens": 50, "output_tokens": 1}}}),
+                    ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "ModelWorkerTurnDecision", "input": {}}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": decision_json}}),
+                    ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                    ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 40}}),
+                    ("message_stop", {"type": "message_stop"}),
+                ]
+                for ev_name, payload in events:
+                    self.wfile.write(f"event: {ev_name}\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+                return
+            if mode_state["mode"] == "openai_sse":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                decision_json = json.dumps({
+                    "selected_message_type": "AgentTurnDecision",
+                    "actions": [{"action_type": "task_response", "task": {"answer": "OPENAI_LIVE_OK"}}],
+                    "summary_for_history": "Done.",
+                })
+                events = [
+                    {"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "ModelWorkerTurnDecision", "arguments": ""}},
+                    {"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": decision_json},
+                    {"type": "response.function_call_arguments.done", "output_index": 0, "item_id": "fc_1", "name": "ModelWorkerTurnDecision", "arguments": decision_json},
+                    {"type": "response.completed", "response": {"id": "resp_1", "status": "completed", "output": [], "usage": {"input_tokens": 500, "input_tokens_details": {"cached_tokens": 120}, "output_tokens": 35, "total_tokens": 535}}},
+                ]
+                for payload in events:
+                    self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+                return
+            if mode_state["mode"] == "openai_structured":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                resp = {
+                    "id": "resp_s1", "object": "response", "created_at": 1, "model": "gpt-4.1-mini", "status": "completed",
+                    "output": [{"type": "message", "id": "m1", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": '{"value": 7}', "annotations": []}]}],
+                    "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
+                }
+                self.wfile.write(json.dumps(resp).encode("utf-8"))
+                return
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    local_providers = {
+        **WELL_KNOWN_PROVIDERS,
+        EndpointKind.ANTHROPIC: WellKnownProvider(EndpointKind.ANTHROPIC, "Anthropic", f"http://127.0.0.1:{port}", "ANTHROPIC_API_KEY"),
+        EndpointKind.OPENAI: WellKnownProvider(EndpointKind.OPENAI, "OpenAI", f"http://127.0.0.1:{port}/v1", "OPENAI_API_KEY"),
+    }
+    try:
+        with patch.dict("model_providers.endpoints.WELL_KNOWN_PROVIDERS", local_providers):
+            for provider, model_id, env_map in (
+                ("anthropic", "claude-sonnet-4-5", {"ANTHROPIC_API_KEY": "sk-ant-local-test"}),
+                ("openai", "gpt-4.1-mini", {"OPENAI_API_KEY": "sk-oai-local-test"}),
+            ):
+                spec = LiveModelSpec(provider=provider, model_id=model_id, request_timeout_seconds=5.0)
+                model = build_live_model(spec, env_map)
+                for status_code in ("500", "429"):
+                    hits = 0
+                    mode_state["mode"] = status_code
+
+                    async def _one_call() -> None:
+                        async for _ in model.stream(messages=[{"role": "user", "content": [{"text": "hi"}]}]):
+                            pass
+
+                    with pytest.raises(Exception):
+                        asyncio.run(_one_call())
+                    assert hits == 1, f"{provider} retried on HTTP {status_code}: hits={hits}"
+
+            # Live-turn metering for Anthropic (additive cache tokens: 100 + 250 + 50 = 400 input, 250 cached, 40 output).
+            hits = 0
+            mode_state["mode"] = "anthropic_sse"
+            ant_spec = LiveModelSpec(provider="anthropic", model_id="claude-sonnet-4-5", request_timeout_seconds=5.0)
+            ant_out = run_agent_turn(
+                layout=InstanceLayout.at(tmp_path / "ant_live"), agent_type="CodeWritingAgent",
+                live_spec=ant_spec, live_env={"ANTHROPIC_API_KEY": "sk-ant-local-test"},
+                budget=CallBudget(max_model_calls=3), prompt="Say ok.",
+            )
+            assert ant_out.outcome == OUTCOME_PASSED
+            assert "ANTHROPIC_LIVE_OK" in ant_out.answer_text
+            assert hits == 1 and ant_out.model_calls == 1
+            assert ant_out.input_tokens == 400 and ant_out.cached_tokens == 250 and ant_out.output_tokens == 40
+
+            # Live-turn metering for OpenAI Responses (500 input, 120 cached, 35 output).
+            hits = 0
+            mode_state["mode"] = "openai_sse"
+            oai_spec = LiveModelSpec(provider="openai", model_id="gpt-4.1-mini", request_timeout_seconds=5.0)
+            oai_out = run_agent_turn(
+                layout=InstanceLayout.at(tmp_path / "oai_live"), agent_type="CodeWritingAgent",
+                live_spec=oai_spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
+                budget=CallBudget(max_model_calls=3), prompt="Say ok.",
+            )
+            assert oai_out.outcome == OUTCOME_PASSED
+            assert "OPENAI_LIVE_OK" in oai_out.answer_text
+            assert hits == 1 and oai_out.model_calls == 1
+            assert oai_out.input_tokens == 500 and oai_out.cached_tokens == 120 and oai_out.output_tokens == 35
+
+            # Real OpenAIResponsesModel.structured_output() meters 1 call against local HTTP.
+            class _TinyOut(BaseModel):
+                value: int
+
+            hits = 0
+            mode_state["mode"] = "openai_structured"
+            s_budget, s_usage = CallBudget(max_model_calls=3), UsageAccumulator()
+            oai_real = build_live_model(oai_spec, {"OPENAI_API_KEY": "sk-oai-local-test"})
+            oai_metered = _meter_model(oai_real, budget=s_budget, usage=s_usage)
+
+            async def _run_struct() -> Any:
+                out = None
+                async for ev in oai_metered.structured_output(_TinyOut, [{"role": "user", "content": [{"text": "7"}]}]):
+                    out = ev.get("output")
+                return out
+
+            parsed = asyncio.run(_run_struct())
+            assert isinstance(parsed, _TinyOut) and parsed.value == 7
+            assert hits == 1 and s_budget.model_calls == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_tool_heavy_script_budget_failing_command_rejects_cat_and_scripted_prompt_size_tokens(
+    tmp_path: Path,
+) -> None:
+    """F20, F23, F26: Inner run_tool_script calls don't exceed outer tool budget; cat run_checks.py fails; longer system prompt raises tokens."""
+    from scripts.evals.tasks import _failing_check_script
+
+    # F20: tool_heavy_near_limit counts outer tool calls (not inner from_script=True calls).
+    th_task = TASKS_BY_ID["tool_heavy_near_limit"]
+    script_calls = [
+        RecordedToolCall("run_tool_script", {"code": "..."}, True, from_script=False),
+        *[RecordedToolCall("file_read", {"path": f"shard_{i}.txt"}, True, from_script=True) for i in range(1, 13)],
+        RecordedToolCall("calculator", {"expression": "150"}, True, from_script=True),
+    ]
+    ok_out = TurnExecutionOutcome(
+        outcome=OUTCOME_PASSED, answer_text="TOTAL=150", failure_reasons=[],
+        input_tokens=100, cached_tokens=0, output_tokens=20, model_calls=2,
+        tool_calls=script_calls, repeated_identical_calls=0, seconds=0.1, sent_messages=[],
+    )
+    assert th_task.score(ok_out, InstanceLayout.at(tmp_path / "th"), "t") == []
+    too_many_direct = [RecordedToolCall("file_read", {"path": f"shard_{i}.txt"}, True, from_script=False) for i in range(1, 11)] + [
+        RecordedToolCall("calculator", {"expression": "150"}, True, from_script=False)
+    ]
+    bad_out = TurnExecutionOutcome(
+        outcome=OUTCOME_PASSED, answer_text="TOTAL=150", failure_reasons=[],
+        input_tokens=100, cached_tokens=0, output_tokens=20, model_calls=2,
+        tool_calls=too_many_direct, repeated_identical_calls=0, seconds=0.1, sent_messages=[],
+    )
+    assert any("exceeded budget" in r for r in th_task.score(bad_out, InstanceLayout.at(tmp_path / "th2"), "t"))
+
+    # F23: run_checks.py computes root-cause code at runtime and scorer rejects cat/grep inspection.
+    assert "ERR_SCHEMA_MISMATCH_409" not in _failing_check_script()
+    fc_task = TASKS_BY_ID["failing_command_long_output"]
+    cat_out = TurnExecutionOutcome(
+        outcome=OUTCOME_PASSED, answer_text="EXIT_CODE=2\nROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409",
+        failure_reasons=[], input_tokens=100, cached_tokens=0, output_tokens=20, model_calls=2,
+        tool_calls=[RecordedToolCall("shell", {"command": "cat run_checks.py"}, True)],
+        repeated_identical_calls=0, seconds=0.1, sent_messages=[],
+    )
+    assert any("execute run_checks.py" in r for r in fc_task.score(cat_out, InstanceLayout.at(tmp_path / "fc"), "t"))
+
+    # F26: Replay estimates usage from the real request; a longer system prompt strictly raises input_tokens.
+    short_out = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "tok_short"), agent_type="CodeWritingAgent",
+        model=ScriptedEvalModel([ScriptedReply(answer="OK")]),
+        budget=CallBudget(max_model_calls=2), prompt="Say OK.",
+    )
+
+    def _lengthen_prompt(agent: Any, _l: InstanceLayout, _t: str) -> None:
+        agent.strands_runtime.strands_agent.system_prompt += "\n" + ("Additional policy guidance. " * 200)
+
+    long_out = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "tok_long"), agent_type="CodeWritingAgent",
+        model=ScriptedEvalModel([ScriptedReply(answer="OK")]),
+        budget=CallBudget(max_model_calls=2), prompt="Say OK.", seed_agent=_lengthen_prompt,
+    )
+    assert short_out.outcome == OUTCOME_PASSED and long_out.outcome == OUTCOME_PASSED
+    assert long_out.input_tokens > short_out.input_tokens + 1000

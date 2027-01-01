@@ -40,14 +40,24 @@ _ASSIGNED_SECRET_RE = re.compile(
 _ANY_URI_RE = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://[^\s\"'<>]+", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"(?<![\w.%+:/-])[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?<![\w.+/-])(?:\+[1-9][\d ().-]{8,18}\d|\(\d{3}\)\s*\d{3}[ .-]\d{4}|\b\d{3}-\d{3}-\d{4}\b)")
-_HOME_PATH_RE = re.compile(r"(?:/home/|/Users/|[A-Za-z]:\\+Users\\+)[A-Za-z0-9._-]+(?:[/\\][^\s\"'<>]*)?")
+_HOME_PATH_RE = re.compile(
+    r"(?<![\w.-])(?:/root(?:/[^\s\"'<>]*)?|(?:/home/|/Users/|[A-Za-z]:\\+Users\\+)[A-Za-z0-9._-]+(?:[/\\][^\s\"'<>]*)?)"
+)
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b")
+_IPV6_RE = re.compile(
+    r"(?<![\w:])(?:\[(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:%[\w.-]+)?\](?::\d{1,5})?|"
+    r"(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}(?:%[\w.-]+)?|"
+    r"(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{0,4}(?::[0-9a-f]{1,4}){0,5}(?:%[\w.-]+)?|"
+    r"::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?(?:%[\w.-]+)?)(?![\w:])",
+    re.IGNORECASE,
+)
 _HOST_PORT_RE = re.compile(r"\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}:\d{1,5}\b", re.IGNORECASE)
 _NAMED_HOST_RE = re.compile(
     r"(?i)\b(host|server|endpoint|proxy)\s+"
     r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?)\b"
 )
 _MIN_EXPLICIT_SECRET_LEN = 4
+_REPORT_FINGERPRINT_MARKERS = ('"schema_version"', '"task_suite_version"', '"selected_tasks"')
 
 
 def format_exception_failure_reason(exc: BaseException, *, label: str = "runtime_error") -> str:
@@ -76,6 +86,7 @@ def sanitize_text(value: str, *, extra_secrets: Iterable[str] = ()) -> str:
         (_PHONE_RE, "[REDACTED_PHONE]"),
         (_HOME_PATH_RE, "[REDACTED_PATH]"),
         (_IPV4_RE, "[REDACTED_HOST]"),
+        (_IPV6_RE, "[REDACTED_HOST]"),
         (_HOST_PORT_RE, "[REDACTED_HOST]"),
         (_NAMED_HOST_RE, r"\1 [REDACTED_HOST]"),
     ):
@@ -125,6 +136,7 @@ class TaskAttemptResult(BaseModel):
     cached_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
     model_calls: int = Field(default=0, ge=0)
+    failed_model_calls: int = Field(default=0, ge=0)
     tool_calls: int = Field(default=0, ge=0)
     repeated_identical_calls: int = Field(default=0, ge=0)
     seconds: float = Field(default=0.0, ge=0.0)
@@ -143,9 +155,7 @@ class TaskAttemptResult(BaseModel):
 
 class EvalRunReport(BaseModel):
     """Versioned JSON report for a replay or live evaluation run."""
-
     model_config = ConfigDict(extra="forbid")
-
     schema_version: int = Field(default=SCHEMA_VERSION)
     mode: str = Field(..., min_length=1)
     created_at_utc: str = Field(
@@ -169,36 +179,54 @@ class EvalRunReport(BaseModel):
         return self
 
 
-def _sanitize_value(value: object, secrets: tuple[str, ...]) -> object:
-    if isinstance(value, str):
-        return sanitize_text(value, extra_secrets=secrets)
-    if isinstance(value, list):
-        return [_sanitize_value(item, secrets) for item in value]
-    if isinstance(value, dict):
-        return {key: _sanitize_value(val, secrets) for key, val in value.items()}
-    return value
-
-
 def sanitize_report(report: EvalRunReport, *, extra_secrets: Iterable[str] = ()) -> EvalRunReport:
-    """Return a sanitized copy of ``report`` with every string field scrubbed."""
+    """Return a sanitized copy scrubbing only free-text fields, never structural enums/identifiers."""
+    secrets = tuple(extra_secrets)
+    cleaned_model_id = sanitize_text(report.settings.model_id, extra_secrets=secrets).strip() or "[REDACTED_MODEL]"
+    cleaned_attempts = [
+        a.model_copy(update={"failure_reasons": [sanitize_text(r, extra_secrets=secrets) for r in a.failure_reasons]})
+        for a in report.attempts
+    ]
+    return report.model_copy(
+        update={"settings": report.settings.model_copy(update={"model_id": cleaned_model_id}), "attempts": cleaned_attempts}
+    )
 
-    cleaned = _sanitize_value(report.model_dump(mode="json"), tuple(extra_secrets))
-    return EvalRunReport.model_validate(cleaned)
 
-
-def detect_git_state(repo_root: Path | None = None) -> tuple[str, bool | None]:
-    """Return ``(short_commit, is_dirty)`` for ``repo_root``, or ``('unknown', None)``."""
-
-    cwd = str(repo_root or Path(__file__).resolve().parents[2])
+def _is_eval_report_file(path: Path) -> bool:
+    if path.suffix.lower() != ".json" or not path.is_file() or path.is_symlink():
+        return False
     try:
-        head = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=5, check=False)
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            head = handle.read(1024)
+    except OSError:
+        return False
+    return all(marker in head for marker in _REPORT_FINGERPRINT_MARKERS)
+
+
+def detect_git_state(repo_root: Path | None = None, *, ignore_paths: Iterable[Path] = ()) -> tuple[str, bool | None]:
+    """Return ``(short_commit, is_dirty)`` for ``repo_root``, ignoring untracked eval report files."""
+    root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    ignored = {Path(p).expanduser().resolve() for p in ignore_paths}
+    try:
+        head = subprocess.run(["git", "rev-parse", "--short=12", "HEAD"], cwd=str(root), capture_output=True, text=True, timeout=5, check=False)
         if head.returncode != 0:
             return "unknown", None
         commit = head.stdout.strip() or "unknown"
-        status = subprocess.run(["git", "status", "--porcelain"], cwd=cwd, capture_output=True, text=True, timeout=5, check=False)
+        status = subprocess.run(["git", "status", "--porcelain", "-z", "-uall"], cwd=str(root), capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.SubprocessError):
         return "unknown", None
-    return commit, (bool(status.stdout.strip()) if status.returncode == 0 else None)
+    if status.returncode != 0:
+        return commit, None
+    entries, idx = [e for e in status.stdout.split("\0") if e], 0
+    while idx < len(entries):
+        code, rel_path = entries[idx][:2], entries[idx][3:]
+        idx += 2 if code[0] in ("R", "C") else 1
+        if code == "??":
+            candidate = (root / rel_path).resolve()
+            if candidate in ignored or _is_eval_report_file(candidate):
+                continue
+        return commit, True
+    return commit, False
 
 
 def save_report(report: EvalRunReport, path: Path, *, extra_secrets: Iterable[str] = ()) -> Path:

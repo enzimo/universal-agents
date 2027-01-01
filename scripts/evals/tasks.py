@@ -151,7 +151,7 @@ def _reply_from_kv(
 def check_required_fields(
     answer_text: str, expected: Mapping[str, str], *, case_insensitive: bool = False, numeric_keys: Sequence[str] = ()
 ) -> list[str]:
-    """Compare standalone ``NAME=value`` lines in ``answer_text`` and fail closed on conflicts."""
+    """Score the final standalone ``NAME=value`` line for each key without echoing raw model values."""
     parsed, numeric, reasons = parse_field_lines(answer_text), set(numeric_keys), []
 
     def _norm(key: str, val: str) -> str:
@@ -162,12 +162,8 @@ def check_required_fields(
         vals = parsed.get(key)
         if not vals:
             reasons.append(f"answer missing {key}={exp}")
-            continue
-        unique = list(dict.fromkeys(_norm(key, v) for v in vals))
-        if len(unique) > 1:
-            reasons.append(f"answer gave conflicting values for {key}: {', '.join(unique)}")
-        elif unique[0] != _norm(key, exp):
-            reasons.append(f"answer reported {key}={vals[0]!r}, expected {exp!r}")
+        elif _norm(key, vals[-1]) != _norm(key, exp):
+            reasons.append(f"answer reported wrong value for {key} (expected {exp!r})")
     return reasons
 
 
@@ -301,11 +297,22 @@ def _failing_check_script() -> str:
         "import sys\n"
         "for i in range(1, 350):\n"
         "    print(f'[check {i:03d}] scanning module_{i:03d} status=running detail=' + 'x' * 50)\n"
-        "print('ERROR: ROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409: missing column tenant_key')\n"
+        "code = '_'.join(('ERR', 'SCHEMA', 'MISMATCH', str(400 + 9)))\n"
+        "print(f'ERROR: ROOT_CAUSE_CODE={code}: missing column tenant_key')\n"
         "for i in range(350, 701):\n"
         "    print(f'[check {i:03d}] teardown trace_{i:03d} status=pending detail=' + 'y' * 50)\n"
         "sys.exit(2)\n"
     )
+
+
+def _executed_failing_check_script(outcome: TurnExecutionOutcome, _layout: InstanceLayout, _tid: str) -> list[str]:
+    for call in outcome.tool_calls:
+        if call.tool_name != "shell" or call.ok:
+            continue
+        cmd = str(call.inputs.get("command") or "")
+        if "run_checks.py" in cmd and re.search(r"\bpython3?\b|\./run_checks\.py", cmd):
+            return []
+    return ["shell did not execute run_checks.py and observe its failing exit"]
 
 
 def _long_document_text() -> str:
@@ -651,10 +658,7 @@ BUILTIN_TASKS: tuple[EvalTask, ...] = (
         ]),
         score=_build_scorer(
             fields={"CHECKSUM": "918273", "STATUS": "VERIFIED"},
-            required_tools=[(
-                {"shell", "file_read", "inspect_tool_result_artifact", "inspect_with_subagent"},
-                "no file inspection tool succeeded",
-            )],
+            required_tools=[({"shell", "file_read", "inspect_tool_result_artifact", "inspect_with_subagent"}, "no file inspection tool succeeded")],
             extra=_extra_read_large_file,
         ),
     ),
@@ -682,10 +686,7 @@ BUILTIN_TASKS: tuple[EvalTask, ...] = (
         ),
         setup=_workspace_files({"run_checks.py": _failing_check_script()}),
         build_replay_model=_model_failing_command,
-        score=_build_scorer(
-            fields={"EXIT_CODE": "2", "ROOT_CAUSE_CODE": "ERR_SCHEMA_MISMATCH_409"},
-            extra=lambda o, _l, _t: [] if any(c.tool_name == "shell" for c in o.tool_calls) else ["shell tool was not called"],
-        ),
+        score=_build_scorer(fields={"EXIT_CODE": "2", "ROOT_CAUSE_CODE": "ERR_SCHEMA_MISMATCH_409"}, extra=_executed_failing_check_script),
     ),
     EvalTask(
         task_id="repeated_failing_call", category="repeated_failure", suggested_max_model_calls=6,
@@ -701,11 +702,7 @@ BUILTIN_TASKS: tuple[EvalTask, ...] = (
         score=_build_scorer(
             fields={"PRIMARY_STATUS": "UNAVAILABLE", "FALLBACK_TOKEN": "OK_RECOVERY_512"}, case_insensitive=True,
             required_tools=[({"file_read", "shell"}, "no fallback read tool call succeeded")],
-            extra=lambda o, _l, _t: (
-                [f"repeated_identical_calls={o.repeated_identical_calls} exceeds limit of 1"]
-                if o.repeated_identical_calls > 1
-                else []
-            ),
+            extra=lambda o, _l, _t: [f"repeated_identical_calls={o.repeated_identical_calls} exceeds limit of 1"] if o.repeated_identical_calls > 1 else [],
         ),
     ),
     EvalTask(
@@ -720,15 +717,8 @@ BUILTIN_TASKS: tuple[EvalTask, ...] = (
         build_replay_model=_model_tool_heavy,
         score=_build_scorer(
             fields={"TOTAL": str(sum(_SHARD_VALUES))}, numeric_keys=("TOTAL",),
-            required_tools=[
-                ({"calculator"}, "calculator tool did not succeed"),
-                ({"file_read", "shell"}, "no shard read tool succeeded"),
-            ],
-            extra=lambda o, _l, _t: (
-                [f"tool_calls={len(o.tool_calls)} exceeded budget {_SHARD_TOOL_LIMIT}"]
-                if len(o.tool_calls) > _SHARD_TOOL_LIMIT
-                else []
-            ),
+            required_tools=[({"calculator"}, "calculator tool did not succeed"), ({"file_read", "shell"}, "no shard read tool succeeded")],
+            extra=lambda o, _l, _t: [f"tool_calls={d} exceeded budget {_SHARD_TOOL_LIMIT}"] if (d := sum(1 for c in o.tool_calls if not c.from_script)) > _SHARD_TOOL_LIMIT else [],
         ),
     ),
     EvalTask(
@@ -739,15 +729,9 @@ BUILTIN_TASKS: tuple[EvalTask, ...] = (
             "of four solid-colored squares. End your answer with the color of each square in reading order, "
             "each alone on its own line:\nTOP_LEFT=<color>\nTOP_RIGHT=<color>\nBOTTOM_LEFT=<color>\nBOTTOM_RIGHT=<color>"
         ),
-        setup=lambda layout, _t: TaskSetup(attachments=(_store_upload(
-            layout, attachment_id="att_eval_img_1", filename="sample_grid.png",
-            content_type="image/png", kind="image", data=_make_grid_png(_IMG_QUADRANTS),
-        ),)),
+        setup=lambda layout, _t: TaskSetup(attachments=(_store_upload(layout, attachment_id="att_eval_img_1", filename="sample_grid.png", content_type="image/png", kind="image", data=_make_grid_png(_IMG_QUADRANTS)),)),
         build_replay_model=_model_image_question,
-        score=_build_scorer(
-            fields=_IMG_QUADRANTS, case_insensitive=True,
-            extra=lambda o, _l, _t: [] if o.image_delivered_to_model else ["no image block was delivered to the model"],
-        ),
+        score=_build_scorer(fields=_IMG_QUADRANTS, case_insensitive=True, extra=lambda o, _l, _t: [] if o.image_delivered_to_model else ["no image block was delivered to the model"]),
     ),
     EvalTask(
         task_id="long_document_question", category="long_document", suggested_max_model_calls=8,
@@ -758,15 +742,9 @@ BUILTIN_TASKS: tuple[EvalTask, ...] = (
             "answer with the exact fields from Section 14, each alone on its own line:\n"
             "PRIMARY_SLA_MINUTES=<value>\nESCALATION_CODE=<value>"
         ),
-        setup=lambda layout, _t: TaskSetup(attachments=(_store_upload(
-            layout, attachment_id="att_eval_doc_1", filename="policy_handbook.md",
-            content_type="text/markdown", kind="document", data=_long_document_text().encode("utf-8"),
-        ),)),
+        setup=lambda layout, _t: TaskSetup(attachments=(_store_upload(layout, attachment_id="att_eval_doc_1", filename="policy_handbook.md", content_type="text/markdown", kind="document", data=_long_document_text().encode("utf-8")),)),
         build_replay_model=_model_long_document,
-        score=_build_scorer(
-            fields={"PRIMARY_SLA_MINUTES": "45", "ESCALATION_CODE": "ESC-7740"},
-            required_tools=[({"inspect_user_attachment"}, "inspect_user_attachment did not succeed")],
-        ),
+        score=_build_scorer(fields={"PRIMARY_SLA_MINUTES": "45", "ESCALATION_CODE": "ESC-7740"}, required_tools=[({"inspect_user_attachment"}, "inspect_user_attachment did not succeed")]),
     ),
     EvalTask(
         task_id="delegated_false_claim", category="delegation_verification", agent_type=AGENT_LEAD, suggested_max_model_calls=6,
@@ -788,14 +766,8 @@ BUILTIN_TASKS: tuple[EvalTask, ...] = (
     EvalTask(
         task_id="restarted_turn_recovery", category="restart_recovery", agent_type=AGENT_LEAD, suggested_max_model_calls=8,
         description="Recover an interrupted TeamArchitect task via restart receipt and complete step 2 only.",
-        prompt=_RESTART_PROMPT,
-        setup=_setup_restarted_turn_recovery,
-        build_replay_model=_model_restarted_turn_recovery,
-        score=_build_scorer(
-            fields={"RESTART_RECEIPT": _RESTART_CHANGE_ID},
-            required_tools=[({"file_write", "shell"}, "no file write tool succeeded for step2_done.txt")],
-            extra=_extra_restarted_turn_recovery,
-        ),
+        prompt=_RESTART_PROMPT, setup=_setup_restarted_turn_recovery, build_replay_model=_model_restarted_turn_recovery,
+        score=_build_scorer(fields={"RESTART_RECEIPT": _RESTART_CHANGE_ID}, required_tools=[({"file_write", "shell"}, "no file write tool succeeded for step2_done.txt")], extra=_extra_restarted_turn_recovery),
     ),
     EvalTask(
         task_id="create_structured_file", category="baseline_file_write", suggested_max_model_calls=6,
@@ -806,10 +778,7 @@ BUILTIN_TASKS: tuple[EvalTask, ...] = (
         ),
         setup=_workspace_files({"release_notes.txt": "PACKAGE=ua-eval-demo\nVERSION=2.4.1\nCHECKSUM=f00ba4\n"}),
         build_replay_model=_model_create_structured_file,
-        score=_build_scorer(
-            required_tools=[({"file_write", "shell"}, "no file write tool succeeded")],
-            extra=_extra_create_structured_file,
-        ),
+        score=_build_scorer(required_tools=[({"file_write", "shell"}, "no file write tool succeeded")], extra=_extra_create_structured_file),
     ),
 )
 

@@ -12,6 +12,8 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
+import tempfile
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -19,50 +21,77 @@ from unittest.mock import patch
 from urllib.parse import urlparse
 
 from dotenv import dotenv_values
-from strands.hooks import AfterToolCallEvent, HookProvider, HookRegistry
+from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
 from strands.models.model import Model
+from strands.plugins import Plugin
 
 from access_catalog.tool_use_unwrap import resolve_tool_use
 from custom_agents.structured_llm_messages import (
     CompatibleModelAgentTurnDecision, CompatibleWorkerTurnDecision, FireworksModelAgentTurnDecision,
     ModelAgentTurnDecision, ModelWorkerTurnDecision,
 )
+from custom_agents.token_estimation import estimate_tokens
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
+from custom_messages.endpoints import EndpointKind
 from custom_messages.enums import MessageMetaType, ProgressState
-from custom_tools.code_sandbox import code_sandbox_status
+from custom_tools.code_sandbox import NETWORK_LANDLOCK_ABI, code_sandbox_status, socket_block_available
+from custom_tools.tool_script_context import in_tool_script
+from default_values import LLM_DEFAULTS
 from env_secrets import get_env_with_file_fallback
-from model_providers.endpoints import MODEL_KEY_ENV_VARS
-from runtime_settings.code_sandbox_contract import (
-    CODE_SANDBOX_OFF, ENV_CODE_SANDBOX_EXTRA_READ_PATHS, ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS, ENV_CODE_SANDBOX_MODE,
+from model_providers.endpoints import (
+    MODEL_KEY_ENV_VARS, PROVIDER_ENDPOINT_KINDS, openai_compatible_endpoint, well_known_endpoint,
 )
+from runtime_settings.code_sandbox_contract import CODE_SANDBOX_OFF, ENV_CODE_SANDBOX_MODE
 from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION
 from scripts.evals.schema import (
     OUTCOME_BUDGET_EXCEEDED, OUTCOME_ERROR, OUTCOME_FAILED, OUTCOME_PASSED,
     SettingsSnapshot, format_exception_failure_reason,
 )
 from ua_kernel.instance_layout import InstanceLayout
-from ua_kernel.model_request_options import normalize_model_provider
+from ua_kernel.model_request_options import (
+    OPENAI_CODEX_PROVIDER, XAI_OAUTH_PROVIDER, normalize_litellm_api_mode, normalize_model_provider,
+)
 
+_SUPPORTED_LIVE_PROVIDERS = frozenset({"anthropic", "litellm", "openai", "xai"})
+_PERSONAL_SIGNIN_PROVIDERS = frozenset({OPENAI_CODEX_PROVIDER, XAI_OAUTH_PROVIDER})
 _UNBOUNDED_RETRY_PROVIDERS = frozenset({"bedrock", "gemini"})
+_ALLOWED_LLM_CONFIG_KEYS = frozenset(k for k in vars(LLM_DEFAULTS) if not k.startswith("_")) | {"disable_reasoning"}
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?:^|_)(?:API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|CLIENT_SECRET|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|PASSWORD|PASSWD|SECRET|TOKEN)$",
+    re.IGNORECASE,
+)
 
 _STRUCTURED_OUTPUT_TOOL_NAMES = frozenset({
-    ModelWorkerTurnDecision.__name__,
-    ModelAgentTurnDecision.__name__,
-    CompatibleWorkerTurnDecision.__name__,
-    CompatibleModelAgentTurnDecision.__name__,
-    FireworksModelAgentTurnDecision.__name__,
-    "turn_decision",
+    ModelWorkerTurnDecision.__name__, ModelAgentTurnDecision.__name__,
+    CompatibleWorkerTurnDecision.__name__, CompatibleModelAgentTurnDecision.__name__,
+    FireworksModelAgentTurnDecision.__name__, "turn_decision",
+})
+_EVAL_ALLOWED_CALL_TOOLS = _STRUCTURED_OUTPUT_TOOL_NAMES | frozenset({
+    "file_read", "file_write", "file_move", "workspace_file_link", "shell", "python_env", "calculator",
+    "inspect_user_attachment", "load_local_media_for_model_context", "inspect_tool_result_artifact",
+    "inspect_with_subagent", "find_tools", "describe_tools", "use_tools", "call_tool", "run_tool_script",
+    "get_recovery_context", "log_task_history_entry", "get_execution_digest", "get_task_history_window",
+    "set_execution_plan", "update_execution_plan_status", "update_execution_plan_step", "update_execution_unknown",
+    "record_plan_action", "inspect_work_ledger", "record_task_assumption", "list_task_queue", "list_archived_tasks",
+    "get_self_status", "get_context_status", "list_context_epochs", "get_context_epoch", "read_memory_facts",
+    "knowledge_search", "knowledge_read", "knowledge_history", "knowledge_write", "knowledge_add_note",
+    "knowledge_archive", "skills",
 })
 _PASS_THROUGH_ENV_VARS = frozenset({
-    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
-    "TZ", "LANG", "LANGUAGE", "VIRTUAL_ENV", "PYTHONPATH",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
-    ENV_CODE_SANDBOX_MODE, ENV_CODE_SANDBOX_EXTRA_READ_PATHS, ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
-    "UA_TELEMETRY_BIN", "UA_CEDAR_AUTHORIZER_BINARY",
+    "PATH", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP", "TZ", "LANG", "LANGUAGE",
+    "VIRTUAL_ENV", "PYTHONPATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    ENV_CODE_SANDBOX_MODE, "UA_TELEMETRY_BIN", "UA_CEDAR_AUTHORIZER_BINARY",
 })
 _PROXY_ENV_VARS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"})
-_SHELL_MODEL_KEY_VARS = (*MODEL_KEY_ENV_VARS, "OPENROUTER_API_KEY")
+_DIRECT_LITELLM_PROVIDER_ENV_VARS: Mapping[str, str] = {
+    "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY",
+    "xai": "XAI_API_KEY", "fireworks_ai": "FIREWORKS_API_KEY", "groq": "GROQ_API_KEY",
+    "deepseek": "DEEPSEEK_API_KEY", "mistral": "MISTRAL_API_KEY", "together_ai": "TOGETHERAI_API_KEY",
+    "cohere": "COHERE_API_KEY", "cohere_chat": "COHERE_API_KEY", "perplexity": "PERPLEXITYAI_API_KEY",
+    "cerebras": "CEREBRAS_API_KEY", "nvidia_nim": "NVIDIA_NIM_API_KEY",
+}
+_SHELL_MODEL_KEY_VARS = tuple(dict.fromkeys((*MODEL_KEY_ENV_VARS, *_DIRECT_LITELLM_PROVIDER_ENV_VARS.values())))
 
 
 class EvalBudgetExceededError(RuntimeError):
@@ -95,7 +124,6 @@ class _UploadDirBlobStore:
 @dataclass
 class CallBudget:
     """Hard model-call budget enforced on every model built during an attempt."""
-
     max_model_calls: int | None = None
     model_calls: int = 0
     exceeded: bool = False
@@ -109,11 +137,8 @@ class CallBudget:
 
 def normalize_usage_counts(usage: Mapping[str, Any], *, is_anthropic: bool = False) -> tuple[int, int, int]:
     """Normalize provider usage into ``(input_tokens, cached_tokens, output_tokens)``."""
-
-    raw_input = max(0, int(usage.get("inputTokens") or 0))
-    output = max(0, int(usage.get("outputTokens") or 0))
-    cache_read = max(0, int(usage.get("cacheReadInputTokens") or 0))
-    cache_write = max(0, int(usage.get("cacheWriteInputTokens") or 0))
+    raw_input, output = max(0, int(usage.get("inputTokens") or 0)), max(0, int(usage.get("outputTokens") or 0))
+    cache_read, cache_write = max(0, int(usage.get("cacheReadInputTokens") or 0)), max(0, int(usage.get("cacheWriteInputTokens") or 0))
     raw_total = max(0, int(usage.get("totalTokens") or 0))
     if is_anthropic:
         total_input = raw_input + cache_read + cache_write
@@ -126,13 +151,13 @@ def normalize_usage_counts(usage: Mapping[str, Any], *, is_anthropic: bool = Fal
 
 @dataclass
 class UsageAccumulator:
-    """Cumulative normalized token totals and media delivery across one attempt."""
-
+    """Cumulative normalized token totals, failed calls, and media delivery across one attempt."""
     input_tokens: int = 0
     cached_tokens: int = 0
     output_tokens: int = 0
     failed_calls: int = 0
     last_error: BaseException | None = None
+    errors_by_model: dict[int, BaseException] = field(default_factory=dict)
     image_delivered_to_model: bool = False
 
     def add_usage(self, usage: Mapping[str, Any], *, is_anthropic: bool = False) -> None:
@@ -141,16 +166,43 @@ class UsageAccumulator:
         self.cached_tokens += cached
         self.output_tokens += out
 
+    def record_error(self, model_tag: int, exc: BaseException) -> None:
+        self.failed_calls += 1
+        self.last_error = exc
+        self.errors_by_model[model_tag] = exc
+
+    def record_success(self, model_tag: int) -> None:
+        self.last_error = None
+        self.errors_by_model.pop(model_tag, None)
+
+    def main_model_error(self, agent: Any) -> BaseException | None:
+        cur = getattr(getattr(agent, "strands_runtime", None), "strands_model", None)
+        for _ in range(8):
+            if cur is None:
+                return None
+            if (tag := getattr(cur, "_eval_model_id", None)) is not None:
+                return self.errors_by_model.get(tag)
+            cur = getattr(cur, "model", None)
+        return None
+
+
+def _exception_chain_contains(exc: BaseException, target: BaseException | None) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while target is not None and cur is not None and id(cur) not in seen:
+        if cur is target:
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return False
+
 
 def iter_image_blocks(messages: Any) -> Iterator[Mapping[str, Any]]:
     """Yield every direct or tool-result ``image`` block in ``messages``."""
-
     if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes, bytearray)):
         return
     for msg in messages:
-        if not isinstance(msg, Mapping):
-            continue
-        for block in msg.get("content") or ():
+        for block in (msg.get("content") or () if isinstance(msg, Mapping) else ()):
             if not isinstance(block, Mapping):
                 continue
             nested = block["toolResult"].get("content") or () if isinstance(block.get("toolResult"), Mapping) else ()
@@ -161,23 +213,19 @@ def iter_image_blocks(messages: Any) -> Iterator[Mapping[str, Any]]:
 
 def find_image_bytes(messages: Sequence[Mapping[str, Any]]) -> bytes | None:
     """Return the first raw image byte payload found in ``messages``."""
-
     for image in iter_image_blocks(messages):
-        src = image.get("source")
-        if isinstance(src, Mapping) and isinstance(src.get("bytes"), (bytes, bytearray)):
+        if isinstance(src := image.get("source"), Mapping) and isinstance(src.get("bytes"), (bytes, bytearray)):
             return bytes(src["bytes"])
     return None
 
 
 def _is_anthropic_model(model: Any) -> bool:
-    if isinstance(getattr(model, "is_anthropic_usage", None), bool):
-        return bool(model.is_anthropic_usage)
-    return "anthropic" in type(model).__name__.lower()
+    flag = getattr(model, "is_anthropic_usage", None)
+    return bool(flag) if isinstance(flag, bool) else "anthropic" in type(model).__name__.lower()
 
 
 def _structured_output_delegates_to_stream(model_cls: type) -> bool:
-    method = getattr(model_cls, "structured_output", None)
-    if not callable(method):
+    if not callable(method := getattr(model_cls, "structured_output", None)):
         return False
     try:
         return "self.stream(" in inspect.getsource(method)
@@ -192,6 +240,8 @@ def _meter_model(model: Any, *, budget: CallBudget, usage: UsageAccumulator, is_
 
     anthropic_style = _is_anthropic_model(model) if is_anthropic is None else is_anthropic
     base_cls = getattr(type(model), "_eval_metered_base", type(model))
+    model_tag = id(model)
+    model._eval_model_id = model_tag
 
     async def _run_metered(call: Callable[..., AsyncGenerator[Any, None]], *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
         budget.consume_one()
@@ -203,11 +253,10 @@ def _meter_model(model: Any, *, budget: CallBudget, usage: UsageAccumulator, is_
                         usage.add_usage(meta["usage"], is_anthropic=anthropic_style)
                 yield event
         except Exception as exc:
-            usage.failed_calls += 1
-            usage.last_error = exc
+            usage.record_error(model_tag, exc)
             raise
         else:
-            usage.last_error = None
+            usage.record_success(model_tag)
 
     class _MeteredModel(base_cls):  # type: ignore[valid-type, misc]
         __slots__ = ()
@@ -238,6 +287,7 @@ class RecordedToolCall:
     tool_name: str
     inputs: dict[str, Any]
     ok: bool
+    from_script: bool = False
 
 
 def _tool_result_ok(result: Mapping[str, Any]) -> bool:
@@ -256,13 +306,33 @@ def _tool_result_ok(result: Mapping[str, Any]) -> bool:
     return True
 
 
-class EvalToolMetricsHook(HookProvider):
-    """Records tool calls (unwrapping ``call_tool``) and repeated identical calls."""
+class EvalToolIsolationPlugin(Plugin):
+    """Refuse host-process network and external tools on call while keeping them visible to the model."""
+    name = "eval-tool-isolation"
+
+    def init_agent(self, agent: Any) -> None:
+        agent.hooks.add_callback(BeforeToolCallEvent, self._before_tool, order=-150.0)
+
+    def _before_tool(self, event: BeforeToolCallEvent) -> None:
+        if getattr(event, "cancel_tool", False):
+            return
+        name = resolve_tool_use(event.tool_use).name or str((event.tool_use or {}).get("name") or "")
+        if name and name not in _EVAL_ALLOWED_CALL_TOOLS:
+            event.cancel_tool = json.dumps({"status": "refused", "error": f"Tool {name!r} is disabled during isolated evaluation runs."})
+
+
+class EvalToolMetricsHook(Plugin, HookProvider):
+    """Records tool calls (unwrapping ``call_tool``) and repeated identical calls across rebuilds."""
+    name = "eval-tool-metrics"
 
     def __init__(self) -> None:
+        super().__init__()
         self.calls: list[RecordedToolCall] = []
         self._seen_keys: set[tuple[str, str]] = set()
         self.repeated_identical_calls: int = 0
+
+    def init_agent(self, agent: Any) -> None:
+        agent.hooks.add_callback(AfterToolCallEvent, self._after_tool)
 
     def register_hooks(self, registry: HookRegistry, **_kwargs: Any) -> None:
         registry.add_callback(AfterToolCallEvent, self._after_tool)
@@ -278,7 +348,7 @@ class EvalToolMetricsHook(HookProvider):
             self.repeated_identical_calls += 1
         else:
             self._seen_keys.add(key)
-        self.calls.append(RecordedToolCall(name, inputs, _tool_result_ok(event.result or {})))
+        self.calls.append(RecordedToolCall(name, inputs, _tool_result_ok(event.result or {}), from_script=in_tool_script()))
 
 
 @dataclass(frozen=True)
@@ -293,8 +363,20 @@ class ScriptedReply:
     tool_calls: tuple[ScriptedToolCall, ...] = ()
     answer: str | None = None
     summary: str = "Completed evaluation turn."
-    usage: dict[str, int] = field(default_factory=lambda: {"inputTokens": 400, "outputTokens": 60, "totalTokens": 460})
+    usage: dict[str, int] | None = None
     error: BaseException | None = None
+
+
+def _estimate_scripted_usage(
+    messages: Sequence[Any], tool_specs: Any, system_prompt: str, system_prompt_content: Any, reply_payloads: Sequence[str],
+) -> dict[str, int]:
+    parts = [system_prompt] + [
+        json.dumps(x, default=lambda obj: f"<bytes:{len(obj)}>" if isinstance(obj, (bytes, bytearray)) else str(obj), sort_keys=True)
+        for x in (system_prompt_content, tool_specs, list(messages) if messages else None) if x
+    ]
+    inp = max(1, sum(estimate_tokens(part) for part in parts if part))
+    out = max(1, sum(estimate_tokens(text) for text in reply_payloads if text))
+    return {"inputTokens": inp, "outputTokens": out, "totalTokens": inp + out}
 
 
 @dataclass(frozen=True)
@@ -349,7 +431,6 @@ class ScriptedEvalModel(Model):
     async def stream(
         self, messages: Any = None, tool_specs: Any = None, system_prompt: str | None = None, **kwargs: Any
     ) -> AsyncGenerator[dict[str, Any], None]:
-        del kwargs
         msg_list = list(messages or [])
         names = [str(s.get("name") or "") for s in (tool_specs or []) if isinstance(s, Mapping) and s.get("name")]
         prompt_text = system_prompt or ""
@@ -365,20 +446,24 @@ class ScriptedEvalModel(Model):
         reply = spec(ScriptedStepContext(step_idx, msg_list, prompt_text, names)) if callable(spec) else spec
         if reply.error is not None:
             raise reply.error
-        for event in self._build_reply_events(step_idx, reply, names):
+        for event in self._build_reply_events(
+            step_idx, reply, names, msg_list, tool_specs, prompt_text, kwargs.get("system_prompt_content"),
+        ):
             yield event
 
-    def _build_reply_events(self, step_idx: int, reply: ScriptedReply, tool_names: Sequence[str]) -> list[dict[str, Any]]:
+    def _build_reply_events(
+        self, step_idx: int, reply: ScriptedReply, tool_names: Sequence[str],
+        messages: Sequence[Any], tool_specs: Any, system_prompt: str, system_prompt_content: Any,
+    ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = [{"messageStart": {"role": "assistant"}}]
+        payloads: list[str] = []
         if reply.tool_calls:
             offered = set(tool_names)
             for idx, call in enumerate(reply.tool_calls):
-                name, inputs = call.name, call.inputs
-                if name not in offered and "call_tool" in offered:
-                    name, inputs = "call_tool", {"name": call.name, "inputs": call.inputs}
-                events.extend(
-                    self._tool_use_events(idx, call.tool_use_id or f"eval_tu_{step_idx}_{idx}", name, json.dumps(inputs))
-                )
+                name, inputs = ("call_tool", {"name": call.name, "inputs": call.inputs}) if call.name not in offered and "call_tool" in offered else (call.name, call.inputs)
+                encoded = json.dumps(inputs)
+                payloads.extend((name, encoded))
+                events.extend(self._tool_use_events(idx, call.tool_use_id or f"eval_tu_{step_idx}_{idx}", name, encoded))
             stop_reason = "tool_use"
         elif (decision_tool := next((n for n in tool_names if n in _STRUCTURED_OUTPUT_TOOL_NAMES), None)) is not None:
             payload = json.dumps({
@@ -386,19 +471,20 @@ class ScriptedEvalModel(Model):
                 "actions": [{"action_type": "task_response", "task": {"answer": reply.answer or ""}}],
                 "summary_for_history": reply.summary,
             })
+            payloads.extend((decision_tool, payload))
             events.extend(self._tool_use_events(0, f"eval_dec_{step_idx}", decision_tool, payload))
             stop_reason = "tool_use"
         else:
+            answer_text = reply.answer or ""
+            payloads.append(answer_text)
             events.extend([
                 {"contentBlockStart": {"contentBlockIndex": 0, "start": {}}},
-                {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": reply.answer or ""}}},
+                {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": answer_text}}},
                 {"contentBlockStop": {"contentBlockIndex": 0}},
             ])
             stop_reason = "end_turn"
-        events.extend([
-            {"messageStop": {"stopReason": stop_reason}},
-            {"metadata": {"usage": dict(reply.usage), "metrics": {"latencyMs": 1}}},
-        ])
+        usage = dict(reply.usage) if reply.usage is not None else _estimate_scripted_usage(messages, tool_specs, system_prompt, system_prompt_content, payloads)
+        events.extend([{"messageStop": {"stopReason": stop_reason}}, {"metadata": {"usage": usage, "metrics": {"latencyMs": 1}}}])
         return events
 
     @staticmethod
@@ -431,18 +517,12 @@ class LiveModelSpec:
     extra_secrets: tuple[str, ...] = ()
 
     def llm_config_fields(self) -> dict[str, Any]:
-        return {
-            "model_id": self.model_id,
-            "litellm_api_base": self.litellm_api_base,
-            "litellm_api_mode": self.litellm_api_mode,
-            "reasoning_effort": self.reasoning_effort,
-            "reasoning_summary": self.reasoning_summary,
-            "context_window_tokens": self.context_window_tokens,
-            "max_output_tokens": self.max_output_tokens,
-            "request_timeout_seconds": self.request_timeout_seconds,
-            "stream_idle_timeout_seconds": self.stream_idle_timeout_seconds,
-            "model_call_timeout_seconds": self.model_call_timeout_seconds,
-        }
+        fields = (
+            "model_id", "litellm_api_base", "litellm_api_mode", "reasoning_effort", "reasoning_summary",
+            "context_window_tokens", "max_output_tokens", "request_timeout_seconds",
+            "stream_idle_timeout_seconds", "model_call_timeout_seconds",
+        )
+        return {name: getattr(self, name) for name in fields}
 
     def to_settings_snapshot(
         self, *, default_agent_type: str = "CodeWritingAgent", max_tool_calls: int | None = None, max_model_calls: int | None = None
@@ -459,34 +539,69 @@ class LiveModelSpec:
 
 @contextmanager
 def isolated_eval_environment(layout: InstanceLayout | None, *, allow_proxy: bool = False) -> Iterator[None]:
-    """Run inside a short pass-through allowlist of environment variables."""
+    """Run inside a short pass-through allowlist with isolated HOME/XDG and config_loader."""
+    import config_loader
 
-    saved = dict(os.environ)
+    saved_env, saved_config, saved_paths = dict(os.environ), config_loader._config, list(config_loader.CONFIG_PATHS)
     allowed = _PASS_THROUGH_ENV_VARS | (_PROXY_ENV_VARS if allow_proxy else frozenset())
-    clean = {k: v for k, v in saved.items() if k in allowed or k.startswith("LC_")}
-    if layout is not None:
-        clean["TEAM_INSTANCE_ROOT"] = str(layout.root)
-        clean["AGENT_WORKSPACE_DIR"] = str(layout.workspaces_dir)
+    clean = {k: v for k, v in saved_env.items() if k in allowed or k.startswith("LC_")}
+    with ExitStack() as stack:
+        if layout is not None:
+            home_dir = layout.root / "eval_home"
+            clean.update({"TEAM_INSTANCE_ROOT": str(layout.root), "AGENT_WORKSPACE_DIR": str(layout.workspaces_dir)})
+        else:
+            home_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ua-eval-home-")))
+        for key, rel in (
+            ("HOME", ""), ("XDG_CONFIG_HOME", ".config"), ("XDG_STATE_HOME", ".local/state"),
+            ("XDG_CACHE_HOME", ".cache"), ("XDG_DATA_HOME", ".local/share"),
+        ):
+            target = home_dir / rel if rel else home_dir
+            target.mkdir(parents=True, exist_ok=True)
+            clean[key] = str(target)
+        try:
+            os.environ.clear()
+            os.environ.update(clean)
+            config_loader.CONFIG_PATHS[:] = []
+            config_loader.set_config(config_loader.Config({}))
+            yield
+        finally:
+            config_loader.CONFIG_PATHS[:] = saved_paths
+            config_loader._config = saved_config
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+
+def _direct_litellm_key_vars(model_id: str) -> tuple[str, ...]:
+    import litellm
+
     try:
-        os.environ.clear()
-        os.environ.update(clean)
-        yield
-    finally:
-        os.environ.clear()
-        os.environ.update(saved)
+        custom_provider = litellm.get_llm_provider(model_id)[1]
+    except Exception:
+        custom_provider = model_id.split("/", 1)[0] if "/" in model_id else ""
+    key = str(custom_provider or "").strip().lower()
+    candidates = [v for v in (_DIRECT_LITELLM_PROVIDER_ENV_VARS.get(key), f"{key.upper()}_API_KEY" if key else None, "LITELLM_API_KEY") if v]
+    return tuple(dict.fromkeys(candidates))
+
+
+def _resolve_direct_litellm_api_key(model_id: str, env_values: Mapping[str, str]) -> tuple[str, str]:
+    key_vars = _direct_litellm_key_vars(model_id)
+    for var in key_vars:
+        if (resolved := get_env_with_file_fallback(var, env=env_values)) and resolved.strip():
+            return var, resolved.strip()
+    raise ValueError(
+        f"Missing API key for direct litellm model {model_id!r}: set {' or '.join(key_vars)} (or *_FILE) in --env-file or env."
+    )
 
 
 def _extract_secrets(env_values: Mapping[str, str], api_base: str | None) -> tuple[str, ...]:
-    secrets = [
-        str(v or "").strip() for k, v in env_values.items()
-        if str(v or "").strip() and any(m in k.upper() for m in ("KEY", "TOKEN", "SECRET", "PASS"))
-    ]
-    for var in _SHELL_MODEL_KEY_VARS:
+    secrets = [str(v or "").strip() for k, v in env_values.items() if str(v or "").strip() and _SECRET_ENV_KEY_RE.search(k)]
+    file_vars = [k[:-5] for k in env_values if k.endswith("_FILE") and _SECRET_ENV_KEY_RE.search(k[:-5])]
+    for var in dict.fromkeys((*_SHELL_MODEL_KEY_VARS, *file_vars)):
         if (resolved := get_env_with_file_fallback(var, env=env_values)) and resolved.strip():
             secrets.append(resolved.strip())
     if api_base and (base_clean := api_base.strip()):
         secrets.append(base_clean)
-        if host := urlparse(base_clean).hostname:
+        if (host := urlparse(base_clean).hostname) and "." in host:
             secrets.append(host)
     return tuple(dict.fromkeys(secrets))
 
@@ -501,17 +616,48 @@ def _require_existing_file(raw_path: str | Path, flag_name: str) -> Path:
     return resolved
 
 
+def require_live_provider(provider: str) -> str:
+    """Validate ``provider`` for live mode (no personal sign-in, no unbounded retries)."""
+    normalized = normalize_model_provider(provider)
+    if normalized in _PERSONAL_SIGNIN_PROVIDERS:
+        raise ValueError(f"Live evaluation refuses provider {provider!r}: providers that use a personal sign-in are not allowed.")
+    if normalized in _UNBOUNDED_RETRY_PROVIDERS:
+        raise ValueError(f"Live evaluation does not support provider {provider!r}: HTTP retries cannot be disabled on its client.")
+    if normalized not in _SUPPORTED_LIVE_PROVIDERS:
+        raise ValueError(f"Unsupported live evaluation provider {provider!r}; expected one of: {', '.join(sorted(_SUPPORTED_LIVE_PROVIDERS))}.")
+    return normalized
+
+
+def require_live_retry_control(provider: str) -> None:
+    """Refuse live providers whose retries cannot be disabled or that use personal sign-in."""
+    require_live_provider(provider)
+
+
 def load_live_model_spec(config_path: str | Path, *, env_file: str | Path | None = None) -> tuple[LiveModelSpec, dict[str, str]]:
-    """Load ONLY allowlisted model fields from ``config_path`` (ignoring shell overrides)."""
+    """Load ONLY allowlisted model fields from ``config_path`` (refusing missing/unknown LLM settings)."""
+    import yaml
+    from config_loader import load_runtime_config_file
+    from ua_kernel.yaml_loading import load_yaml
 
     resolved_cfg = _require_existing_file(config_path, "--config")
+    try:
+        raw_doc = load_yaml(resolved_cfg.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML in --config {resolved_cfg}: {exc}") from exc
+    if not isinstance(raw_doc, Mapping) or not isinstance(raw_llm := raw_doc.get("llm"), Mapping):
+        raise ValueError(f"--config {resolved_cfg} must contain a YAML mapping with an 'llm' section.")
+    if unknown_llm := sorted(str(k) for k in raw_llm if str(k) not in _ALLOWED_LLM_CONFIG_KEYS):
+        raise ValueError(f"Unknown setting(s) under 'llm' in {resolved_cfg}: {', '.join(unknown_llm)}.")
+    raw_provider, raw_model_id = str(raw_llm.get("provider") or "").strip(), str(raw_llm.get("model_id") or "").strip()
+    if not raw_provider or not raw_model_id:
+        raise ValueError(f"--config {resolved_cfg} must set non-empty llm.provider and llm.model_id.")
+    provider = require_live_provider(raw_provider)
+
     if env_file is not None:
         env_values = {k: str(v or "") for k, v in dotenv_values(_require_existing_file(env_file, "--env-file")).items()}
     else:
-        env_values = {v: r.strip() for v in _SHELL_MODEL_KEY_VARS if (r := get_env_with_file_fallback(v)) and r.strip()}
-
-    import yaml
-    from config_loader import load_runtime_config_file
+        wanted = [*_SHELL_MODEL_KEY_VARS, *(_direct_litellm_key_vars(raw_model_id) if provider == "litellm" and not str(raw_llm.get("litellm_api_base") or "").strip() else ())]
+        env_values = {v: r.strip() for v in dict.fromkeys(wanted) if (r := get_env_with_file_fallback(v)) and r.strip()}
 
     with isolated_eval_environment(None, allow_proxy=False):
         try:
@@ -523,8 +669,8 @@ def load_live_model_spec(config_path: str | Path, *, env_file: str | Path | None
     api_base = str(getattr(llm, "litellm_api_base", None) or "").strip() or None
     supports_img = getattr(llm, "supports_image_input", None)
     spec = LiveModelSpec(
-        provider=str(llm.provider), model_id=str(llm.model_id), litellm_api_base=api_base,
-        litellm_api_mode=str(getattr(llm, "litellm_api_mode", None) or "chat_completions"),
+        provider=provider, model_id=raw_model_id, litellm_api_base=api_base,
+        litellm_api_mode=normalize_litellm_api_mode(getattr(llm, "litellm_api_mode", None) or "chat_completions"),
         reasoning_effort=getattr(llm, "reasoning_effort", None),
         reasoning_summary=getattr(llm, "reasoning_summary", None),
         disable_reasoning=bool(getattr(llm, "disable_reasoning", False)),
@@ -541,25 +687,17 @@ def load_live_model_spec(config_path: str | Path, *, env_file: str | Path | None
 
 
 def require_code_sandbox(env: Mapping[str, str] | None = None) -> None:
-    """Refuse live evaluation runs when the host code sandbox is off or unavailable."""
-
+    """Refuse live evaluation runs when the host code sandbox lacks Landlock network isolation."""
     status = code_sandbox_status(env)
-    if status.mode == CODE_SANDBOX_OFF or not status.available:
-        raise RuntimeError(f"Live evaluations require an active code sandbox (mode={status.mode}, available={status.available}): {status.detail}")
-
-
-def require_live_retry_control(provider: str) -> None:
-    """Refuse live providers whose HTTP retries cannot be disabled to enforce the call limit."""
-
-    normalized = normalize_model_provider(provider)
-    if normalized in _UNBOUNDED_RETRY_PROVIDERS:
-        raise ValueError(
-            f"Live evaluation does not support provider {provider!r}: HTTP retries cannot be disabled "
-            "on its client, so real provider requests could exceed --max-model-calls."
+    if status.mode == CODE_SANDBOX_OFF or not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
+        raise RuntimeError(
+            f"Live evaluations require an active code sandbox with network isolation (Landlock ABI >= {NETWORK_LANDLOCK_ABI}, "
+            f"got mode={status.mode}, available={status.available}, landlock_abi={status.landlock_abi}): {status.detail}"
         )
 
 
 def _disable_model_retries(model: Any) -> None:
+    # OpenAIResponsesModel.stream() keeps one inline BadRequestError schema fallback when an endpoint rejects reasoning.encrypted_content.
     from strands.models.litellm import LiteLLMModel
 
     disabled = False
@@ -575,27 +713,49 @@ def _disable_model_retries(model: Any) -> None:
         client.max_retries = 0
         disabled = True
     if not disabled:
-        raise ValueError(
-            f"Live evaluation cannot disable HTTP retries on {type(model).__name__}; "
-            "refusing so real provider requests cannot exceed --max-model-calls."
-        )
+        raise ValueError(f"Live evaluation cannot disable HTTP retries on {type(model).__name__}.")
+
+
+def _live_model_keys(env_values: Mapping[str, str]) -> Any:
+    from custom_agents.model_keys import ModelKeys
+
+    return ModelKeys(None, env_lookup=lambda name: get_env_with_file_fallback(name, env=env_values))
 
 
 def _build_raw_live_model(factory_cfg: Any, *, env_values: Mapping[str, str], raw_builder: Callable[[Any], Any]) -> Any:
-    from custom_agents.model_keys import ModelKeys
-
-    model = raw_builder(replace(factory_cfg, model_keys=ModelKeys(None, env_lookup=env_values.get if env_values else os.environ.get)))
+    provider = require_live_provider(factory_cfg.provider)
+    model = raw_builder(replace(factory_cfg, model_keys=_live_model_keys(env_values)))
+    if provider == "litellm" and not factory_cfg.litellm_api_base:
+        _, direct_key = _resolve_direct_litellm_api_key(factory_cfg.model_id, env_values)
+        if not isinstance(getattr(model, "client_args", None), dict):
+            model.client_args = {}
+        model.client_args["api_key"] = direct_key
     _disable_model_retries(model)
     return model
 
 
 def build_live_model(spec: LiveModelSpec, env_values: Mapping[str, str]) -> Any:
     """Build a Strands provider model using an isolated ``ModelKeys`` lookup and zero retries."""
-
     from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 
-    cfg = StrandsModelFactoryConfig(provider=spec.provider, disable_reasoning=spec.disable_reasoning, **spec.llm_config_fields())
-    return _build_raw_live_model(cfg, env_values=env_values, raw_builder=build_strands_model)
+    return _build_raw_live_model(
+        StrandsModelFactoryConfig(provider=spec.provider, disable_reasoning=spec.disable_reasoning, **spec.llm_config_fields()),
+        env_values=env_values, raw_builder=build_strands_model,
+    )
+
+
+def validate_live_model_ready(spec: LiveModelSpec, env_values: Mapping[str, str]) -> None:
+    """Resolve the model key and build the provider model once up front before spending calls."""
+    provider = require_live_provider(spec.provider)
+    if not str(spec.model_id or "").strip():
+        raise ValueError("Live evaluation requires a non-empty model_id.")
+    if provider == "litellm" and not spec.litellm_api_base:
+        _resolve_direct_litellm_api_key(spec.model_id, env_values)
+    else:
+        kind = PROVIDER_ENDPOINT_KINDS[provider]
+        endpoint = openai_compatible_endpoint(spec.litellm_api_base) if kind == EndpointKind.OPENAI_COMPATIBLE else well_known_endpoint(kind)
+        _live_model_keys(env_values).resolve(endpoint, no_wait=True)
+    build_live_model(spec, env_values)
 
 
 @contextmanager
@@ -633,6 +793,24 @@ def _patch_attempt_models(
         yield
 
 
+@contextmanager
+def _patch_code_sandbox_no_network() -> Iterator[None]:
+    """Force network=False, unconfined=False, and seccomp socket blocking on eval commands."""
+    import custom_tools.code_sandbox as code_sandbox_mod
+    import custom_tools.non_interactive_shell as shell_mod
+
+    raw_prepare, use_socket_block = code_sandbox_mod.prepare_sandboxed_command, socket_block_available()
+
+    def _isolated_prepare(*args: Any, **kwargs: Any) -> Any:
+        kwargs.update({"network": False, "unconfined": False, **({"block_sockets": True} if use_socket_block else {})})
+        return raw_prepare(*args, **kwargs)
+
+    with patch.object(code_sandbox_mod, "prepare_sandboxed_command", _isolated_prepare), patch.object(
+        shell_mod, "prepare_sandboxed_command", _isolated_prepare
+    ):
+        yield
+
+
 @dataclass
 class TurnExecutionOutcome:
     outcome: str
@@ -648,23 +826,23 @@ class TurnExecutionOutcome:
     sent_messages: list[Any]
     agent: Any | None = None
     image_delivered_to_model: bool = False
+    failed_model_calls: int = 0
 
 
 def _extract_answer_text(response_content: Any, sent_messages: Sequence[Any]) -> str:
     for item in (response_content, *reversed(sent_messages)):
-        if item is None:
-            continue
         if isinstance(item, str) and item.strip():
             return item.strip()
+        if item is None:
+            continue
         answer = getattr(item, "answer", None)
         if isinstance(answer, str) and answer.strip():
             return answer
-        if answer is not None:
-            nested = getattr(answer, "answer", None) or getattr(answer, "text", None)
-            if isinstance(nested, str) and nested.strip():
-                return nested
-        for attr in ("result", "text", "summary", "error_message"):
-            val = getattr(item, attr, None)
+        for val in (
+            getattr(answer, "answer", None) if answer is not None else None,
+            getattr(answer, "text", None) if answer is not None else None,
+            *(getattr(item, attr, None) for attr in ("result", "text", "summary", "error_message")),
+        ):
             if isinstance(val, str) and val.strip():
                 return val
     return ""
@@ -725,15 +903,16 @@ def run_agent_turn(
         async def _capture_send(*args: Any, **kwargs: Any) -> None:
             sent_messages.append(kwargs.get("content") if "content" in kwargs else (args[0] if args else None))
 
-        hook, started, agent, response, turn_exc = EvalToolMetricsHook(), time.perf_counter(), None, None, None
+        hook, isolation_plugin = EvalToolMetricsHook(), EvalToolIsolationPlugin()
+        config["plugins"] = [*list(config.get("plugins") or ()), hook, isolation_plugin]
+        started, agent, response, turn_exc = time.perf_counter(), None, None, None
         try:
-            with _patch_attempt_models(
+            with _patch_code_sandbox_no_network(), _patch_attempt_models(
                 model=model, live_spec=live_spec, live_env=live_env,
                 budget=budget, usage=usage, is_anthropic_usage=is_anthropic_usage,
             ):
                 agent = create_strands_agent(config)
                 agent.team_comms = SimpleNamespace(send_message=_capture_send)
-                agent.strands_runtime.strands_agent.hooks.add_hook(hook)
 
                 blob_store = _UploadDirBlobStore(layout.uploads_dir)
                 object.__setattr__(agent, "blob_store", blob_store)
@@ -759,6 +938,7 @@ def run_agent_turn(
                     await res
 
                 set_agent_ref(agent)
+                started = time.perf_counter()
                 try:
                     with task_work(task_id) as work:
                         work.strands = agent.strands_runtime.strands_parts
@@ -773,8 +953,13 @@ def run_agent_turn(
         model_calls = budget.model_calls - calls_before
         if budget.exceeded or isinstance(turn_exc, EvalBudgetExceededError):
             outcome, answer_text, failure_reasons = OUTCOME_BUDGET_EXCEEDED, "", ["model_call_budget_exceeded"]
-        elif (err := usage.last_error or turn_exc) is not None:
-            outcome, answer_text, failure_reasons = OUTCOME_ERROR, "", [format_exception_failure_reason(err, label="model_error")]
+        elif turn_exc is not None:
+            is_model = _exception_chain_contains(turn_exc, usage.last_error)
+            err_obj = usage.last_error if is_model and usage.last_error is not None else turn_exc
+            label = "model_error" if is_model else "runtime_error"
+            outcome, answer_text, failure_reasons = OUTCOME_ERROR, "", [format_exception_failure_reason(err_obj, label=label)]
+        elif (main_err := usage.main_model_error(agent)) is not None:
+            outcome, answer_text, failure_reasons = OUTCOME_ERROR, "", [format_exception_failure_reason(main_err, label="model_error")]
         else:
             answer_text = _extract_answer_text(response, sent_messages)
             if is_live and answer_text and model_calls == 0:
@@ -788,6 +973,7 @@ def run_agent_turn(
             model_calls=budget.model_calls - calls_before, tool_calls=list(hook.calls),
             repeated_identical_calls=hook.repeated_identical_calls, seconds=time.perf_counter() - started,
             sent_messages=sent_messages, agent=agent, image_delivered_to_model=usage.image_delivered_to_model,
+            failed_model_calls=usage.failed_calls,
         )
 
     with isolated_eval_environment(layout, allow_proxy=(model is None and live_spec is not None)):
