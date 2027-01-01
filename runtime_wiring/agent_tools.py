@@ -396,6 +396,16 @@ class _SandboxWorkspaceIOAdapter:
 
         return file_access.status(raw, agent=agent)
 
+    def file_inspect_regular(self, raw: str | Path, *, agent: Any = None, include_one_time: bool = True) -> tuple[Any, os.stat_result]:
+        from custom_tools import file_access
+
+        return file_access.inspect_regular_file(raw, agent=agent, include_one_time=include_one_time)
+
+    def file_read_bytes(self, raw: str | Path, *, max_bytes: int | None = None, agent: Any = None, include_one_time: bool = True) -> tuple[Any, bytes]:
+        from custom_tools import file_access
+
+        return file_access.read_bytes(raw, max_bytes=max_bytes, agent=agent, include_one_time=include_one_time)
+
     def file_write_bytes(
         self,
         raw: str | Path,

@@ -903,6 +903,14 @@ class DefaultContextEngine:
                         or (incoming_task.task_id if incoming_task is not None else None)
                     ),
                 )
+            if incoming_task is not None and incoming_task.parent_task_id and not is_worker_peer_turn and incoming_task.completion_checks:
+                from custom_agents.completion_checks_runtime import render_worker_completion_checks_section
+
+                self._append_prompt_section(
+                    sections, stable_parts, name="completion_checks",
+                    text=render_worker_completion_checks_section(incoming_task.completion_checks),
+                    priority=29, pinned=True, source="completion_checks_runtime.render_worker_completion_checks_section", volatility="stable",
+                )
 
         # Precompute Block 0 (canonical user turn for top-level conversations) and Layer 4/5 dynamic texts
         # before history budgeting so the Layer-3 budget reserves the exact token cost of every trailing section.

@@ -138,7 +138,7 @@ def _resolve_location(
 
 
 def locate(
-    raw: str | Path, *, for_write: bool = False, agent: Any = None, is_file: bool | None = True
+    raw: str | Path, *, for_write: bool = False, agent: Any = None, is_file: bool | None = True, include_one_time: bool = True
 ) -> FileLocation:
     """Check ``raw`` for the agent's current task; raises ``PathPolicyError`` when refused.
 
@@ -160,7 +160,7 @@ def locate(
     # Decide authority first so unauthorized callers never learn whether a file
     # exists or its on-disk spelling; then always verify exact on-disk spelling
     # so kept-answer cache hits cannot bypass it.
-    _decide(real, check, agent=agent)
+    _decide(real, check, agent=agent, include_one_time=include_one_time)
     if target_id is not None:
         _check_spelling(roots, location.root, location.parts, target_id)
     return location
@@ -191,7 +191,7 @@ def _check_spelling(
 
 
 def _run_folder_decisions(
-    items: Sequence[tuple[Path, Any]], *, agent: Any, consume: bool = True
+    items: Sequence[tuple[Path, Any]], *, agent: Any, consume: bool = True, include_one_time: bool = True
 ) -> tuple[Any, ...] | None:
     """Evaluate one or more folder checks through ``folder_access``.
 
@@ -205,7 +205,7 @@ def _run_folder_decisions(
     from custom_agents.folder_access import decide_folder_use, decide_folders_use
 
     try:
-        if consume and len(items) == 1:
+        if consume and include_one_time and len(items) == 1:
             only_check = items[0][1]
             single = decide_folder_use(
                 agent,
@@ -214,14 +214,14 @@ def _run_folder_decisions(
                 level=only_check.level,
             )
             return None if single is None else (single,)
-        return decide_folders_use(agent, [check for _, check in items], consume=consume)
+        return decide_folders_use(agent, [check for _, check in items], consume=consume, include_one_time=include_one_time)
     except RuntimeError as exc:
         raise PathPolicyError(
             f"The access check for {items[0][0]} could not run: {exc}", reason_code=ACCESS_DENIED
         ) from exc
 
 
-def _decide(real: Path, check: Any | None, *, agent: Any) -> None:
+def _decide(real: Path, check: Any | None, *, agent: Any, include_one_time: bool = True) -> None:
     """Ask the access service about a path in a registered folder root.
 
     The read-only skill folders are judged by the folder rules alone.
@@ -229,7 +229,7 @@ def _decide(real: Path, check: Any | None, *, agent: Any) -> None:
 
     if check is None or agent is None:
         return
-    _decide_checks(((real, check),), agent=agent)
+    _decide_checks(((real, check),), agent=agent, include_one_time=include_one_time)
 
 
 def _for_writing(raw: str | Path, agent: Any, *, is_file: bool = True) -> FileLocation:
@@ -264,8 +264,10 @@ def _safely(location: FileLocation) -> Iterator[None]:
         raise _translated(exc, location) from exc
 
 
-def read_bytes(raw: str | Path, *, max_bytes: int | None = None, agent: Any = None) -> tuple[FileLocation, bytes]:
-    location = locate(raw, agent=agent)
+def read_bytes(
+    raw: str | Path, *, max_bytes: int | None = None, agent: Any = None, include_one_time: bool = True
+) -> tuple[FileLocation, bytes]:
+    location = locate(raw, agent=agent, include_one_time=include_one_time)
     with _safely(location):
         return location, safe_open.read_bytes(location.root, location.parts, max_bytes=max_bytes)
 
@@ -356,11 +358,11 @@ def status(raw: str | Path, *, agent: Any = None) -> tuple[FileLocation, os.stat
 
 
 def inspect_regular_file(
-    raw: str | Path, *, agent: Any = None
+    raw: str | Path, *, agent: Any = None, include_one_time: bool = True
 ) -> tuple[FileLocation, os.stat_result]:
     """Verify ``raw`` is an accessible regular single-link file and return its stat without reading bytes."""
 
-    location = locate(raw, agent=agent, is_file=True)
+    location = locate(raw, agent=agent, is_file=True, include_one_time=include_one_time)
     with _safely(location):
         with safe_open.opened_file(location.root, location.parts) as (_fd, file_stat):
             return location, file_stat
@@ -380,12 +382,10 @@ def copy_to(
 MAX_MOVE_BYTES = 256 * 1024 * 1024
 
 
-def _decide_checks(
-    items: Sequence[tuple[Path, Any]], *, agent: Any
-) -> None:
+def _decide_checks(items: Sequence[tuple[Path, Any]], *, agent: Any, include_one_time: bool = True) -> None:
     """Ask the access service about one or more registered folder paths atomically."""
 
-    decisions = _run_folder_decisions(items, agent=agent, consume=True)
+    decisions = _run_folder_decisions(items, agent=agent, consume=True, include_one_time=include_one_time)
     if decisions is None:
         return
     denied = next((decision for decision in decisions if not decision.allowed), None)

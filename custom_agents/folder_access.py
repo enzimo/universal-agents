@@ -280,6 +280,7 @@ def decide_folders_use(
     checks: Sequence[FolderCheck],
     *,
     consume: bool = True,
+    include_one_time: bool = True,
 ) -> tuple[AccessDecisionV1, ...] | None:
     """Decide one or more file/folder checks together with all-or-nothing one-time consumption, or None with auth off."""
 
@@ -320,7 +321,21 @@ def decide_folders_use(
         )
     if not uncached:
         return tuple(item for item in results if item is not None)
-    active = _active_call(access, principal, person, task_id)
+    active = _active_call(access, principal, person, task_id) if include_one_time else None
+    reject_one_time = (
+        None
+        if include_one_time
+        else lambda _pending: AccessDecisionV1(
+            allowed=False,
+            tool_id=FILES_TOOL_ID,
+            operation=f"{'file' if first.is_file else 'folder'}.{first.level.value}",
+            level=first.level,
+            folder_id=first.target_id,
+            reason="Access was for one use only.",
+            next_step="",
+        )
+    )
+
     decisions = access.service.decide_all(
         agent=principal,
         person=person,
@@ -328,6 +343,7 @@ def decide_folders_use(
         task_id=principal.work_id,
         consume=consume,
         operation_id=active.operation_id if active is not None else None,
+        before_consume=reject_one_time,
     )
     if active is not None:
         observe_in_tool_decisions(active=active, decisions=decisions)

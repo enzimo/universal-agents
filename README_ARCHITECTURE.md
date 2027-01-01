@@ -10648,6 +10648,50 @@ direct database connections or widening trust boundaries:
     handback/redispatch, `team_transfer/schedules.py` bumps to schema v14 with
     forward-only upgrades, and worker admission + `resolve_turn_provenance`
     durably and monotonically OR `inherited_taint` before any model turn runs.
+- **Delegated subtask partial-result termination (`custom_messages/enums.py`, `storage/task_runtime_state.py`, `storage/delegated_task_repository.py`, `custom_agents/runtime_recovery.py`, `storage/runtime_state_repository.py`):**
+  - *Delegated vs. local completion rule:* A `partial` result from a worker
+    ends the delegated subtask on its requester (`ProgressState.PARTIAL` is in
+    `SUBTASK_TERMINAL_STATES`), wakes the waiting lead with the partial details,
+    and closes the `delegated_tasks` row with status `finished_partially`
+    (`DELEGATED_FINISHED_PARTIALLY`). Local runnable tasks still treat
+    `ProgressState.PARTIAL` as non-terminal (`TaskManager.is_terminal_state`)
+    so a local task can pause or hold partial work before finishing, whereas a
+    delegated subtask reaches `PARTIAL` on the requester only when the worker
+    sends a final `partial` outcome. All callers check completion through
+    `is_task_finished_for_manager` (wrapping `is_task_finished_in_state`),
+    which inspects `subtask_to_parent_map` to apply the matching rule.
+  - *In-place upgrade step (`0.10.x` / earlier `0.11.x` -> `0.11.x`):* Startup
+    recovery (`_close_upgraded_partial_delegated_subtasks`) and snapshot
+    recovery/adoption (`_close_terminal_snapshot_tasks_on_conn(...,
+    close_delegated_threads=True)`) close open `delegated_tasks` and delegated
+    thread rows for saved `PARTIAL` subtasks from earlier releases and backfill
+    missing parent partial history before waiting parents re-queue. Remove both
+    upgrade steps once Universal Agents `0.13.0` ships.
+- **Delegated task completion checks (Protocol `1.9`, `custom_messages/contracts/completion_checks_v1.py`, `custom_agents/completion_checks_evaluator.py`, `custom_agents/completion_checks_runtime.py`, `custom_agents/protocol1_delegation.py`, `custom_agents/protocol1_work.py`, `custom_agents/turn_action_outbox_runtime.py`, `custom_agents/task_message_runtime.py`, `custom_agents/work_ledger_digest.py`):**
+  - *Additive contract and compatibility:* Protocol `1.9` adds an optional
+    `completion_checks` list (at most 8 items) to `task.request` (allowed only
+    when `work.origin == "delegation"`, forbidden with
+    `forward_result_to_person`) and `task.result`. Supported kinds are
+    `file_nonempty` and `json_file` (optional `required_keys`), kept in one
+    typed contract module so future kinds stay additive while unknown future
+    kinds decode as `UnsupportedCompletionCheckV1` (`not_checked`). Older `1.8`
+    workers and leads ignore the field; `HANDBACK_REQUEST_FIELDS` and `Task`
+    snapshots preserve checks across handbacks and restarts.
+  - *Worker-side trusted evaluation:* Checks run only when the worker reports
+    the task as finished (`ProgressState.COMPLETED`), off the event loop,
+    through `custom_tools.file_access` with `include_one_time=False` plus byte
+    and time limits. Outcomes are saved once on the outbox action record so
+    retries reuse them without re-evaluating; if the task ended while checks
+    ran, the reply is dropped. Any failed check turns the outgoing result
+    `partial` with the failed check summary.
+  - *Lead-side comparison and views:* `compare_completion_check_outcomes`
+    matches reported outcomes against the lead's requested `(id, kind)` list
+    when the result arrives and when formatting the digest; missing outcomes
+    (older worker or failed/unfinished task) and mismatched kinds become
+    `not_checked` (`No outcome came with the result.`), never `passed`. History
+    and task summaries share `completion_checks_text`, the digest lists failed
+    and unchecked check ids plus a passed count, and structured logs emit only
+    `task_id`, `check_id`, `kind`, and `outcome`.
 - **Minimal `worker_peer` exchange ledger and Protocol `1.3` receive/reply path (`custom_agents/context_engine/peer_exchange_ledger.py`, `custom_agents/protocol1_routing.py`, `custom_agents/protocol1_work.py`, `custom_agents/protocol1_work_bridge/setup_escalation.py`, `custom_agents/turn_action_outbox_runtime.py`, `custom_agents/sdk/strands/turn.py`):**
   - *Receive, reply, and Layer-2/Layer-3 verification:* Verified Protocol 1.3
     sideways peer `task.question` and `task.answer` frames populate a

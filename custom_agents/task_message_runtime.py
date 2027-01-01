@@ -3322,6 +3322,13 @@ async def _handle_task_response(
             )
         ]
 
+    from custom_agents.completion_checks_runtime import compare_completion_check_outcomes
+
+    check_outcomes = compare_completion_check_outcomes(
+        [(c.id, c.kind) for c in subtask_info.task.completion_checks or ()],
+        sub_task_response.completion_check_outcomes or (),
+    )
+
     # Commit answer, history/plan, parent taint, and terminal state inside ONE serialized
     # task-lane operation so no concurrent writer can interleave between the terminal check
     # and the transition, while writing answer and taint BEFORE the terminal transition so
@@ -3352,6 +3359,7 @@ async def _handle_task_response(
                 answer=normalized_answer,
                 errors=sub_task_response.errors,
                 failure=sub_task_response.failure,
+                completion_check_outcomes=check_outcomes or None,
             ),
         )
         if updated is None:

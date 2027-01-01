@@ -129,6 +129,10 @@ class SandboxWorkspaceIOPort(Protocol):
 
     def file_status(self, raw: str | Path, *, agent: Any = None) -> tuple[Any, os.stat_result | None]: ...
 
+    def file_inspect_regular(self, raw: str | Path, *, agent: Any = None, include_one_time: bool = True) -> tuple[Any, os.stat_result]: ...
+
+    def file_read_bytes(self, raw: str | Path, *, max_bytes: int | None = None, agent: Any = None, include_one_time: bool = True) -> tuple[Any, bytes]: ...
+
     def file_write_bytes(
         self,
         raw: str | Path,

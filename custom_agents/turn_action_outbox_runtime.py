@@ -164,6 +164,10 @@ def _validate_manager_mediated_worker_delegation(self, action: TurnAction) -> No
         raise RuntimeError(
             "Only TeamArchitect (the team lead) may set decisions_ahead on delegated tasks."
         )
+    if action.completion_checks:
+        raise RuntimeError(
+            "Only TeamArchitect (the team lead) may set completion_checks on delegated tasks."
+        )
     if (
         action.manager_escalation is not None
         and action.target_named_agent_type == TEAM_ARCHITECT_AGENT_TYPE
@@ -196,8 +200,11 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
                 self.id,
                 action.task.task_id,
             )
+        task_content = action.task.model_copy(update={"task_id": None}).to_task()
+        if action.completion_checks:
+            task_content.completion_checks = list(action.completion_checks)
         return CommsMessage(
-            msg_content=action.task.model_copy(update={"task_id": None}).to_task(),
+            msg_content=task_content,
             msg_meta=meta
             if meta.model_dump(exclude_none=True, exclude_defaults=True)
             else None,
@@ -1826,6 +1833,10 @@ async def _execute_turn_action_record(
                     label_meta["deadline_rule"] = delegated_deadline_rule
                 if delegated_expected_offline_until is not None:
                     label_meta["expected_offline_until"] = delegated_expected_offline_until
+                if content.completion_checks:
+                    label_meta["completion_checks"] = [
+                        {"id": check.id, "kind": check.kind} for check in content.completion_checks
+                    ]
                 await self.task_manager.operations_runtime.run(
                     partial(
                         allocate_action_label_idempotent,
@@ -2003,6 +2014,26 @@ async def _execute_turn_action_record(
                             delivery_state=DELIVERY_STATE_NOTIFICATION_QUEUED,
                             delivery_via="runtime_notify_user",
                         )
+                    if not (
+                        explicit_suppressed_response
+                        or auto_suppressed_unrequested_agent_response
+                        or auto_suppressed_timer_notify_user_response
+                    ):
+                        from custom_agents.completion_checks_evaluator import evaluate_completion_checks
+                        from custom_agents.completion_checks_runtime import apply_worker_completion_checks
+                        from custom_agents.protocol1_work import _latest_progress_state
+
+                        content, drop_ended = await apply_worker_completion_checks(
+                            self,
+                            incoming_content=incoming_content,
+                            content=content,
+                            record=record,
+                            is_completed=_latest_progress_state(content) is ProgressState.COMPLETED,
+                            evaluate_fn=evaluate_completion_checks,
+                        )
+                        if drop_ended:
+                            return content
+                        comms_message.msg_content = content
                     if await SUBTASK_WATCHDOG_RUNTIME_PORT.require().prepare_local_task_finalization_before_dispatch(
                         self,
                         incoming_task=incoming_content,

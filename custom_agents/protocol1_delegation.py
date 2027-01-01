@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Mapping, Optional, Sequence, cast
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts import completion_checks_v1 as cc
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SignupAutomationRequest,
@@ -436,6 +437,7 @@ def build_delegated_task_request_body(
     deadline_rule: Optional[str] = None,
     expected_offline_until: Optional[datetime | str] = None,
     worker_handoff_packet: Optional[WorkerHandoffPacketV1 | Mapping[str, Any]] = None,
+    completion_checks: Optional[Sequence[cc.CompletionCheckV1]] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
 
@@ -549,6 +551,10 @@ def build_delegated_task_request_body(
                     f"does not match work.parent_task_id {expected_parent!r}."
                 )
             body["worker_handoff_packet"] = encoded_packet
+    if completion_checks:
+        if origin != "delegation":
+            raise ValueError(f"completion_checks are only allowed on origin 'delegation', got {origin!r}.")
+        body["completion_checks"] = cc.encode_completion_checks(completion_checks)
     return body
 
 
@@ -815,6 +821,7 @@ class DecodedDelegatedTaskResult:
     intent_version: Optional[int] = None
     steering_seen: Optional[str] = None
     coordination: tuple[dict[str, Any], ...] = ()
+    completion_check_outcomes: tuple[cc.CompletionCheckOutcomeV1, ...] = ()
 
 
 def decode_task_result_body_to_envelope(
@@ -960,6 +967,13 @@ def decode_task_result_body_to_envelope(
                 )
             )
 
+    raw_check_outcomes = wire_optional(body.completion_checks)
+    decoded_check_outcomes = (
+        tuple(cc.outcome_from_mapping(wire_dump(item)) for item in raw_check_outcomes)
+        if raw_check_outcomes
+        else None
+    )
+
     raw_conv = wire_optional(body.conversation_id)
     conv_str = raw_conv.strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
     task = Task(
@@ -972,6 +986,7 @@ def decode_task_result_body_to_envelope(
         failure=task_failure,
         attachments=decoded_attachments,
         execution_history=decoded_history,
+        completion_check_outcomes=list(decoded_check_outcomes) if decoded_check_outcomes else None,
     )
     envelope = MessageEnvelope(
         msg_content=task,
@@ -1010,6 +1025,7 @@ def decode_task_result_body_to_envelope(
         intent_version=decoded_intent_version,
         steering_seen=raw_steer_seen.strip() if isinstance(raw_steer_seen, str) and raw_steer_seen.strip() else None,
         coordination=decoded_coordination,
+        completion_check_outcomes=decoded_check_outcomes or (),
     )
 
 

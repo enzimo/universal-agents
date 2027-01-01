@@ -64,10 +64,19 @@ def bubble_partial_subtask_history(
         for item in (updated_subtask_info.task.errors or [])
         if str(item).strip()
     ]
-    missing_suffix = f" Missing: {'; '.join(missing_items)}" if missing_items else ""
+    from custom_agents.completion_checks_runtime import (
+        FAILED_CHECKS_MISSING_PREFIX,
+        completion_checks_text,
+    )
+
+    checks_suffix = completion_checks_text(
+        updated_subtask_info.task, prefix=" Completion checks: "
+    )
+    shown = [m for m in missing_items if not m.startswith(FAILED_CHECKS_MISSING_PREFIX)] if checks_suffix else missing_items
+    missing_suffix = f" Missing: {'; '.join(shown)}" if shown else ""
     manager.append_history_entry(
         parent_task_id,
-        f"Subtask {updated_subtask_info.task.task_id} finished partially.{missing_suffix}",
+        f"Subtask {updated_subtask_info.task.task_id} finished partially.{missing_suffix}{checks_suffix}",
         entry_type=TaskHistoryType.SUBTASK_EVENT,
         importance=TaskHistoryImportance.HIGH,
         related_task_id=updated_subtask_info.task.task_id,

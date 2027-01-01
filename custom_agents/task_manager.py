@@ -12,6 +12,7 @@ from storage.task_runtime_state import (
     is_task_finished_for_manager,
     release_turn_start_notes,
 )
+from custom_agents.completion_checks_runtime import completion_checks_text
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
     bubble_partial_subtask_history,
@@ -2407,9 +2408,14 @@ class TaskManager(
                 if updated_subtask_info.state == ProgressState.COMPLETED and getattr(
                     updated_subtask_info.task, "answer", None
                 ):
+                    checks = completion_checks_text(
+                        updated_subtask_info.task, prefix=" Completion checks: "
+                    )
                     self.append_history_entry(
                         parent_task_id,
-                        f"Subtask {updated_subtask_info.task.task_id} completed successfully.",
+                        f"Subtask {updated_subtask_info.task.task_id} completed.{checks}"
+                        if checks
+                        else f"Subtask {updated_subtask_info.task.task_id} completed successfully.",
                         entry_type=TaskHistoryType.SUBTASK_EVENT,
                         importance=TaskHistoryImportance.HIGH,
                         related_task_id=updated_subtask_info.task.task_id,
@@ -3072,6 +3078,7 @@ class TaskManager(
                         render_fenced_message_content(str(item), label=label) + "\n"
                         for item in subtask.errors
                     )
+                md += completion_checks_text(subtask, prefix="  Completion checks: ", suffix="\n")
 
         return md
 

@@ -28,6 +28,24 @@ the required results, review their evidence, and follow up on specific gaps.
 Do not duplicate a worker's work or poll for routine progress. Use independent
 review when the risk warrants it, rather than repeating every task yourself.
 
+## Completion checks
+
+Add `completion_checks` on `delegate_task` (up to 8 checks) only when a worker
+must produce a specific file: `file_nonempty` checks that the file exists and
+is not empty, and `json_file` checks that it is valid JSON (optionally with
+named `required_keys`). Leave it out for plain text answers, and do not
+combine it with `forward_result_to_person` because checks require you to
+review the result first.
+
+Universal Agents' own code evaluates checks on the worker side only when the
+worker reports the task as finished (not when a task fails, stops, or ends
+partially for another reason), using only files the worker can read for that
+task. A `passed` check proves only that the file exists and is non-empty or
+valid JSON, not that its contents are correct. A `failed` check marks the
+result partial and lists what failed; `not_checked` means code could not
+verify the file (for example no access, one-time access, a link, a file over
+the size limit, a timeout, an older worker, or a task that did not finish).
+
 ## How delegated work runs
 
 1. Each `delegate_task` to a worker type puts the task in that type's shared
