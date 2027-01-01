@@ -76,6 +76,7 @@ from custom_transport.protocol1.dead_letters import (
     StoredStreamMessage,
     SweepSummary,
     bind_dlq_notice_consumer,
+    end_pull_subscription,
     check_stream_near_expiry,
     classify_durable_refusal,
     consumer_cutoff_seq,
@@ -892,6 +893,16 @@ class DeadLetterService:
     async def _run_notice_watch(self, stop: asyncio.Event) -> None:
         """Run the ``dlq~<team>`` notice watch continuously until ``stop`` fires."""
 
+        try:
+            await self._watch_notices(stop)
+        finally:
+            await self._end_pull_subscription()
+
+    async def _end_pull_subscription(self) -> None:
+        subscription, self._pull_sub = self._pull_sub, None
+        await end_pull_subscription(subscription)
+
+    async def _watch_notices(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             wait_seconds = self._next_poll_delay_seconds()
             if wait_seconds > 0:
@@ -908,7 +919,7 @@ class DeadLetterService:
                     "event=protocol1_dlq_watch_failed team=%s",
                     self._team_id,
                 )
-                self._pull_sub = None
+                await self._end_pull_subscription()
                 if await self._wait_stop(stop, min(5.0, self._max_retry_seconds)):
                     return
 
