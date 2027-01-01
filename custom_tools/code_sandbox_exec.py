@@ -16,14 +16,19 @@ Usage: code_sandbox_exec.py <policy-json> <command> [args...]
 ``policy-json`` holds ``read`` (read and execute), ``write`` (full access),
 and ``device`` (read/write existing device files) path lists, ``network``:
 when false, TCP connect and bind are denied (Landlock ABI 4 and later; the
-launcher refuses to start such a command on an older kernel), and optional
-``block_sockets``: when true (used by ``run_tool_script``), also installs a
-Linux seccomp-bpf filter that denies ``socket``, ``socketpair``, and
-``io_uring_setup`` (blocking UDP, TCP, raw, and other sockets even through
-``ctypes``) as well as non-native syscall ABIs and, on x86_64, every x32-ABI
-call (x32 calls carry the native audit arch with bit ``0x40000000`` set in the
-call number, so they would otherwise slip past the per-call checks; libseccomp
-and Docker's default profile deny them the same way). Every rule path
+launcher refuses to start such a command on an older kernel), optional
+``block_sockets``: when true (used by ``run_tool_script`` and document
+conversion), also installs a Linux seccomp-bpf filter that denies ``socket``,
+``socketpair``, and ``io_uring_setup`` (blocking UDP, TCP, raw, and other
+sockets even through ``ctypes``) as well as non-native syscall ABIs and, on
+x86_64, every x32-ABI call (x32 calls carry the native audit arch with bit
+``0x40000000`` set in the call number, so they would otherwise slip past the
+per-call checks; libseccomp and Docker's default profile deny them the same
+way), and optional positive-integer resource limits ``max_file_bytes``
+(``RLIMIT_FSIZE``, restoring ``SIGXFSZ`` to ``SIG_DFL``) and
+``max_memory_bytes`` (``RLIMIT_AS``); whenever either resource limit is set,
+``RLIMIT_CORE`` is set to 0 so a terminated child cannot dump document bytes to
+disk. Every rule path
 is walked from ``/`` one component at a time with ``O_PATH | O_CLOEXEC |
 O_NOFOLLOW`` and checked with ``fstat``: missing paths are skipped, and any
 symbolic link (final or intermediate) is refused with status 126 before the
@@ -41,6 +46,8 @@ import errno
 import json
 import os
 import platform
+import resource
+import signal
 import socket
 import stat
 import struct
@@ -375,6 +382,42 @@ def _restrict_self(libc: ctypes.CDLL, ruleset_fd: int) -> None:
     os.close(ruleset_fd)
 
 
+def _parse_positive_limit(policy: dict[str, Any], key: str) -> int | None:
+    raw = policy.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        _fail(f"invalid {key} limit: {raw!r}")
+    return raw
+
+
+def _set_rlimit_capped(limit_kind: int, requested: int, label: str) -> None:
+    try:
+        _, cur_hard = resource.getrlimit(limit_kind)
+        effective = requested if cur_hard == resource.RLIM_INFINITY else min(requested, cur_hard)
+        resource.setrlimit(limit_kind, (effective, effective))
+    except (OSError, ValueError) as exc:
+        _fail(f"could not apply {label} limit: {exc}")
+
+
+def _apply_resource_limits(max_file_bytes: int | None, max_memory_bytes: int | None) -> None:
+    """Apply optional file-size and address-space limits and disable core dumps before exec."""
+
+    if max_file_bytes is None and max_memory_bytes is None:
+        return
+    # Disable core dumps so SIGXFSZ or an allocation abort cannot write document bytes to disk.
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as exc:
+        _fail(f"could not disable core dumps: {exc}")
+    if max_file_bytes is not None:
+        _set_rlimit_capped(resource.RLIMIT_FSIZE, max_file_bytes, "max_file_bytes")
+        # Python ignores SIGXFSZ by default; restore default action so the child stops immediately.
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    if max_memory_bytes is not None:
+        _set_rlimit_capped(resource.RLIMIT_AS, max_memory_bytes, "max_memory_bytes")
+
+
 def _main(argv: list[str]) -> None:
     if len(argv) == 2 and argv[1] == CHECK_SOCKET_BLOCK_ARG:
         _check_socket_block(ctypes.CDLL(None, use_errno=True))
@@ -385,6 +428,8 @@ def _main(argv: list[str]) -> None:
         policy = json.loads(argv[1])
     except json.JSONDecodeError as exc:
         _fail(f"invalid policy: {exc}")
+    max_file_bytes = _parse_positive_limit(policy, "max_file_bytes")
+    max_memory_bytes = _parse_positive_limit(policy, "max_memory_bytes")
     command = argv[2:]
     libc = ctypes.CDLL(None, use_errno=True)
     ruleset_fd, handled = _create_ruleset(libc, network=bool(policy.get("network", False)))
@@ -393,6 +438,7 @@ def _main(argv: list[str]) -> None:
     _restrict_self(libc, ruleset_fd)
     if policy.get("block_sockets"):
         _apply_socket_block(libc)
+    _apply_resource_limits(max_file_bytes, max_memory_bytes)
     try:
         os.execvp(command[0], command)
     except OSError as exc:

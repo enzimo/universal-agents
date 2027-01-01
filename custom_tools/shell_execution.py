@@ -43,6 +43,7 @@ class ProcessRequest:
     env: Mapping[str, str]
     timeout_seconds: float | None
     terminate_grace_seconds: float = 1.0
+    max_output_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,7 @@ class ProcessResult:
     stderr: str
     termination_reason: TerminationReason
     duration_seconds: float
+    output_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -165,6 +167,12 @@ def run_process(
         raise ValueError("Process argv is required")
     if request.timeout_seconds is not None and request.timeout_seconds <= 0:
         raise ValueError("Process timeout must be greater than zero")
+    if request.max_output_bytes is not None and (
+        isinstance(request.max_output_bytes, bool)
+        or not isinstance(request.max_output_bytes, int)
+        or request.max_output_bytes <= 0
+    ):
+        raise ValueError("Process max_output_bytes must be a positive integer")
     validate_environment_keys(request.env)
 
     if cancel_event is not None and cancel_event.is_set():
@@ -206,12 +214,29 @@ def run_process(
     assert process.stdout is not None
     assert process.stderr is not None
     stream_queue: queue.Queue[tuple[StreamName, bytes | None]] = queue.Queue()
+    max_output_bytes = request.max_output_bytes
+    truncated_streams: dict[StreamName, bool] = {"stdout": False, "stderr": False}
 
     def pump(stream_name: StreamName, pipe: object) -> None:
         reader = pipe
+        kept_bytes = 0
         try:
             while data := reader.read(_READ_CHUNK_BYTES):  # type: ignore[attr-defined]
-                stream_queue.put((stream_name, data))
+                if max_output_bytes is None:
+                    stream_queue.put((stream_name, data))
+                    continue
+                if kept_bytes < max_output_bytes:
+                    remaining = max_output_bytes - kept_bytes
+                    if len(data) <= remaining:
+                        stream_queue.put((stream_name, data))
+                        kept_bytes += len(data)
+                    else:
+                        stream_queue.put((stream_name, data[:remaining]))
+                        kept_bytes = max_output_bytes
+                        truncated_streams[stream_name] = True
+                else:
+                    # Keep draining the pipe so the child never blocks on a full buffer.
+                    truncated_streams[stream_name] = True
         finally:
             stream_queue.put((stream_name, None))
 
@@ -303,6 +328,7 @@ def run_process(
         stderr="".join(buffers["stderr"]),
         termination_reason=termination_reason,
         duration_seconds=time.monotonic() - started,
+        output_truncated=any(truncated_streams.values()),
     )
 
 

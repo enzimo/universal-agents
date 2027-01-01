@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import errno
 import os
+import re
 import stat
 import time
 from collections.abc import Callable
@@ -51,6 +52,7 @@ SKIPPED_CANNOT_REMOVE = "cannot_remove"
 SKIPPED_OUTSIDE_FOLDER = "outside_cleaned_folder"
 SKIPPED_PROTECTED_ARTIFACT = "protected_artifact"
 SKIP_SILENT_REASON = "managed"
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}\Z")
 
 
 @dataclass
@@ -378,6 +380,32 @@ def remove_artifact_output_path(
     return False, "outside"
 
 
+def remove_converted_document_cache(converted_dir: Path, sha256_hex: str) -> bool:
+    """Delete the cached converted-document folder for one SHA-256 digest without following links.
+
+    Returns ``True`` when the cache folder for ``sha256_hex`` is absent (either
+    deleted or already missing), and ``False`` when it could not be removed.
+    Raises ``ValueError`` if ``sha256_hex`` is not a 64-character hexadecimal digest.
+    """
+
+    digest = str(sha256_hex or "").strip().lower()
+    if not _SHA256_HEX.fullmatch(digest):
+        raise ValueError(f"Invalid SHA-256 hex digest for converted-document cache: {sha256_hex!r}")
+    counts = OldFilesRemoved()
+    try:
+        root_fd = safe_open.open_root(converted_dir)
+    except UnsafePath as exc:
+        cause = exc.__cause__ if isinstance(exc.__cause__, OSError) else exc
+        if cause.errno == errno.ENOENT or exc.reason == safe_open.REASON_NOT_FOUND:
+            return True
+        note_open_failure(counts, converted_dir, exc)
+        return False
+    try:
+        return remove_folder_tree(root_fd, digest, converted_dir / digest, counts)
+    finally:
+        os.close(root_fd)
+
+
 def note_open_failure(counts: OldFilesRemoved, path: Path, exc: OSError) -> None:
     """Record expected missing/link races separately from errors that prevent a complete walk."""
 
@@ -474,6 +502,7 @@ __all__ = [
     "note_skipped",
     "note_open_failure",
     "remove_artifact_output_path",
+    "remove_converted_document_cache",
     "remove_file_if_old",
     "remove_folder_tree",
     "remove_listed_file",

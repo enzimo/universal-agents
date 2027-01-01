@@ -592,3 +592,132 @@ def test_command_printing_fake_link_refusal_does_not_log_warning_or_override_not
     note = result.get("sandbox_note", "")
     assert "symbolic link" not in note
     assert "Commands run in a sandbox" in note
+
+
+def test_sandbox_policy_includes_and_validates_resource_limits(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    base = sandbox_policy(task_roots=(), scratch_dir=str(scratch), env={"PATH": "/usr/bin:/bin"})
+    assert "max_file_bytes" not in base
+    assert "max_memory_bytes" not in base
+
+    limited = sandbox_policy(
+        task_roots=(),
+        scratch_dir=str(scratch),
+        env={"PATH": "/usr/bin:/bin"},
+        max_file_bytes=4096,
+        max_memory_bytes=256 * 1024 * 1024,
+    )
+    assert limited["max_file_bytes"] == 4096
+    assert limited["max_memory_bytes"] == 256 * 1024 * 1024
+
+    for bad in (0, -1, True, False, "1024"):
+        with pytest.raises(ValueError, match="max_file_bytes"):
+            sandbox_policy(
+                task_roots=(),
+                scratch_dir=str(scratch),
+                env={"PATH": "/usr/bin:/bin"},
+                max_file_bytes=bad,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="max_memory_bytes"):
+            prepare_sandboxed_command(
+                ("true",),
+                task_roots=(),
+                env={"PATH": "/usr/bin:/bin"},
+                settings_env={ENV_CODE_SANDBOX_MODE: "off"},
+                network=False,
+                max_memory_bytes=bad,  # type: ignore[arg-type]
+            )
+
+
+def test_document_conversion_sandbox_refusal_checks_mode_abi_and_seccomp(monkeypatch) -> None:
+    monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: code_sandbox.NETWORK_LANDLOCK_ABI)
+    monkeypatch.setattr(code_sandbox, "socket_block_available", lambda: True)
+
+    assert code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"}) is None
+    off_reason = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "off"})
+    assert off_reason is not None and "turned it off" in off_reason and "copy_to_workspace=true" in off_reason
+
+    monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: 3)
+    abi_reason = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
+    assert abi_reason is not None and "ABI 4" in abi_reason
+
+    monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: code_sandbox.NETWORK_LANDLOCK_ABI)
+    monkeypatch.setattr(code_sandbox, "socket_block_available", lambda: False)
+    seccomp_reason = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
+    assert seccomp_reason is not None and "seccomp" in seccomp_reason
+
+
+@requires_landlock
+def test_sandbox_enforces_max_file_bytes_and_disables_core_dumps(tmp_path: Path) -> None:
+    import signal
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    prepared = prepare_sandboxed_command(
+        ("/bin/sh", "-c", 'dd if=/dev/zero of="$HOME/big.bin" bs=512 count=16 2>/dev/null'),
+        task_roots=(),
+        env={"PATH": "/usr/bin:/bin"},
+        settings_env={ENV_CODE_SANDBOX_MODE: "required"},
+        network=False,
+        scratch_dir=str(scratch),
+        max_file_bytes=1024,
+    )
+    ran = subprocess.run(prepared.argv, env=prepared.env, capture_output=True, text=True, check=False)
+    assert ran.returncode != 0
+    assert ran.returncode == -signal.SIGXFSZ or ran.returncode == 128 + signal.SIGXFSZ or (
+        (scratch / "big.bin").exists() and (scratch / "big.bin").stat().st_size <= 1024
+    )
+    assert (scratch / "big.bin").stat().st_size <= 1024
+
+
+@requires_landlock
+def test_sandbox_enforces_max_memory_bytes_and_rlimit_core_zero(tmp_path: Path) -> None:
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    limit = 256 * 1024 * 1024
+    script = (
+        "import resource, sys\n"
+        "assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)\n"
+        f"assert resource.getrlimit(resource.RLIMIT_AS)[0] <= {limit}\n"
+        "try:\n"
+        f"    _ = bytearray({limit + 64 * 1024 * 1024})\n"
+        "except MemoryError:\n"
+        "    print('oom_caught')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    prepared = prepare_sandboxed_command(
+        (sys.executable, "-c", script),
+        task_roots=(),
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        settings_env={ENV_CODE_SANDBOX_MODE: "required"},
+        network=False,
+        scratch_dir=str(scratch),
+        max_memory_bytes=limit,
+    )
+    ran = subprocess.run(prepared.argv, env=prepared.env, capture_output=True, text=True, check=False)
+    assert ran.returncode == 0, ran.stderr
+    assert "oom_caught" in ran.stdout
+
+
+@requires_landlock
+def test_sandbox_exec_rejects_invalid_resource_limit_in_policy_json(tmp_path: Path) -> None:
+    helper = Path(code_sandbox.__file__).with_name("code_sandbox_exec.py")
+    bad_policy = json.dumps(
+        {
+            "read": ["/usr"],
+            "write": [os.path.realpath(str(tmp_path))],
+            "device": ["/dev"],
+            "network": False,
+            "max_memory_bytes": -5,
+        }
+    )
+    ran = subprocess.run(
+        [sys.executable, "-I", "-S", str(helper), bad_policy, "/bin/true"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ran.returncode == SANDBOX_FAILURE_EXIT_CODE
+    assert "invalid max_memory_bytes limit" in ran.stderr

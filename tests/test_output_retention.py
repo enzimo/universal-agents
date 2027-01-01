@@ -1162,3 +1162,33 @@ def test_conversation_offload_registers_conversation_artifact_kind_and_reports_u
     )
     assert _kind(real, OutputKind.CONVERSATION_ARTIFACTS).soft_deleted_items == 2
     assert _kind(real, OutputKind.TOOL_RESULTS).soft_deleted_items == 0
+
+
+def test_remove_converted_document_cache_removes_digest_without_following_links(tmp_path: Path) -> None:
+    from old_file_cleanup import remove_converted_document_cache
+
+    cache_root = tmp_path / "converted_documents"
+    digest = "a" * 64
+    other_digest = "b" * 64
+
+    # Missing root or missing digest succeeds cleanly.
+    assert remove_converted_document_cache(cache_root, digest) is True
+
+    # Removes the target digest folder and leaves sibling digests untouched.
+    target_file = _file(cache_root / digest / "v1.md", "converted text")
+    sibling_file = _file(cache_root / other_digest / "v1.md", "keep me")
+    assert remove_converted_document_cache(cache_root, digest.upper()) is True
+    assert not target_file.parent.exists()
+    assert sibling_file.read_text(encoding="utf-8") == "keep me"
+
+    # Never follows a symlink planted in place of a digest folder.
+    outside = tmp_path / "outside"
+    outside_file = _file(outside / "secret.txt", "do not delete")
+    os.symlink(outside, cache_root / digest)
+    assert remove_converted_document_cache(cache_root, digest) is False
+    assert outside_file.read_text(encoding="utf-8") == "do not delete"
+
+    # Rejects invalid or traversal digests.
+    for bad in ("", "../outside", "z" * 64, "a" * 63):
+        with pytest.raises(ValueError, match="Invalid SHA-256 hex digest"):
+            remove_converted_document_cache(cache_root, bad)

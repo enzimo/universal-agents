@@ -23,8 +23,11 @@ denied unless the agent and the person it works for hold internet access
 D14). Closing the network needs Landlock ABI 4 (Linux 6.7); without it a
 command that must stay off the network is refused rather than run with the
 network open. UDP is not covered. Internal services still require
-credentials that sandboxed code cannot read. OpenShell mode uses its own
-sandbox and does not use this module.
+credentials that sandboxed code cannot read. In OpenShell mode, agent-run
+shell and Python commands use the OpenShell sandbox rather than this module;
+host-side document conversion still runs through this module when Linux
+Landlock and seccomp socket filtering are available on the host (narrower
+than any agent code grant).
 
 ``required`` (the default) refuses to run a command when the sandbox cannot be
 applied. ``off`` runs every command unconfined and is logged as a warning. A
@@ -198,27 +201,58 @@ def socket_block_available() -> bool:
     return available
 
 
-def tool_script_sandbox_refusal(env: Mapping[str, str] | None = None) -> str | None:
-    """Why the sandbox cannot isolate a tool script here, or None when Landlock and seccomp socket blocking hold."""
+def _strict_sandbox_refusal(
+    env: Mapping[str, str] | None,
+    *,
+    subject: str,
+    subject_clause: str,
+    next_step: str,
+) -> str | None:
+    """Why the strict Landlock + seccomp sandbox cannot run here, or None when ready."""
 
     status = code_sandbox_status(env)
     if status.mode != CODE_SANDBOX_REQUIRED:
         return (
-            "Tool scripts need the code sandbox, and the operator turned it off "
-            "(security_layer.code_execution.sandbox). Call the tools directly instead."
+            f"{subject} need the code sandbox, and the operator turned it off "
+            f"(security_layer.code_execution.sandbox). {next_step}"
         )
     if not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
         return (
-            "Tool scripts need a sandbox that also closes the network (Landlock ABI "
+            f"{subject} need a sandbox that also closes the network (Landlock ABI "
             f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
-            "Call the tools directly instead."
+            f"{next_step}"
         )
     if not socket_block_available():
         return (
-            "Tool scripts need a seccomp socket filter so scripts cannot open UDP or other "
-            "network sockets; this system cannot apply it. Call the tools directly instead."
+            f"{subject} need a seccomp socket filter so {subject_clause} cannot open UDP or other "
+            f"network sockets; this system cannot apply it. {next_step}"
         )
     return None
+
+
+def tool_script_sandbox_refusal(env: Mapping[str, str] | None = None) -> str | None:
+    """Why the sandbox cannot isolate a tool script here, or None when Landlock and seccomp socket blocking hold."""
+
+    return _strict_sandbox_refusal(
+        env,
+        subject="Tool scripts",
+        subject_clause="scripts",
+        next_step="Call the tools directly instead.",
+    )
+
+
+def document_conversion_sandbox_refusal(env: Mapping[str, str] | None = None) -> str | None:
+    """Why the sandbox cannot isolate document conversion here, or None when Landlock and seccomp socket blocking hold."""
+
+    return _strict_sandbox_refusal(
+        env,
+        subject="Document conversions",
+        subject_clause="converters",
+        next_step=(
+            "Use copy_to_workspace=true and the convert-documents-to-markdown skill if you have "
+            "shell access, or tell the person this host cannot convert the file."
+        ),
+    )
 
 
 def code_sandbox_status(env: Mapping[str, str] | None = None) -> CodeSandboxStatus:
@@ -394,6 +428,14 @@ def _without_symlink_paths(paths: Sequence[str], *, kind: str) -> list[str]:
     return kept
 
 
+def _validate_positive_limit(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def sandbox_policy(
     *,
     task_roots: Sequence[str],
@@ -403,6 +445,8 @@ def sandbox_policy(
     granted_read_roots: Sequence[str] = (),
     network: bool = False,
     block_sockets: bool = False,
+    max_file_bytes: int | None = None,
+    max_memory_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Paths granted to one sandboxed command, and whether it may use the network.
 
@@ -417,8 +461,13 @@ def sandbox_policy(
     locations are checked for them, not the task's folders. Both ``task_roots``
     and ``granted_read_roots`` are checked independently for symbolic links and
     instance-private locations before they reach the Landlock launcher.
+    ``max_file_bytes`` (``RLIMIT_FSIZE``) and ``max_memory_bytes``
+    (``RLIMIT_AS``) are optional positive-integer kernel resource limits; when
+    either is set, ``code_sandbox_exec.py`` also sets ``RLIMIT_CORE`` to 0.
     """
 
+    validated_file_bytes = _validate_positive_limit(max_file_bytes, "max_file_bytes")
+    validated_memory_bytes = _validate_positive_limit(max_memory_bytes, "max_memory_bytes")
     instance_protected = _protected_roots(env, [])
     layout = _instance_layout(env)
     roots = _without_protected_parents(
@@ -453,6 +502,8 @@ def sandbox_policy(
         "device": device,
         "network": bool(network),
         **({"block_sockets": True} if block_sockets else {}),
+        **({"max_file_bytes": validated_file_bytes} if validated_file_bytes is not None else {}),
+        **({"max_memory_bytes": validated_memory_bytes} if validated_memory_bytes is not None else {}),
     }
 
 
@@ -501,6 +552,8 @@ def prepare_sandboxed_command(
     unconfined: bool = False,
     scratch_dir: str | None = None,
     block_sockets: bool = False,
+    max_file_bytes: int | None = None,
+    max_memory_bytes: int | None = None,
 ) -> SandboxedCommand:
     """Wrap one command in the sandbox, or return it unchanged when disabled.
 
@@ -516,6 +569,8 @@ def prepare_sandboxed_command(
     removes it.
     """
 
+    validated_file_bytes = _validate_positive_limit(max_file_bytes, "max_file_bytes")
+    validated_memory_bytes = _validate_positive_limit(max_memory_bytes, "max_memory_bytes")
     settings = os.environ if settings_env is None else settings_env
     if unconfined:
         return SandboxedCommand(argv=argv, env=dict(env), sandbox=CODE_SANDBOX_UNCONFINED)
@@ -554,6 +609,8 @@ def prepare_sandboxed_command(
             granted_read_roots=granted_read_roots,
             network=network,
             block_sockets=block_sockets,
+            max_file_bytes=validated_file_bytes,
+            max_memory_bytes=validated_memory_bytes,
         )
         child_env, dropped = _without_ungranted_path_variables(env, policy)
         if dropped:
@@ -652,6 +709,7 @@ __all__ = [
     "SandboxedCommand",
     "code_sandbox_status",
     "configured_mode",
+    "document_conversion_sandbox_refusal",
     "landlock_abi",
     "log_code_sandbox_status_once",
     "prepare_sandboxed_command",
