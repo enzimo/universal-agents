@@ -89,7 +89,7 @@ REPEATED_CALL_GUARD_AFTER_WARN_ORDER = 50.0
 
 REPEAT_WARNING_THRESHOLD = 3
 _MAX_PENDING_TRACKED = 128
-_NORMALIZE_DEPTH_CAP = 16
+_MAX_SAVED_PATH_TOKEN_LEN = 1024
 _WARNING_PREFIX = "Repeated call notice:"
 
 # Wait tools that pause a task so time elapses: never refused, and clear the streak on completion.
@@ -135,119 +135,79 @@ ACTION_SCOPED_STATUS_CHECK_EXEMPT_TOOLS: Mapping[str, tuple[str, frozenset[str]]
     "specialist_definitions": ("action", frozenset({"status"})),
 }
 
-# Narrow allowlist of per-call metadata keys whose scalar values are normalized when hashing JSON
+# Short allowlist of per-call metadata keys whose scalar values are ignored when hashing JSON
 # results. Domain IDs (id, task_id, run_id, user_id, page_id), domain timestamps (updated_at,
-# modified_at, next_run_at, created_at, timestamp), and ordinary workspace paths are intentionally
-# excluded so real state changes are never masked.
-_TIMING_METADATA_KEYS: frozenset[str] = frozenset(
+# modified_at, next_run_at, created_at, timestamp), and ordinary workspace paths are excluded
+# so real state changes are never masked.
+_IGNORED_RESULT_KEYS: frozenset[str] = frozenset(
     {
+        # Timing
         "duration",
         "duration_ms",
-        "duration_s",
-        "duration_sec",
         "duration_seconds",
         "elapsed",
         "elapsed_ms",
-        "elapsed_s",
-        "elapsed_sec",
         "elapsed_seconds",
         "latency",
         "latency_ms",
-        "latency_s",
-        "latency_seconds",
-        "execution_time",
-        "execution_time_ms",
-        "execution_time_s",
-        "execution_time_seconds",
-        "response_time",
-        "response_time_ms",
-        "wall_time",
-        "wall_time_ms",
-        "wall_time_seconds",
         "took_ms",
-        "took_seconds",
-        "timing_ms",
-    }
-)
-_GENERATED_ID_METADATA_KEYS: frozenset[str] = frozenset(
-    {
+        # Generated per-call runtime IDs
         "tool_use_id",
-        "tooluseid",
         "request_id",
-        "requestid",
         "trace_id",
-        "traceid",
         "span_id",
-        "spanid",
         "correlation_id",
-        "correlationid",
         "call_id",
-        "callid",
         "action_id",
-        "actionid",
         "artifact_id",
-        "artifactid",
-    }
-)
-_SAVED_PATH_METADATA_KEYS: frozenset[str] = frozenset(
-    {
+        # Saved-output paths
         "artifact_path",
         "artifact_dir",
-        "artifact_manifest_path",
         "manifest_path",
         "saved_path",
         "saved_output_path",
-        "saved_to",
         "output_path",
-        "output_file",
         "screenshot_path",
         "offload_path",
-        "storage_path",
-    }
-)
-_SAVED_PATH_LIST_METADATA_KEYS: frozenset[str] = frozenset(
-    {
-        "artifact_paths",
-        "saved_paths",
-        "output_paths",
     }
 )
 
-# Plain-text normalizers (applied ONLY to non-JSON text blocks, never to kept JSON dict values).
+# Linear plain-text normalizers (applied only to non-JSON text blocks, never to kept JSON values).
 _LABELED_TIMING_RE = re.compile(
-    r"(?i)(\b(?:duration|elapsed|latency|execution[_\s]time|response[_\s]time|wall[_\s]time|took)"
-    r"(?:[_\s](?:ms|s|sec|seconds))?\s*[:=]\s*)"
-    r"[0-9]+(?:\.[0-9]+)?(?:\s*(?:ms|s|sec|secs|seconds))?\b"
+    r"(?i)(\b(?:duration|elapsed|latency|took)(?:[_\s](?:ms|s|sec|seconds))?"
+    r"[ \t]{0,4}[:=][ \t]{0,4})[0-9]+(?:\.[0-9]+)?(?:[ \t]{0,4}(?:ms|s|sec|secs|seconds))?\b"
 )
-_LABELED_ID_RE = re.compile(
-    r"(?i)(\b(?:tool[_\s]?use[_\s]?id|request[_\s]?id|trace[_\s]?id|span[_\s]?id|"
-    r"correlation[_\s]?id|call[_\s]?id|action[_\s]?id|artifact[_\s]?id)\s*[:=]\s*)"
-    r"[^\s,;\"'<>}\]]+"
+_LABELED_META_RE = re.compile(
+    r"(?i)(\b(?:tool[_\s]?use|request|trace|span|correlation|call|action|artifact)[_\s]?id\b"
+    r"|\b(?:artifact|manifest|saved(?:[_\s]?output)?|output|screenshot|offload)[_\s]?(?:path|dir)\b"
+    r"|\bsaved[_\s]?to\b)([ \t]{0,4}[:=][ \t]{0,4})[^\s,;\"'<>}\]]+"
 )
-_LABELED_SAVED_PATH_RE = re.compile(
-    r"(?i)(\b(?:artifact[_\s]?(?:path|dir|manifest[_\s]?path)|manifest[_\s]?path|"
-    r"saved[_\s]?(?:output[_\s]?)?path|saved[_\s]?to|output[_\s]?(?:path|file)|"
-    r"screenshot[_\s]?path|offload[_\s]?path|storage[_\s]?path)\s*[:=]\s*)"
-    r"[^\s,;\"'<>}\]]+"
+_RUNTIME_PREFIXED_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:tooluse|act|art|req)_[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])"
 )
-_RUNTIME_PREFIXED_ID_RE = re.compile(r"\b(?:tooluse|act|art|req)_[A-Za-z0-9_-]{6,}\b")
-_SAVED_OUTPUT_PATH_RE = re.compile(
-    r"(?:(?:[^\s\"'<>|]+/)?(?:tool_results|web_research)/[^\s\"'<>|]+|/tmp/ua-[A-Za-z0-9._/-]+)"
-)
+_NON_DELIM_TOKEN_RE = re.compile(r"[^\s\"'<>|]+")
+
+
+def _replace_saved_output_path(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if len(token) <= _MAX_SAVED_PATH_TOKEN_LEN and (
+        token.startswith(("tool_results/", "web_research/"))
+        or "/tool_results/" in token
+        or "/web_research/" in token
+        or "/tmp/ua-" in token
+    ):
+        return "<SAVED_PATH>"
+    return token
 
 
 def _normalize_plain_text(text: str) -> str:
-    """Replace only per-call timing, generated runtime IDs, and saved-output paths in plain text.
-
-    Bare UUIDs, bare timestamps, domain IDs, exit codes, counts, and ordinary workspace paths are
-    preserved verbatim.
-    """
+    """Replace only per-call timing, generated runtime IDs, and saved-output paths in linear time."""
 
     normalized = _LABELED_TIMING_RE.sub(r"\1<TIMING>", text)
-    normalized = _LABELED_ID_RE.sub(r"\1<ID>", normalized)
-    normalized = _LABELED_SAVED_PATH_RE.sub(r"\1<PATH>", normalized)
+    normalized = _LABELED_META_RE.sub(r"\1\2<META>", normalized)
     normalized = _RUNTIME_PREFIXED_ID_RE.sub("<RT_ID>", normalized)
-    normalized = _SAVED_OUTPUT_PATH_RE.sub("<SAVED_PATH>", normalized)
+    if "tool_results/" in normalized or "web_research/" in normalized or "/tmp/ua-" in normalized:
+        normalized = _NON_DELIM_TOKEN_RE.sub(_replace_saved_output_path, normalized)
     return normalized
 
 
@@ -282,9 +242,10 @@ def _hash_scalar(hasher: "hashlib._Hash", value: Any) -> None:
         hasher.update(b";")
 
 
-def _hash_deep_canonical(hasher: "hashlib._Hash", root: Any, active_ids: set[int]) -> None:
-    """Iteratively hash arbitrary nested content past the normalization depth cap without collapsing it."""
+def _hash_value(hasher: "hashlib._Hash", root: Any) -> None:
+    """Iteratively hash a structured value, ignoring scalar values under ``_IGNORED_RESULT_KEYS``."""
 
+    active_ids: set[int] = set()
     stack: list[tuple[str, Any]] = [("val", root)]
     while stack:
         op, item = stack.pop()
@@ -306,10 +267,14 @@ def _hash_deep_canonical(hasher: "hashlib._Hash", root: Any, active_ids: set[int
             hasher.update(b"M{")
             stack.append(("pop_id", obj_id))
             stack.append(("tok", b"};"))
-            for key, val in reversed(sorted(item.items(), key=lambda kv: str(kv[0]))):
-                stack.append(("val", val))
+            for raw_key, val in reversed(sorted(item.items(), key=lambda kv: str(kv[0]))):
+                key_str = str(raw_key)
+                if key_str.strip().lower() in _IGNORED_RESULT_KEYS and _is_scalar(val):
+                    stack.append(("tok", b"<IGNORED>;"))
+                else:
+                    stack.append(("val", val))
                 stack.append(("tok", b"="))
-                stack.append(("val", str(key)))
+                stack.append(("val", key_str))
         elif isinstance(item, (list, tuple)):
             active_ids.add(obj_id)
             hasher.update(b"L[")
@@ -321,106 +286,32 @@ def _hash_deep_canonical(hasher: "hashlib._Hash", root: Any, active_ids: set[int
             _hash_scalar(hasher, item)
 
 
-def _hash_structured_value(
-    hasher: "hashlib._Hash",
-    value: Any,
-    *,
-    depth: int,
-    active_ids: set[int],
-) -> None:
-    """Hash a structured JSON value, normalizing ONLY allowlisted per-call metadata keys.
-
-    Kept keys' values are never regex-rewritten. Beyond ``_NORMALIZE_DEPTH_CAP`` the full
-    remaining subtree is hashed canonically via ``_hash_deep_canonical`` so deep differences
-    still produce distinct hashes.
-    """
-
-    if _is_scalar(value) or isinstance(value, (bytes, bytearray, memoryview)):
-        _hash_scalar(hasher, value)
-        return
-    if depth >= _NORMALIZE_DEPTH_CAP:
-        _hash_deep_canonical(hasher, value, active_ids)
-        return
-    obj_id = id(value)
-    if obj_id in active_ids:
-        hasher.update(b"CYCLE;")
-        return
-    active_ids.add(obj_id)
-    try:
-        if isinstance(value, Mapping):
-            hasher.update(b"M{")
-            for raw_key, item_val in sorted(value.items(), key=lambda kv: str(kv[0])):
-                key_str = str(raw_key)
-                _hash_scalar(hasher, key_str)
-                hasher.update(b"=")
-                key_lower = key_str.strip().lower()
-                if key_lower in _TIMING_METADATA_KEYS and _is_scalar(item_val):
-                    hasher.update(b"<TIMING>;")
-                elif key_lower in _GENERATED_ID_METADATA_KEYS and _is_scalar(item_val):
-                    hasher.update(b"<ID>;")
-                elif key_lower in _SAVED_PATH_METADATA_KEYS and _is_scalar(item_val):
-                    hasher.update(b"<PATH>;")
-                elif (
-                    key_lower in _SAVED_PATH_LIST_METADATA_KEYS
-                    and isinstance(item_val, (list, tuple))
-                    and all(_is_scalar(elem) for elem in item_val)
-                ):
-                    hasher.update(f"<PATHS:{len(item_val)}>;".encode("ascii"))
-                else:
-                    _hash_structured_value(hasher, item_val, depth=depth + 1, active_ids=active_ids)
-            hasher.update(b"};")
-            return
-        if isinstance(value, (list, tuple)):
-            hasher.update(b"L[")
-            for elem in value:
-                _hash_structured_value(hasher, elem, depth=depth + 1, active_ids=active_ids)
-            hasher.update(b"];")
-            return
-        _hash_scalar(hasher, value)
-    finally:
-        active_ids.discard(obj_id)
-
-
 def _try_parse_json_container(text: str) -> tuple[bool, Any]:
     stripped = text.strip()
     if not stripped or stripped[0] not in ("{", "["):
         return False, None
     try:
         parsed = json.loads(stripped)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False, None
     if isinstance(parsed, (dict, list)):
         return True, parsed
     return False, None
 
 
-def _is_runtime_warning_block(block: Mapping[str, Any]) -> bool:
-    """Skip injected guardrail/repeated-call warning blocks when hashing a tool result."""
-
-    text = block.get("text")
-    if not isinstance(text, str):
-        return False
-    stripped = text.strip()
-    if stripped.startswith(_WARNING_PREFIX):
-        return True
-    ok, parsed = _try_parse_json_container(stripped)
-    return ok and isinstance(parsed, dict) and parsed.get("status") == "warning" and "warning_stage" in parsed
-
-
 def compute_result_hash(result: Any) -> str:
     """Return a deterministic SHA-256 hex digest of a Strands ``ToolResult`` with metadata normalized."""
 
     hasher = hashlib.sha256()
-    active_ids: set[int] = set()
     if not isinstance(result, Mapping):
         if isinstance(result, str):
             ok, parsed = _try_parse_json_container(result)
             if ok:
-                _hash_structured_value(hasher, parsed, depth=0, active_ids=active_ids)
+                _hash_value(hasher, parsed)
             else:
                 _hash_scalar(hasher, _normalize_plain_text(result))
         else:
-            _hash_structured_value(hasher, result, depth=0, active_ids=active_ids)
+            _hash_value(hasher, result)
         return hasher.hexdigest()
 
     hasher.update(b"R{status=")
@@ -430,27 +321,29 @@ def compute_result_hash(result: Any) -> str:
     if isinstance(content, (list, tuple)):
         for block in content:
             if not isinstance(block, Mapping):
-                _hash_structured_value(hasher, block, depth=0, active_ids=active_ids)
-                continue
-            if _is_runtime_warning_block(block):
+                _hash_value(hasher, block)
                 continue
             if "json" in block and len(block) == 1:
                 hasher.update(b"J:")
-                _hash_structured_value(hasher, block["json"], depth=0, active_ids=active_ids)
+                _hash_value(hasher, block["json"])
             elif "text" in block and len(block) == 1 and isinstance(block["text"], str):
                 text = block["text"]
+                if text.lstrip().startswith(_WARNING_PREFIX):
+                    continue
                 ok, parsed = _try_parse_json_container(text)
                 if ok:
+                    if isinstance(parsed, dict) and parsed.get("status") == "warning" and "warning_stage" in parsed:
+                        continue
                     hasher.update(b"TJ:")
-                    _hash_structured_value(hasher, parsed, depth=0, active_ids=active_ids)
+                    _hash_value(hasher, parsed)
                 else:
                     hasher.update(b"T:")
                     _hash_scalar(hasher, _normalize_plain_text(text))
             else:
                 hasher.update(b"B:")
-                _hash_structured_value(hasher, block, depth=0, active_ids=active_ids)
+                _hash_value(hasher, block)
     else:
-        _hash_structured_value(hasher, content, depth=0, active_ids=active_ids)
+        _hash_value(hasher, content)
     hasher.update(b"]};")
     return hasher.hexdigest()
 
@@ -527,6 +420,28 @@ def _resolve_task_id(event: Any) -> str:
         if isinstance(turn_ctx, Mapping) and turn_ctx.get("task_id"):
             return str(turn_ctx["task_id"])
     return "unknown"
+
+
+def _safe_event_labels(event: Any) -> tuple[str, str]:
+    """Extract ``(tool_name, task_id)`` defensively for error logs without reading arguments or results."""
+
+    tool_name = "unknown"
+    try:
+        tool_use = getattr(event, "tool_use", None)
+        if isinstance(tool_use, Mapping):
+            raw_name = str(tool_use.get("name") or "").strip()
+            if raw_name == CALL_TOOL_NAME:
+                resolved = resolve_tool_use(tool_use)
+                tool_name = resolved.name or raw_name or "unknown"
+            elif raw_name:
+                tool_name = raw_name
+    except Exception:
+        tool_name = "unknown"
+    try:
+        task_id = _resolve_task_id(event)
+    except Exception:
+        task_id = "unknown"
+    return tool_name, task_id
 
 
 def _append_warning_block(result: Any, text: str) -> Any:
@@ -616,10 +531,35 @@ class RepeatedCallGuardPlugin:
             self._after_tool_call_warn,
             order=REPEATED_CALL_GUARD_AFTER_WARN_ORDER,
         )
-        self._paused.register_hooks(registry)
         registry.add_callback(AfterInvocationEvent, self._after_invocation)
 
+    def _handle_callback_error(self, callback_name: str, event: Any, exc: Exception) -> None:
+        """Fail open on any guard error: clear streak, log safe metadata only, leave the call alone."""
+
+        with self._lock:
+            self._streak = None
+            tool_use = getattr(event, "tool_use", None)
+            if isinstance(tool_use, Mapping):
+                tool_use_id = tool_use.get("toolUseId")
+                if isinstance(tool_use_id, str) and tool_use_id:
+                    self._pending_warnings.pop(tool_use_id, None)
+        tool_name, task_id = _safe_event_labels(event)
+        self.logger.warning(
+            "[%s] event=repeated_call_guard_error callback=%s task_id=%s tool_name=%s error_type=%s",
+            self._agent_id,
+            callback_name,
+            task_id,
+            tool_name,
+            type(exc).__name__,
+        )
+
     def before_tool_call(self, event: BeforeToolCallEvent) -> None:
+        try:
+            self._before_tool_call_inner(event)
+        except Exception as exc:
+            self._handle_callback_error("before_tool_call", event, exc)
+
+    def _before_tool_call_inner(self, event: BeforeToolCallEvent) -> None:
         active_mode = self.mode
         if active_mode == REPEATED_CALL_GUARD_OFF:
             return
@@ -637,7 +577,8 @@ class RepeatedCallGuardPlugin:
             return
 
         resumed = False
-        if "toolUseId" in tool_use:
+        tool_use_id = tool_use.get("toolUseId")
+        if isinstance(tool_use_id, str) and tool_use_id:
             with self._lock:
                 resumed = self._paused.start(event)
 
@@ -686,12 +627,23 @@ class RepeatedCallGuardPlugin:
             )
 
     def _after_tool_call_record(self, event: AfterToolCallEvent) -> None:
+        try:
+            self._after_tool_call_record_inner(event)
+        except Exception as exc:
+            self._handle_callback_error("after_tool_call_record", event, exc)
+
+    def _after_tool_call_record_inner(self, event: AfterToolCallEvent) -> None:
+        tool_use = event.tool_use if isinstance(event.tool_use, Mapping) else {}
+        raw_tool_use_id = tool_use.get("toolUseId")
+        tool_use_id = raw_tool_use_id if isinstance(raw_tool_use_id, str) else ""
+        if tool_use_id:
+            with self._lock:
+                self._paused._finished(event)
+
         active_mode = self.mode
         if active_mode == REPEATED_CALL_GUARD_OFF:
             return
-        tool_use = event.tool_use if isinstance(event.tool_use, Mapping) else {}
         tool_name, args = _resolve_effective_tool(tool_use)
-        tool_use_id = str(tool_use.get("toolUseId") or "")
         if not tool_name or _is_structured_output_call(event, tool_name):
             return
 
@@ -767,6 +719,14 @@ class RepeatedCallGuardPlugin:
                 )
 
     def _after_tool_call_warn(self, event: AfterToolCallEvent) -> None:
+        try:
+            self._after_tool_call_warn_inner(event)
+        except Exception as exc:
+            self._handle_callback_error("after_tool_call_warn", event, exc)
+
+    def _after_tool_call_warn_inner(self, event: AfterToolCallEvent) -> None:
+        if self.mode != REPEATED_CALL_GUARD_ENFORCE:
+            return
         tool_use = event.tool_use if isinstance(event.tool_use, Mapping) else {}
         tool_use_id = str(tool_use.get("toolUseId") or "")
         if not tool_use_id:
@@ -777,9 +737,16 @@ class RepeatedCallGuardPlugin:
             event.result = _append_warning_block(event.result, warning_text)
 
     def _after_invocation(self, event: AfterInvocationEvent) -> None:
-        if call_paused(event.result):
-            return
+        try:
+            self._after_invocation_inner(event)
+        except Exception as exc:
+            self._handle_callback_error("after_invocation", event, exc)
+
+    def _after_invocation_inner(self, event: AfterInvocationEvent) -> None:
         with self._lock:
+            self._paused._invocation_ended(event)
+            if call_paused(event.result):
+                return
             self._streak = None
             self._pending_warnings.clear()
             self._script_parents_with_inner.clear()

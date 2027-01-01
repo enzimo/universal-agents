@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 import yaml
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+from strands import Agent, tool
 from strands.hooks import (
     AfterInvocationEvent,
     AfterToolCallEvent,
     BeforeToolCallEvent,
     HookRegistry,
 )
+from strands.models.model import Model as _StrandsModel
+from strands.types.tools import ToolContext
 
 from access_catalog.catalog import load_catalog
 from assistant_gateway.onboarding_engine import AGENT_RUNTIME_TEMPLATE_KEYS
@@ -140,7 +146,7 @@ def _json_result(payload: Any, *, status: str = "success") -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Settings, YAML unquoted off (C09), schema, projection & agent wiring (C10)
+# Settings, YAML unquoted off, schema, projection & agent wiring
 # ---------------------------------------------------------------------------
 
 
@@ -179,7 +185,7 @@ def test_repeated_call_guard_default_and_allowed_modes() -> None:
 
 
 def test_repeated_call_guard_unquoted_yaml_off_loads_in_both_config_files(tmp_path: Path) -> None:
-    """C09: Unquoted ``repeated_call_guard: off`` loads cleanly in instance_config.yaml and config.yaml."""
+    """Unquoted ``repeated_call_guard: off`` loads cleanly in instance_config.yaml and config.yaml."""
 
     base = GatewayInstanceConfig.create(
         instance_name="yaml-off-test",
@@ -278,7 +284,7 @@ def test_repeated_call_guard_mode_reaches_created_agent_and_installed_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C10: Configured mode flows through projection -> create_strands_agent -> build_strands_parts."""
+    """Configured mode flows through projection -> create_strands_agent -> build_strands_parts."""
 
     from custom_agents import strands_team
     from custom_agents.strands_agent_builder import build_strands_parts
@@ -366,7 +372,7 @@ def test_repeated_call_guard_schema_transfer_onboarding_and_registry() -> None:
 
 
 # ---------------------------------------------------------------------------
-# C08: Exemption catalog integrity
+# Exemption catalog integrity
 # ---------------------------------------------------------------------------
 
 
@@ -394,7 +400,7 @@ def test_exempt_tools_resolve_in_access_catalog_with_expected_levels() -> None:
 
 
 # ---------------------------------------------------------------------------
-# A1 & C05: Core warn/refuse behavior, resets, modes, and exact logging
+# Core warn/refuse behavior, resets, modes, and exact logging
 # ---------------------------------------------------------------------------
 
 
@@ -445,7 +451,7 @@ def test_enforce_warns_on_third_and_refuses_fourth_and_fifth_with_exact_logs(
         assert "Change the arguments" in refused_msg
         assert secret_arg not in refused_msg
 
-    # Exact C05 log sequence: 1 warning (count=3) + 2 refusals (count=4, count=5); never argument text.
+    # Exact log sequence: 1 warning (count=3) + 2 refusals (count=4, count=5); never argument text.
     messages = [rec.getMessage() for rec in caplog.records if rec.name == log_name]
     assert len(messages) == 3
     assert "event=repeated_call_guard_warning" in messages[0]
@@ -462,7 +468,7 @@ def test_enforce_warns_on_third_and_refuses_fourth_and_fifth_with_exact_logs(
 def test_observe_logs_once_for_warn_and_each_later_refusal_without_changing_results(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C05: Streak of 5 in observe logs 1 would_warn (3) and 2 would_refuse (4, 5), zero model changes."""
+    """Streak of 5 in observe logs 1 would_warn (3) and 2 would_refuse (4, 5), zero model changes."""
 
     log_name = "test.repeated_call_guard.observe_streak"
     guard = RepeatedCallGuardPlugin(
@@ -639,7 +645,7 @@ def test_resets_on_changed_result_changed_args_state_change_and_wait_but_not_can
 
 
 def test_turn_end_clears_streak_while_interrupt_pause_preserves_streak_and_resumed_call() -> None:
-    """C02: AfterInvocationEvent clears streaks on normal turn end, preserves across interrupt pause."""
+    """AfterInvocationEvent clears streaks on normal turn end, preserves across interrupt pause."""
 
     guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
     registry = HookRegistry()
@@ -711,7 +717,7 @@ def test_turn_end_clears_streak_while_interrupt_pause_preserves_streak_and_resum
 
 
 def test_parallel_calls_passing_third_both_get_warning_and_warning_survives_offloader() -> None:
-    """C05 + hook order: parallel calls reaching >=3 both get warnings, appended after offloader (order 0)."""
+    """Parallel calls reaching >=3 both get warnings, appended after offloader (order 0)."""
 
     guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
     registry = HookRegistry()
@@ -777,12 +783,12 @@ def test_parallel_calls_passing_third_both_get_warning_and_warning_survives_offl
 
 
 # ---------------------------------------------------------------------------
-# A4 & C03: Result normalization precision and bounded memory
+# Result normalization precision and bounded memory
 # ---------------------------------------------------------------------------
 
 
 def test_result_normalization_ignores_only_per_call_metadata() -> None:
-    """A4 + C03: timing, generated runtime IDs, and saved-output paths normalize equal."""
+    """Timing, generated runtime IDs, and saved-output paths normalize equal."""
 
     # JSON block differing only in timing, generated runtime IDs, and saved-output paths.
     r1 = {
@@ -847,7 +853,7 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
 
 
 def test_result_normalization_preserves_domain_ids_timestamps_run_id_and_deep_changes() -> None:
-    """C03: Every meaningful difference — including bare UUIDs, updated_at, run_id, and depth > 16 — hashes differently."""
+    """Every meaningful difference — including bare UUIDs, updated_at, run_id, and depth > 16 — hashes differently."""
 
     base = _json_result(
         {
@@ -926,3 +932,846 @@ def test_guard_state_stays_bounded_in_memory_over_many_distinct_calls() -> None:
     assert len(guard._script_parents_with_inner) == 0
     assert guard._streak is not None
     assert guard._streak.count == 1
+
+
+# ---------------------------------------------------------------------------
+# Helpers for real Strands Agent integration tests
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedStepsModel(_StrandsModel):
+    """Real Strands Model subclass that emits scripted tool-use steps and then ends the turn."""
+
+    def __init__(
+        self,
+        steps: list[list[tuple[str, str, dict[str, Any]]]],
+        *,
+        final_tool_call: tuple[str, dict[str, Any]] | None = None,
+    ) -> None:
+        self.steps = steps
+        self.final_tool_call = final_tool_call
+        self.step = 0
+
+    def update_config(self, **config: Any) -> None:
+        pass
+
+    def get_config(self) -> dict[str, Any]:
+        return {"model_id": "scripted"}
+
+    async def structured_output(self, *args: Any, **kwargs: Any):  # pragma: no cover
+        raise AssertionError("No structured_output call expected")
+        yield {}
+
+    async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+        self.step += 1
+        yield {"messageStart": {"role": "assistant"}}
+        if self.step <= len(self.steps):
+            for tool_use_id, name, arguments in self.steps[self.step - 1]:
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": tool_use_id, "name": name}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(arguments)}}}}
+                yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            return
+        if self.final_tool_call is not None:
+            tool_name, arguments = self.final_tool_call
+            self.final_tool_call = None
+            yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "final_so", "name": tool_name}}}}
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(arguments)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            return
+        yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "done"}}}
+        yield {"contentBlockStop": {"contentBlockIndex": 0}}
+        yield {"messageStop": {"stopReason": "end_turn"}}
+
+
+def _collect_tool_results(agent: Agent) -> dict[str, dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    for message in agent.messages:
+        for block in message.get("content") or ():
+            if "toolResult" in block:
+                tr = block["toolResult"]
+                found[tr["toolUseId"]] = tr
+    return found
+
+
+def _result_text(result: dict[str, Any]) -> str:
+    return "\n".join(block.get("text", "") for block in result.get("content") or () if "text" in block)
+
+
+# ---------------------------------------------------------------------------
+# Linear normalization on 1,000,000-character results
+# ---------------------------------------------------------------------------
+
+
+def test_normalization_is_linear_on_one_million_char_results() -> None:
+    """1,000,000 chars of unbroken text, prose, and nested JSON hash in linear time."""
+
+    base64_1m = "AbCdEf01/23+45/6789=" * 50_000
+    base64_1m_changed = base64_1m[:-1] + "Z"
+
+    minified_1m = ("function(a,b){return(a+b)*2;}" * 34_483)[:1_000_000]
+    minified_with_marker = minified_1m[:500_000] + "tool_results/abc" + minified_1m[500_016:]
+    minified_with_marker_changed = minified_with_marker[:-1] + "!"
+
+    para = (
+        "The service completed its check on workspace/app/main.py with zero errors. "
+        "Duration Seconds: 0.14 Saved Path: /tmp/ua-1/out.txt\n"
+    )
+    prose_1m = (para * (1_000_000 // len(para) + 1))[:1_000_000]
+
+    items = [
+        {"id": f"item-{i}", "duration_ms": i, "meta": {"tags": ["a", "b"], "nested": {"k": i, "v": "x" * 24}}}
+        for i in range(8_200)
+    ]
+    nested_json_1m = json.dumps({"status": "ok", "items": items})
+    assert len(base64_1m) == 1_000_000
+    assert len(minified_1m) == 1_000_000
+    assert len(prose_1m) == 1_000_000
+    assert len(nested_json_1m) >= 1_000_000
+
+    # Generous limit (5s total across all inputs) that the quadratic form (~20 min per 1M) cannot meet.
+    t0 = time.perf_counter()
+    h_b64_a = compute_result_hash(_text_result(base64_1m))
+    h_b64_b = compute_result_hash(_text_result(base64_1m_changed))
+    h_min_a = compute_result_hash(_text_result(minified_with_marker))
+    h_min_b = compute_result_hash(_text_result(minified_with_marker_changed))
+    h_prose = compute_result_hash(_text_result(prose_1m))
+    h_json = compute_result_hash(_text_result(nested_json_1m))
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 5.0, f"Normalization was too slow on 1M-char inputs: {elapsed:.2f}s"
+    # Real changes at the end of 1M-char unbroken strings are never hidden.
+    assert h_b64_a != h_b64_b
+    assert h_min_a != h_min_b
+    assert h_prose != h_json
+
+    # Also prove through a real Strands Agent in observe mode with 200,000 chars of unbroken minified code.
+    minified_200k = minified_1m[:200_000]
+
+    @tool
+    def fetch_bundle() -> str:
+        """Return a large minified bundle without spaces."""
+        return minified_200k
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_OBSERVE)
+    strands_agent = Agent(
+        model=_ScriptedStepsModel([[("m_1", "fetch_bundle", {})]]),
+        tools=[fetch_bundle],
+        hooks=[guard],
+        callback_handler=None,
+    )
+    t_agent = time.perf_counter()
+    asyncio.run(strands_agent.invoke_async("fetch"))
+    assert time.perf_counter() - t_agent < 3.0
+    results = _collect_tool_results(strands_agent)
+    assert results["m_1"]["status"] == "success"
+    assert _result_text(results["m_1"]) == minified_200k
+
+
+# ---------------------------------------------------------------------------
+# Callback errors and deeply nested results never fail or alter tool calls
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", [REPEATED_CALL_GUARD_OBSERVE, REPEATED_CALL_GUARD_ENFORCE])
+def test_deeply_nested_result_and_hash_error_leave_tool_result_intact_in_real_agent(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """100,000 nested brackets and a raising compute_result_hash never fail a tool call."""
+
+    deep_brackets = "[" * 100_000 + "]" * 100_000
+
+    @tool
+    def return_deep() -> str:
+        """Return 100,000 nested brackets."""
+        return deep_brackets
+
+    log_name = f"test.repeated_call_guard.c12.{mode}"
+    guard = RepeatedCallGuardPlugin(
+        agent=SimpleNamespace(id="agent_c12"),
+        mode=mode,
+        logger_=logging.getLogger(log_name),
+    )
+    agent_deep = Agent(
+        model=_ScriptedStepsModel([[("d1", "return_deep", {})]]),
+        tools=[return_deep],
+        hooks=[guard],
+        callback_handler=None,
+    )
+    asyncio.run(agent_deep.invoke_async("go"))
+    res_deep = _collect_tool_results(agent_deep)["d1"]
+    assert res_deep["status"] == "success"
+    assert _result_text(res_deep) == deep_brackets
+
+    # Now patch compute_result_hash to raise during a real agent run: original result survives,
+    # warning logs tool_name + task_id + error_type (no args/result), and streak is cleared.
+    secret_arg = "secret_payload_c12"
+    secret_res = "secret_tool_output_c12"
+
+    @tool
+    def do_work(note: str) -> str:
+        """Execute work and return output."""
+        return f"{secret_res}:{note}"
+
+    guard2 = RepeatedCallGuardPlugin(
+        agent=SimpleNamespace(id="agent_c12_err"),
+        mode=mode,
+        logger_=logging.getLogger(log_name),
+    )
+    # Seed a prior streak so we can assert the error clears it.
+    guard2._streak = cast(Any, SimpleNamespace(tool_name="old", call_fp="fp", result_hash="h", count=3))
+    monkeypatch.setattr(
+        "custom_agents.repeated_call_guard.compute_result_hash",
+        lambda _result: (_ for _ in ()).throw(RuntimeError("hash exploded")),
+    )
+    caplog.clear()
+    caplog.set_level(logging.WARNING, logger=log_name)
+    agent_err = Agent(
+        model=_ScriptedStepsModel([[("e1", "do_work", {"note": secret_arg})]]),
+        tools=[do_work],
+        hooks=[guard2],
+        callback_handler=None,
+    )
+    asyncio.run(agent_err.invoke_async("go"))
+    res_err = _collect_tool_results(agent_err)["e1"]
+    assert res_err["status"] == "success"
+    assert _result_text(res_err) == f"{secret_res}:{secret_arg}"
+    assert guard2._streak is None
+
+    warnings = [rec.getMessage() for rec in caplog.records if rec.name == log_name]
+    assert any(
+        "event=repeated_call_guard_error" in msg
+        and "tool_name=do_work" in msg
+        and "task_id=" in msg
+        and "error_type=RuntimeError" in msg
+        for msg in warnings
+    )
+    assert all(secret_arg not in msg and secret_res not in msg and "hash exploded" not in msg for msg in warnings)
+
+
+def test_observe_mode_never_fails_or_alters_tool_calls_when_any_callback_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every guard callback fails open in observe mode and never mutates the call or result."""
+
+    @tool
+    def echo_value(value: str) -> str:
+        """Echo the input value."""
+        return f"echo:{value}"
+
+    # 1. before_tool_call failure (compute_input_fingerprint raises).
+    guard_before = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_OBSERVE)
+    monkeypatch.setattr(
+        "custom_agents.repeated_call_guard.compute_input_fingerprint",
+        lambda *_a, **_k: (_ for _ in ()).throw(ValueError("fp boom")),
+    )
+    agent1 = Agent(
+        model=_ScriptedStepsModel([[("b1", "echo_value", {"value": "ok1"})]]),
+        tools=[echo_value],
+        hooks=[guard_before],
+        callback_handler=None,
+    )
+    asyncio.run(agent1.invoke_async("go"))
+    r1 = _collect_tool_results(agent1)["b1"]
+    assert r1["status"] == "success"
+    assert r1["content"] == [{"text": "echo:ok1"}]
+
+    # 2. _after_tool_call_warn in observe mode never mutates result even if a pending warning exists,
+    #    and _after_invocation failure never raises out of invoke_async.
+    monkeypatch.undo()
+    guard_obs = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_OBSERVE)
+    guard_obs._pending_warnings["w1"] = "should never be appended in observe"
+    monkeypatch.setattr(
+        "custom_agents.repeated_call_guard.call_paused",
+        lambda _result: (_ for _ in ()).throw(RuntimeError("after_invocation boom")),
+    )
+    agent2 = Agent(
+        model=_ScriptedStepsModel([[("w1", "echo_value", {"value": "ok2"})]]),
+        tools=[echo_value],
+        hooks=[guard_obs],
+        callback_handler=None,
+    )
+    asyncio.run(agent2.invoke_async("go"))
+    r2 = _collect_tool_results(agent2)["w1"]
+    assert r2["status"] == "success"
+    assert r2["content"] == [{"text": "echo:ok2"}]
+
+
+# ---------------------------------------------------------------------------
+# Real AccessDecisionHook + Cedar + SQLite one-time grant safety
+# ---------------------------------------------------------------------------
+
+
+def _make_access_ua_agent(
+    tmp_path: Path,
+    *,
+    agent_type: str = "WebResearchAgent",
+    task_id: str = "task-guard-a2",
+    tools: list[Any] | None = None,
+    build_service: bool = True,
+) -> tuple[SimpleNamespace, Any, Any, Any]:
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import PersonPrincipal
+    from custom_agents import access_runtime
+    from custom_agents.agent_runtime_state import (
+        AgentPendingWorkState,
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentStoreRegistry,
+        AgentStrandsRuntimeState,
+        AgentTurnExecutionState,
+        AgentWorkerPoolState,
+    )
+    from storage.access_repository import AccessRepository
+    from storage.config import resolve_storage_settings
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.cedar_test_support import CEDAR_BINARY
+    from tests.task_work_support import bind_task, set_agent_ref
+
+    team = "team-guard-a2"
+    owner = PersonPrincipal("user-1", team, ("owner",))
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    access_runtime._runtime_access.cache_clear()
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}})
+    signed = signed_task_token(owner.person_id, team_id=team, roles=owner.roles, root_task_id=task_id)
+    meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed), conversation_id="conv-a2")
+    task_manager = SimpleNamespace(
+        storage_settings=storage,
+        current_task_id=task_id,
+        get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+        add_task_terminal_callback=lambda _cb: None,
+        add_task_release_callback=lambda _cb: None,
+        task_archive_repository=SimpleNamespace(get_archived_task=lambda *_a, **_k: None),
+    )
+    bind_task(task_id)
+    ua = SimpleNamespace(
+        id=f"agent-{agent_type}",
+        named_agent_type=agent_type,
+        team_id=team,
+        is_team_lead=False,
+        access_role="worker",
+        authorization_config={"enabled": build_service, "cedar_binary_path": str(CEDAR_BINARY)},
+        task_manager=task_manager,
+        instance_root=None,
+        work_id=signed.bound_to.request_id,
+        logger=logging.getLogger(f"test.guard.{agent_type}"),
+        stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        tool_filter={},
+        default_tools=(),
+        tools=list(tools or ()),
+    )
+    set_agent_ref(ua)
+    repo = AccessRepository(storage)
+    service = (
+        AccessService(
+            store=repo,
+            catalog=load_catalog(None),
+            cedar=CedarAccessClient(binary=str(CEDAR_BINARY)),
+            team_id=team,
+        )
+        if build_service
+        else None
+    )
+    return ua, repo, service, owner
+
+
+def test_refused_repeat_spends_no_one_time_grant_or_access_work_with_real_access_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real AccessDecisionHook + Cedar + SQLite ONE_TIME grant stays unspent on a refused repeat."""
+
+    from tests.cedar_test_support import CEDAR_BINARY
+
+    if not CEDAR_BINARY.exists():
+        pytest.skip("Cedar authorizer binary not built")
+
+    from custom_agents import access_runtime
+    from custom_agents.access_runtime import AccessDecisionHook
+    from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
+    from custom_messages.contracts.access_v2 import (
+        GrantLifetime,
+        GrantStatus,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from tests.broker_access_support import forget_task_context_keys
+
+    calls_ran: list[dict[str, Any]] = []
+
+    @tool
+    def publish_single_page_site(title: str) -> str:
+        """Publish a page with the given title."""
+        calls_ran.append({"title": title})
+        return f"published:{title}"
+
+    ua, repo, service, owner = _make_access_ua_agent(tmp_path, tools=[publish_single_page_site])
+    try:
+        # Grant 4 ONE_TIME uses of fn:publishing (WRITE) for this worker & task.
+        now = datetime.now(timezone.utc)
+        for idx in range(1, 5):
+            repo.create(
+                GrantV1(
+                    grant_id=f"grant_once_{idx}",
+                    team_id=ua.team_id,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{ua.team_id}/{ua.named_agent_type}"),
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
+                    level=AccessLevel.WRITE,
+                    lifetime=GrantLifetime.ONE_TIME,
+                    status=GrantStatus.ACTIVE,
+                    for_person_id=owner.person_id,
+                    task_id=ua.work_id,
+                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner.person_id),
+                    created_at_utc=now,
+                    reason="test one-time publish",
+                    uses_remaining=1,
+                )
+            )
+
+        # Spy on access_runtime._decide_call_outcome to prove zero access/broker work on call 4.
+        decide_calls: list[str] = []
+        orig_decide = access_runtime._decide_call_outcome
+
+        def _spy_decide(*args: Any, **kwargs: Any) -> Any:
+            decide_calls.append(str(args[1] if len(args) > 1 else kwargs.get("function")))
+            return orig_decide(*args, **kwargs)
+
+        monkeypatch.setattr(access_runtime, "_decide_call_outcome", _spy_decide)
+
+        guard = RepeatedCallGuardPlugin(agent=ua, mode=REPEATED_CALL_GUARD_ENFORCE)
+        guardrails = RuntimeGuardrailsPlugin(structured_output_failure_threshold=2, max_tool_calls=20)
+        access_hook = AccessDecisionHook(ua)
+        emitted_actions: list[dict[str, Any]] = []
+        orig_emit = access_hook._emit_action
+
+        def _spy_emit(*args: Any, **kwargs: Any) -> Any:
+            emitted_actions.append(dict(kwargs))
+            return orig_emit(*args, **kwargs)
+
+        monkeypatch.setattr(access_hook, "_emit_action", _spy_emit)
+
+        # Register AccessDecisionHook BEFORE guard in list to prove hook order (50.0 < +inf) governs execution.
+        steps = [[(f"pub_{i}", "publish_single_page_site", {"title": "same-doc"})] for i in range(1, 5)]
+        strands_agent = Agent(
+            model=_ScriptedStepsModel(steps),
+            tools=[publish_single_page_site],
+            hooks=[access_hook, guardrails, guard],
+            callback_handler=None,
+        )
+        inv_state: dict[str, Any] = {
+            "turn_decision_structured_output_context": {"task_id": ua.task_manager.current_task_id}
+        }
+        asyncio.run(strands_agent.invoke_async("publish", invocation_state=inv_state))
+
+        # 1. Tool executed only 3 times; call 4 was refused before running.
+        assert len(calls_ran) == 3
+
+        # 2. AccessDecisionHook._decide_call_outcome ran only 3 times (zero access work on call 4).
+        assert len(decide_calls) == 3
+
+        # 3. Exactly 3 ONE_TIME grants were consumed (uses_remaining=0); the 4th stays ACTIVE with 1 use left!
+        grants = [repo.get(f"grant_once_{idx}") for idx in range(1, 5)]
+        assert all(g is not None for g in grants)
+        uses = [g.uses_remaining for g in grants if g is not None]
+        assert uses.count(0) == 3
+        assert uses.count(1) == 1
+        assert all(g.status is GrantStatus.ACTIVE for g in grants if g is not None)
+
+        # 4. Call 4 is still recorded as a tool call that did not run (status error + cancelled_by_hook telemetry).
+        results = _collect_tool_results(strands_agent)
+        assert set(results) == {"pub_1", "pub_2", "pub_3", "pub_4"}
+        assert results["pub_3"]["status"] == "success"
+        assert "Repeated call notice:" in _result_text(results["pub_3"])
+        assert results["pub_4"]["status"] == "error"
+        assert "Refused repeated call to publish_single_page_site" in _result_text(results["pub_4"])
+        assert inv_state["request_state"][RuntimeGuardrailsPlugin._TOOL_CALL_COUNT_KEY] == 4
+        assert any(
+            ev.get("raw_tool_use_id") == "pub_4"
+            and ev.get("status") == "cancelled"
+            and ev.get("error_kind") == "cancelled_by_hook"
+            for ev in emitted_actions
+        )
+    finally:
+        service.cedar.close()
+        access_runtime._runtime_access.cache_clear()
+        forget_task_context_keys()
+
+
+# ---------------------------------------------------------------------------
+# Exemptions, call_tool, run_tool_script, parallel, resumed & concurrent tasks
+# ---------------------------------------------------------------------------
+
+
+def test_exempt_tools_and_structured_output_are_never_refused_with_real_agent() -> None:
+    """wait, long_wait, shared_work(wait/check), status checks, and structured output are exempt."""
+
+    class _TurnAnswer(BaseModel):
+        answer: str
+
+    counts: dict[str, int] = {}
+
+    @tool
+    def wait(seconds: int = 1) -> str:
+        """Wait for time to elapse."""
+        counts["wait"] = counts.get("wait", 0) + 1
+        return "waited"
+
+    @tool
+    def long_wait(seconds: int = 60) -> str:
+        """Wait longer."""
+        counts["long_wait"] = counts.get("long_wait", 0) + 1
+        return "long_waited"
+
+    @tool
+    def list_task_queue() -> str:
+        """List running tasks."""
+        counts["list_task_queue"] = counts.get("list_task_queue", 0) + 1
+        return "[]"
+
+    @tool
+    def shared_work(action: str) -> str:
+        """Check or wait on shared work."""
+        counts[f"shared_work:{action}"] = counts.get(f"shared_work:{action}", 0) + 1
+        return f"sw:{action}"
+
+    @tool
+    def inspect_file(path: str) -> str:
+        """Non-exempt tool to verify streak interaction with status checks and wait."""
+        counts["inspect_file"] = counts.get("inspect_file", 0) + 1
+        return f"body:{path}"
+
+    steps: list[list[tuple[str, str, dict[str, Any]]]] = [
+        # 5 identical wait calls -> never refused or warned.
+        *[[(f"w_{i}", "wait", {"seconds": 1})] for i in range(1, 6)],
+        # 5 identical long_wait calls -> never refused or warned.
+        *[[(f"lw_{i}", "long_wait", {"seconds": 60})] for i in range(1, 6)],
+        # 5 identical list_task_queue status checks -> never refused or warned.
+        *[[(f"q_{i}", "list_task_queue", {})] for i in range(1, 6)],
+        # 5 identical shared_work(action="check") -> never refused or warned.
+        *[[(f"swc_{i}", "shared_work", {"action": "check"})] for i in range(1, 6)],
+        # Non-exempt streak: 2 calls, interleaved status check (must NOT reset), 3rd warns, 4th refused.
+        [("f_1", "inspect_file", {"path": "a.py"})],
+        [("f_2", "inspect_file", {"path": "a.py"})],
+        [("q_mid", "list_task_queue", {})],
+        [("f_3", "inspect_file", {"path": "a.py"})],
+        [("f_4", "inspect_file", {"path": "a.py"})],
+        # Wait resets the streak so inspect_file runs fresh afterwards.
+        [("w_reset", "wait", {"seconds": 1})],
+        [("f_5", "inspect_file", {"path": "a.py"})],
+    ]
+
+    from strands.agent.conversation_manager import NullConversationManager
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    model = _ScriptedStepsModel(steps, final_tool_call=("_TurnAnswer", {"answer": "finished"}))
+    strands_agent = Agent(
+        model=model,
+        tools=[wait, long_wait, list_task_queue, shared_work, inspect_file],
+        hooks=[guard],
+        conversation_manager=NullConversationManager(),
+        callback_handler=None,
+    )
+    out = strands_agent("go", structured_output_model=_TurnAnswer)
+    assert out.structured_output == _TurnAnswer(answer="finished")
+
+    results = _collect_tool_results(strands_agent)
+    assert counts["wait"] == 6
+    assert counts["long_wait"] == 5
+    assert counts["list_task_queue"] == 6
+    assert counts["shared_work:check"] == 5
+    # inspect_file ran on f_1, f_2, f_3 (warned), refused on f_4, ran fresh on f_5 after wait.
+    assert counts["inspect_file"] == 4
+    assert all("Repeated call notice:" not in _result_text(results[f"w_{i}"]) for i in range(1, 6))
+    assert all("Repeated call notice:" not in _result_text(results[f"q_{i}"]) for i in range(1, 6))
+    assert "Repeated call notice:" in _result_text(results["f_3"])
+    assert results["f_4"]["status"] == "error"
+    assert "Refused repeated call to inspect_file" in _result_text(results["f_4"])
+    assert results["f_5"]["status"] == "success"
+    assert "Repeated call notice:" not in _result_text(results["f_5"])
+
+
+def test_call_tool_and_direct_calls_share_inner_streak_with_real_call_tool_hook(tmp_path: Path) -> None:
+    """Real CallToolHook (-200) unwraps call_tool before RepeatedCallGuardPlugin (50)."""
+
+    from custom_agents import access_runtime
+    from custom_agents.tool_calling import CallToolHook
+    from custom_tools.providers.tool_loading import call_tool
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX
+    from tests.broker_access_support import forget_task_context_keys
+
+    ran: list[str] = []
+
+    @tool
+    def exa_search(query: str) -> str:
+        """Search the web (catalog READ tool allowed for workers)."""
+        ran.append(query)
+        return f"hit:{query}"
+
+    ua, _repo, _service, _owner = _make_access_ua_agent(tmp_path, tools=[exa_search], build_service=False)
+    ua.tool_filter = {"tool_presentation": TOOL_PRESENTATION_INDEX}
+    try:
+        guard = RepeatedCallGuardPlugin(agent=ua, mode=REPEATED_CALL_GUARD_ENFORCE)
+        steps = [
+            [("c1", "call_tool", {"name": "exa_search", "inputs": {"query": "42"}})],
+            [("c2", "call_tool", {"name": "exa_search", "inputs": {"query": "42"}})],
+            [("c3", "exa_search", {"query": "42"})],
+            [("c4", "call_tool", {"name": "exa_search", "inputs": {"query": "42"}})],
+            [("c5", "call_tool", {"name": "exa_search", "inputs": {"query": "99"}})],
+        ]
+        strands_agent = Agent(
+            model=_ScriptedStepsModel(steps),
+            tools=[call_tool, exa_search],
+            hooks=[guard, CallToolHook(ua)],
+            callback_handler=None,
+        )
+        asyncio.run(strands_agent.invoke_async("run"))
+
+        results = _collect_tool_results(strands_agent)
+        assert ran == ["42", "42", "42", "99"]
+        assert "Repeated call notice:" in _result_text(results["c3"])
+        assert "exa_search" in _result_text(results["c3"])
+        assert results["c4"]["status"] == "error"
+        assert "Refused repeated call to exa_search" in _result_text(results["c4"])
+        assert results["c5"]["status"] == "success"
+        assert _result_text(results["c5"]) == "hit:99"
+    finally:
+        access_runtime._runtime_access.cache_clear()
+        forget_task_context_keys()
+
+
+def test_run_tool_script_judges_inner_calls_and_preserves_streak_with_real_executor() -> None:
+    """Inner run_tool_script calls via tool_script_runtime.execute_call are judged by inner tool+args."""
+
+    from custom_agents.tool_script_runtime import execute_call
+
+    inner_ran: list[str] = []
+    status_ran: list[int] = []
+    agent_holder: dict[str, Agent] = {}
+
+    @tool
+    def read_item(item_id: str) -> str:
+        """Read an item."""
+        inner_ran.append(item_id)
+        return f"val:{item_id}"
+
+    @tool
+    def list_task_queue() -> str:
+        """Read-only exempt status check."""
+        status_ran.append(1)
+        return "[]"
+
+    @tool(context=True)
+    async def run_tool_script(script_calls: list[dict[str, Any]], tool_context: ToolContext) -> str:
+        """Run scripted inner tool calls through the real tool_script_runtime.execute_call path."""
+        outcomes: list[dict[str, Any]] = []
+        parent_id = str(tool_context.tool_use.get("toolUseId") or "")
+        for idx, spec in enumerate(script_calls):
+            ok, value, notes = await execute_call(
+                agent_holder["agent"],
+                tool_context.invocation_state,
+                spec["name"],
+                dict(spec.get("inputs") or {}),
+                parent_tool_use_id=parent_id,
+                parent_tool_use=tool_context.tool_use,
+                call_index=idx,
+            )
+            outcomes.append({"ok": ok, "value": value, "notes": notes})
+        return json.dumps(outcomes)
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    steps = [
+        # Script 1 runs 2 identical inner calls; Script 2 runs 2 more (3rd warns in notes, 4th refused!).
+        [("s1", "run_tool_script", {"script_calls": [
+            {"name": "read_item", "inputs": {"item_id": "7"}},
+            {"name": "read_item", "inputs": {"item_id": "7"}},
+        ]})],
+        [("s2", "run_tool_script", {"script_calls": [
+            {"name": "read_item", "inputs": {"item_id": "7"}},
+            {"name": "read_item", "inputs": {"item_id": "7"}},
+        ]})],
+        # Script 3 runs 4 identical exempt status checks -> never refused or warned.
+        [("s3", "run_tool_script", {"script_calls": [
+            {"name": "list_task_queue", "inputs": {}},
+            {"name": "list_task_queue", "inputs": {}},
+            {"name": "list_task_queue", "inputs": {}},
+            {"name": "list_task_queue", "inputs": {}},
+        ]})],
+    ]
+    strands_agent = Agent(
+        model=_ScriptedStepsModel(steps),
+        tools=[run_tool_script, read_item, list_task_queue],
+        hooks=[guard],
+        callback_handler=None,
+    )
+    agent_holder["agent"] = strands_agent
+    asyncio.run(strands_agent.invoke_async("run scripts"))
+
+    results = _collect_tool_results(strands_agent)
+    assert inner_ran == ["7", "7", "7"]
+    assert len(status_ran) == 4
+    s2_outcomes = json.loads(_result_text(results["s2"]))
+    assert s2_outcomes[0]["ok"] is True
+    assert any("Repeated call notice:" in note and "read_item" in note for note in s2_outcomes[0]["notes"])
+    assert s2_outcomes[1]["ok"] is False
+    assert "Refused repeated call to read_item" in str(s2_outcomes[1]["value"])
+    s3_outcomes = json.loads(_result_text(results["s3"]))
+    assert all(entry["ok"] is True and entry["notes"] == [] for entry in s3_outcomes)
+
+
+def test_parallel_identical_calls_in_one_step_count_accurately_and_refuse_next_step() -> None:
+    """Parallel identical calls in one ConcurrentToolExecutor step count without lost updates."""
+
+    started = 0
+    all_started = asyncio.Event()
+    calls_ran = 0
+
+    @tool
+    async def fetch_record(key: str) -> str:
+        """Async tool that overlaps parallel calls within one step."""
+        nonlocal started, calls_ran
+        started += 1
+        if started >= 3:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=2.0)
+        calls_ran += 1
+        return f"record:{key}"
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    steps = [
+        # Step 1: 3 identical calls in parallel -> all 3 execute in parallel; streak reaches 3.
+        [
+            ("p1", "fetch_record", {"key": "k1"}),
+            ("p2", "fetch_record", {"key": "k1"}),
+            ("p3", "fetch_record", {"key": "k1"}),
+        ],
+        # Step 2: 2 identical calls in parallel -> BOTH refused before running!
+        [
+            ("p4", "fetch_record", {"key": "k1"}),
+            ("p5", "fetch_record", {"key": "k1"}),
+        ],
+    ]
+    strands_agent = Agent(
+        model=_ScriptedStepsModel(steps),
+        tools=[fetch_record],
+        hooks=[guard],
+        callback_handler=None,
+    )
+    asyncio.run(strands_agent.invoke_async("parallel"))
+
+    results = _collect_tool_results(strands_agent)
+    assert calls_ran == 3
+    warned = [uid for uid in ("p1", "p2", "p3") if "Repeated call notice:" in _result_text(results[uid])]
+    assert len(warned) == 1
+    assert results["p4"]["status"] == "error"
+    assert results["p5"]["status"] == "error"
+    assert "Refused repeated call to fetch_record" in _result_text(results["p4"])
+    assert "Refused repeated call to fetch_record" in _result_text(results["p5"])
+
+
+def test_resumed_call_after_approval_interrupt_pause_is_counted_once_with_real_agent() -> None:
+    """A call paused for an approval interrupt is never refused on resume and counts once."""
+
+    executions = 0
+
+    @tool(context=True)
+    def approve_and_run(target: str, tool_context: ToolContext) -> str:
+        """Pauses for approval on the 3rd invocation, then resumes cleanly."""
+        nonlocal executions
+        if tool_context.tool_use.get("toolUseId") == "r3":
+            decision = tool_context.interrupt("approval_r3", reason={"target": target})
+            assert decision == "approved"
+        executions += 1
+        return f"ran:{target}"
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    steps = [
+        [("r1", "approve_and_run", {"target": "t1"})],
+        [("r2", "approve_and_run", {"target": "t1"})],
+        [("r3", "approve_and_run", {"target": "t1"})],
+        [("r4", "approve_and_run", {"target": "t1"})],
+    ]
+    strands_agent = Agent(
+        model=_ScriptedStepsModel(steps),
+        tools=[approve_and_run],
+        hooks=[guard],
+        callback_handler=None,
+    )
+    paused_result = strands_agent("run")
+    assert paused_result.stop_reason == INTERRUPT_STOP_REASON
+    assert executions == 2
+    assert len(paused_result.interrupts) == 1
+
+    # Resume with the approval answer: r3 must run (not refused), reach count=3 (warned), and r4 is refused.
+    resumed_result = strands_agent(
+        [{"interruptResponse": {"interruptId": paused_result.interrupts[0].id, "response": "approved"}}]
+    )
+    assert resumed_result.stop_reason == "end_turn"
+    assert executions == 3
+
+    results = _collect_tool_results(strands_agent)
+    assert results["r3"]["status"] == "success"
+    assert "Repeated call notice:" in _result_text(results["r3"])
+    assert results["r4"]["status"] == "error"
+    assert "Refused repeated call to approve_and_run" in _result_text(results["r4"])
+
+
+def test_two_concurrent_tasks_count_independently_with_real_agents() -> None:
+    """Two tasks running concurrently on separate lane agents never share or corrupt streaks."""
+
+    counts = {"task_a": 0, "task_b": 0}
+    gate = asyncio.Event()
+
+    async def _run_task(task_label: str, total_calls: int) -> dict[str, dict[str, Any]]:
+        @tool
+        async def check_item(item: str) -> str:
+            """Same tool name and args across both concurrent tasks."""
+            counts[task_label] += 1
+            if task_label == "task_a" and counts["task_a"] == 3:
+                gate.set()
+            if task_label == "task_b" and counts["task_b"] == 1:
+                await asyncio.wait_for(gate.wait(), timeout=2.0)
+            return f"same:{item}"
+
+        guard = RepeatedCallGuardPlugin(agent=SimpleNamespace(id=f"lane-{task_label}"), mode=REPEATED_CALL_GUARD_ENFORCE)
+        steps = [[(f"{task_label}_{i}", "check_item", {"item": "shared"})] for i in range(1, total_calls + 1)]
+        agent = Agent(
+            model=_ScriptedStepsModel(steps),
+            tools=[check_item],
+            hooks=[guard],
+            callback_handler=None,
+        )
+        await agent.invoke_async(
+            "run",
+            invocation_state={"turn_decision_structured_output_context": {"task_id": task_label}},
+        )
+        return _collect_tool_results(agent)
+
+    async def _run_both() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        return await asyncio.gather(_run_task("task_a", 4), _run_task("task_b", 4))
+
+    res_a, res_b = asyncio.run(_run_both())
+    assert counts == {"task_a": 3, "task_b": 3}
+    assert res_a["task_a_3"]["status"] == "success" and "Repeated call notice:" in _result_text(res_a["task_a_3"])
+    assert res_a["task_a_4"]["status"] == "error"
+    assert res_b["task_b_1"]["status"] == "success" and "Repeated call notice:" not in _result_text(res_b["task_b_1"])
+    assert res_b["task_b_2"]["status"] == "success" and "Repeated call notice:" not in _result_text(res_b["task_b_2"])
+    assert res_b["task_b_3"]["status"] == "success" and "Repeated call notice:" in _result_text(res_b["task_b_3"])
+    assert res_b["task_b_4"]["status"] == "error"
