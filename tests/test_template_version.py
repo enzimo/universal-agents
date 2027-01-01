@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +115,39 @@ class UnitTests(unittest.TestCase):
         self.assertNotIn("Initial release", between)
         self.assertTrue(tv.changelog_has_version(changelog, "1.1.0"))
         self.assertFalse(tv.changelog_has_version(changelog, "2.0.0"))
+
+    def test_manifest_rejects_boolean_and_non_finite_numeric_fields(self) -> None:
+        base = {
+            "schema_version": 1,
+            "template_version": "1.0.0",
+            "template_repo": "https://github.com/example-owner/template-repo",
+            "template_branch": "main",
+            "check_interval_hours": 48,
+            "files": {"managed": [], "hybrid": [], "starter": []},
+        }
+        for field, bad_value in (
+            ("schema_version", True),
+            ("check_interval_hours", True),
+            ("check_interval_hours", float("nan")),
+            ("check_interval_hours", float("inf")),
+        ):
+            payload = dict(base, **{field: bad_value})
+            with self.subTest(field=field, bad_value=bad_value), self.assertRaises(tv.TemplateVersionError):
+                tv.Manifest.from_dict(payload)
+
+    def test_merge_three_way_raises_on_fatal_git_exit_codes(self) -> None:
+        for error_code in (128, 255, -9):
+            fake_proc = subprocess.CompletedProcess(
+                args=["git", "merge-file"],
+                returncode=error_code,
+                stdout=b"",
+                stderr=b"error: merge-file failed\n",
+            )
+            with self.subTest(error_code=error_code), unittest.mock.patch.object(
+                subprocess, "run", return_value=fake_proc
+            ):
+                with self.assertRaises(tv.TemplateVersionError):
+                    tv.merge_three_way(b"ours\n", b"base\n", b"theirs\n")
 
 
 class GitIntegrationTests(unittest.TestCase):
@@ -257,6 +291,63 @@ class GitIntegrationTests(unittest.TestCase):
         # After 49h, cache expires and re-queries upstream (still skipped for 1.1.0).
         expired_res = tv.check_for_updates(self.downstream, now=t0 + 49 * 3600)
         self.assertEqual(expired_res["status"], tv.STATUS_SKIPPED)
+
+    def test_check_refreshes_when_local_version_or_cache_is_stale_or_corrupt(self) -> None:
+        t0 = 1_700_000_000.0
+        self._publish_template_v1_1()
+
+        # Simulate a cache written when the repo was at 1.1.0 (e.g., on another branch)
+        # with empty changelog/changed_files, then check while manifest is at 1.0.0.
+        cache_path = tv.resolve_cache_path(self.downstream)
+        tv.save_cache(
+            cache_path,
+            {
+                "checked_at": t0,
+                "template_repo": str(self.bare_upstream),
+                "template_branch": "main",
+                "local_version_at_check": "1.1.0",
+                "latest_version": "1.1.0",
+                "latest_commit": "0" * 40,
+                "changelog": "",
+                "changed_files": {},
+            },
+        )
+        res = tv.check_for_updates(self.downstream, now=t0 + 60)
+        self.assertEqual(res["status"], tv.STATUS_UPDATE_AVAILABLE)
+        self.assertFalse(res["cached"])
+        self.assertIn("Added Rule B", res["changelog"])
+        self.assertIn("scripts/tool.py", res["changed_files"]["managed"])
+
+        # Corrupted cache fields (invalid semver, boolean checked_at) must not crash check.
+        for bad_cache in (
+            {
+                "checked_at": t0 + 120,
+                "template_repo": str(self.bare_upstream),
+                "template_branch": "main",
+                "local_version_at_check": "1.0.0",
+                "latest_version": "not-a-semver",
+            },
+            {
+                "checked_at": True,
+                "template_repo": str(self.bare_upstream),
+                "template_branch": "main",
+                "local_version_at_check": "1.0.0",
+                "latest_version": "1.1.0",
+            },
+        ):
+            tv.save_cache(cache_path, bad_cache)
+            recovered = tv.check_for_updates(self.downstream, now=t0 + 180)
+            self.assertEqual(recovered["status"], tv.STATUS_UPDATE_AVAILABLE)
+            self.assertFalse(recovered["cached"])
+
+    def test_validate_template_repo_handles_non_ascii_tracked_files(self) -> None:
+        manifest_path = self.template_work / ".template-version.json"
+        manifest = tv.Manifest.load(manifest_path)
+        manifest.files["managed"].append("docs/café.md")
+        manifest.save(manifest_path)
+        _write(self.template_work / "docs/café.md", "Non-ASCII path doc\n")
+        _git(self.template_work, "add", ".template-version.json", "docs/café.md")
+        self.assertEqual(tv.validate_template_repo(self.template_work), [])
 
     def test_self_repo_and_offline_behavior(self) -> None:
         # Template working checkout has origin == template_repo -> SELF_REPO.

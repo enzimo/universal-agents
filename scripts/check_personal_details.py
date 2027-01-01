@@ -53,9 +53,12 @@ HISTORY_HINT = (
 )
 ALLOWLIST_FILE = ".personal-details-allowlist"
 
-# A local part right after ":" or "/" is a URL's user info
-# (https://user:secret@host), not an address.
-EMAIL = re.compile(r"(?<![\w.%+:/-])[A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,})\b")
+# A local part right after ":" or "/" is usually a URL's user info
+# (https://user:secret@host), not an address, except for mailto: links.
+EMAIL = re.compile(
+    r"(?<![\w.%+:/-])(?:mailto:)?([A-Za-z0-9._%+-]+@((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}))\b",
+    re.IGNORECASE,
+)
 # Domains reserved for examples (RFC 2606, RFC 6761) or private networks.
 EXAMPLE_DOMAINS = ("example.com", "example.net", "example.org")
 EXAMPLE_TOP_LEVEL_DOMAINS = frozenset({"example", "test", "invalid", "localhost", "internal", "local"})
@@ -227,9 +230,9 @@ def _is_real_phone(number: str) -> bool:
 def personal_details(text: str, allowlist: Allowlist = Allowlist()) -> list[tuple[str, str]]:
     """Return (kind, value) for each real-looking address, phone number or home path in text."""
     found = [
-        ("email address", match.group(0))
+        ("email address", match.group(1))
         for match in EMAIL.finditer(text)
-        if not _is_allowed_email(match.group(0), allowlist)
+        if not _is_allowed_email(match.group(1), allowlist)
     ]
     found += [
         ("phone number", match.group(0))
@@ -277,11 +280,16 @@ def scan_tracked_files(repo: Path, allowlist: Allowlist) -> list[Finding]:
 
 def scan_staged_files(repo: Path, allowlist: Allowlist) -> list[Finding]:
     # Read the staged version, which is what the commit will contain.
-    staged = git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR").decode()
+    raw = git(repo, "diff", "--cached", "--raw", "-z", "--no-renames", "--diff-filter=ACMR").decode()
+    entries = raw.split("\0")
     findings = []
-    for relative_path in filter(None, staged.split("\0")):
-        if _is_lock_file(relative_path):
+    for index in range(0, len(entries) - 1, 2):
+        meta, relative_path = entries[index], entries[index + 1]
+        if not relative_path or _is_lock_file(relative_path):
             continue
+        parts = meta.lstrip(":").split()
+        if len(parts) >= 2 and parts[1] == "160000":
+            continue  # Submodule gitlink (commit reference, not a blob).
         text = _text(git(repo, "cat-file", "blob", f":{relative_path}"))
         if text is not None:
             findings += scan_lines(f"{relative_path} (staged)", text, allowlist)
@@ -327,6 +335,8 @@ def scan_commits(repo: Path, revisions: list[str], allowlist: Allowlist) -> list
     # Merges are compared with their first parent so conflict resolutions are read too.
     patches = git(
         repo,
+        "-c",
+        "core.quotePath=false",
         "log",
         "--patch",
         "--unified=0",
