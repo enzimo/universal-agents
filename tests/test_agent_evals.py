@@ -7,8 +7,10 @@ import json
 import os
 import random
 import socket
+import subprocess
+import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1041,3 +1043,573 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
     assert "llm.private.example" not in saved_text
     assert "abcdefghijklmnop1234567890" not in saved_text
     assert "sk-shell-key-112233445566" not in saved_text
+
+
+# -- Live-mode end-to-end metering, FD cleanup, and fresh-process wiring tests (C20-C22) -------
+
+
+_EVAL_DECISION_TOOL_NAMES = (
+    "ModelWorkerTurnDecision",
+    "ModelAgentTurnDecision",
+    "CompatibleWorkerTurnDecision",
+    "CompatibleModelAgentTurnDecision",
+    "FireworksModelAgentTurnDecision",
+    "turn_decision",
+)
+
+
+class _FakeLiveProvider:
+    """Local streaming HTTP provider supporting /v1/chat/completions and /v1/responses."""
+
+    def __init__(self, replies: list[dict[str, Any]]) -> None:
+        self._replies = list(replies)
+        self._lock = threading.Lock()
+        self.request_count = 0
+        self.request_paths: list[str] = []
+        self.sent_input_tokens = 0
+        self.sent_cached_tokens = 0
+        self.sent_output_tokens = 0
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.base_url = ""
+
+    def __enter__(self) -> _FakeLiveProvider:
+        provider = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length else b"{}"
+                payload = json.loads(raw_body.decode("utf-8"))
+                with provider._lock:
+                    idx = provider.request_count
+                    provider.request_count += 1
+                    provider.request_paths.append(self.path)
+                    step = provider._replies[idx] if idx < len(provider._replies) else {"answer": "done"}
+                    inp = int(step.get("input_tokens", 1000))
+                    cached = int(step.get("cached_tokens", 0))
+                    out = int(step.get("output_tokens", 50))
+                    provider.sent_input_tokens += inp
+                    provider.sent_cached_tokens += cached
+                    provider.sent_output_tokens += out
+
+                tool_names = _extract_request_tool_names(payload)
+                call_name, call_args_json, plain_text = _resolve_provider_step(step, tool_names)
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                if self.path.endswith("/responses"):
+                    chunks = _format_responses_sse(idx, call_name, call_args_json, plain_text, inp, cached, out)
+                else:
+                    chunks = _format_chat_completions_sse(idx, call_name, call_args_json, plain_text, inp, cached, out)
+                for chunk in chunks:
+                    self.wfile.write(chunk)
+                self.wfile.flush()
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server.daemon_threads = True
+        port = self._server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}/v1"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+
+
+def _extract_request_tool_names(payload: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for tool in payload.get("tools") or ():
+        if not isinstance(tool, dict):
+            continue
+        if isinstance(tool.get("function"), dict) and tool["function"].get("name"):
+            names.append(str(tool["function"]["name"]))
+        elif tool.get("name"):
+            names.append(str(tool["name"]))
+    return names
+
+
+def _resolve_provider_step(step: dict[str, Any], tool_names: list[str]) -> tuple[str | None, str, str | None]:
+    if "tool_call" in step:
+        name, args = step["tool_call"]
+        return str(name), json.dumps(args), None
+    answer = str(step.get("answer") or "")
+    decision_tool = next((n for n in tool_names if n in _EVAL_DECISION_TOOL_NAMES), None)
+    if decision_tool is not None:
+        body = {
+            "selected_message_type": "AgentTurnDecision",
+            "actions": [{"action_type": "task_response", "task": {"answer": answer}}],
+            "summary_for_history": "Completed live fake turn.",
+        }
+        return decision_tool, json.dumps(body), None
+    return None, "", answer
+
+
+def _format_chat_completions_sse(
+    idx: int,
+    call_name: str | None,
+    call_args_json: str,
+    plain_text: str | None,
+    inp: int,
+    cached: int,
+    out: int,
+) -> list[bytes]:
+    base = {"id": f"chatcmpl-{idx}", "object": "chat.completion.chunk", "created": 1, "model": "gpt-4.1-mini"}
+    events: list[dict[str, Any]] = []
+    if call_name is not None:
+        events.append({
+            **base,
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": f"call_{idx}",
+                        "type": "function",
+                        "function": {"name": call_name, "arguments": call_args_json},
+                    }],
+                },
+                "finish_reason": None,
+            }],
+        })
+        events.append({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+    else:
+        events.append({
+            **base,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": plain_text or ""}, "finish_reason": None}],
+        })
+        events.append({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    events.append({
+        **base,
+        "choices": [],
+        "usage": {
+            "prompt_tokens": inp,
+            "completion_tokens": out,
+            "total_tokens": inp + out,
+            "prompt_tokens_details": {"cached_tokens": cached},
+        },
+    })
+    return [*(f"data: {json.dumps(evt)}\n\n".encode("utf-8") for evt in events), b"data: [DONE]\n\n"]
+
+
+def _format_responses_sse(
+    idx: int,
+    call_name: str | None,
+    call_args_json: str,
+    plain_text: str | None,
+    inp: int,
+    cached: int,
+    out: int,
+) -> list[bytes]:
+    resp_base = {
+        "id": f"resp_{idx}",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4.1-mini",
+        "status": "in_progress",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+    seq = 1
+
+    def _sse(event_type: str, **payload: Any) -> bytes:
+        nonlocal seq
+        body = {"type": event_type, "sequence_number": seq, **payload}
+        seq += 1
+        return f"event: {event_type}\ndata: {json.dumps(body)}\n\n".encode("utf-8")
+
+    chunks = [_sse("response.created", response=resp_base)]
+    if call_name is not None:
+        item = {
+            "id": f"fc_{idx}",
+            "type": "function_call",
+            "call_id": f"call_{idx}",
+            "name": call_name,
+            "arguments": "",
+            "status": "in_progress",
+        }
+        chunks.append(_sse("response.output_item.added", output_index=0, item=item))
+        chunks.append(_sse("response.function_call_arguments.delta", item_id=f"fc_{idx}", output_index=0, delta=call_args_json))
+        chunks.append(_sse("response.function_call_arguments.done", item_id=f"fc_{idx}", output_index=0, arguments=call_args_json))
+        chunks.append(_sse("response.output_item.done", output_index=0, item={**item, "arguments": call_args_json, "status": "completed"}))
+    else:
+        chunks.append(_sse("response.output_text.delta", item_id=f"msg_{idx}", output_index=0, content_index=0, delta=plain_text or ""))
+    chunks.append(
+        _sse(
+            "response.completed",
+            response={
+                **resp_base,
+                "status": "completed",
+                "usage": {
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "total_tokens": inp + out,
+                    "input_tokens_details": {"cached_tokens": cached},
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            },
+        )
+    )
+    return chunks
+
+
+@pytest.mark.parametrize("api_mode", ["chat_completions", "responses"])
+def test_live_spec_turn_meters_calls_tokens_and_enforces_limit_against_local_provider(
+    tmp_path: Path,
+    api_mode: str,
+) -> None:
+    """C20: whole live turns (live_spec only) match server request/token counts and stop at limit=1."""
+
+    replies = [
+        {"tool_call": ("file_read", {"path": "first.txt"}), "input_tokens": 900, "cached_tokens": 200, "output_tokens": 40},
+        {"tool_call": ("file_read", {"path": "second.txt"}), "input_tokens": 1000, "cached_tokens": 400, "output_tokens": 50},
+        {"answer": "FIRST=111, SECOND=222.", "input_tokens": 1100, "cached_tokens": 600, "output_tokens": 60},
+    ]
+    with _FakeLiveProvider(replies) as server:
+        layout = InstanceLayout.at(tmp_path / f"live_{api_mode}")
+        layout.ensure_directories()
+        (layout.agents_dir / "first.txt").write_text("FIRST=111\n", encoding="utf-8")
+        (layout.agents_dir / "second.txt").write_text("SECOND=222\n", encoding="utf-8")
+
+        spec = LiveModelSpec(
+            provider="litellm",
+            model_id="openai/gpt-4.1-mini",
+            litellm_api_base=server.base_url,
+            litellm_api_mode=api_mode,
+            request_timeout_seconds=10.0,
+        )
+        budget = CallBudget(max_model_calls=5)
+        result = run_agent_turn(
+            layout=layout,
+            agent_type="CodeWritingAgent",
+            live_spec=spec,
+            live_env={"LITELLM_API_KEY": "test-local-key"},
+            budget=budget,
+            prompt="Read first.txt and second.txt and report both values.",
+        )
+
+        assert result.outcome == OUTCOME_PASSED
+        assert "111" in result.answer_text and "222" in result.answer_text
+        assert server.request_count == 3
+        assert result.model_calls == server.request_count
+        assert result.input_tokens == server.sent_input_tokens == 3000
+        assert result.cached_tokens == server.sent_cached_tokens == 1200
+        assert result.output_tokens == server.sent_output_tokens == 150
+        assert [c.tool_name for c in result.tool_calls] == ["file_read", "file_read"]
+
+        # Verify saved JSON matches server request/token counts and never leaks the key.
+        saved_path = tmp_path / f"live_{api_mode}_report.json"
+        save_report(
+            _make_report(
+                [
+                    TaskAttemptResult(
+                        task_id="live_probe",
+                        task_version="1.0.0",
+                        agent_type="CodeWritingAgent",
+                        repeat_index=1,
+                        outcome=result.outcome,
+                        passed=True,
+                        input_tokens=result.input_tokens,
+                        cached_tokens=result.cached_tokens,
+                        output_tokens=result.output_tokens,
+                        model_calls=result.model_calls,
+                        tool_calls=len(result.tool_calls),
+                        repeated_identical_calls=result.repeated_identical_calls,
+                        seconds=result.seconds,
+                    )
+                ],
+                mode=MODE_LIVE,
+                repeats=1,
+                settings=spec.to_settings_snapshot(max_model_calls=5),
+            ),
+            saved_path,
+            extra_secrets=("test-local-key",),
+        )
+        assert "test-local-key" not in saved_path.read_text(encoding="utf-8")
+        reloaded = load_report(saved_path).attempts[0]
+        assert reloaded.model_calls == server.request_count
+        assert reloaded.input_tokens == server.sent_input_tokens
+        assert reloaded.cached_tokens == server.sent_cached_tokens
+        assert reloaded.output_tokens == server.sent_output_tokens
+
+    # Limit of 1 must leave the local server with exactly 1 request and stop with budget_exceeded.
+    with _FakeLiveProvider(replies) as server_limited:
+        layout_lim = InstanceLayout.at(tmp_path / f"live_limit_{api_mode}")
+        layout_lim.ensure_directories()
+        (layout_lim.agents_dir / "first.txt").write_text("FIRST=111\n", encoding="utf-8")
+        (layout_lim.agents_dir / "second.txt").write_text("SECOND=222\n", encoding="utf-8")
+
+        spec_lim = LiveModelSpec(
+            provider="litellm",
+            model_id="openai/gpt-4.1-mini",
+            litellm_api_base=server_limited.base_url,
+            litellm_api_mode=api_mode,
+            request_timeout_seconds=10.0,
+        )
+        budget_lim = CallBudget(max_model_calls=1)
+        limited = run_agent_turn(
+            layout=layout_lim,
+            agent_type="CodeWritingAgent",
+            live_spec=spec_lim,
+            live_env={"LITELLM_API_KEY": "test-local-key"},
+            budget=budget_lim,
+            prompt="Read first.txt and second.txt.",
+        )
+
+        assert limited.outcome == OUTCOME_BUDGET_EXCEEDED
+        assert budget_lim.exceeded is True
+        assert server_limited.request_count == 1
+        assert limited.model_calls == server_limited.request_count == 1
+        assert limited.input_tokens == server_limited.sent_input_tokens == 900
+        assert limited.output_tokens == server_limited.sent_output_tokens == 40
+
+
+def test_live_spec_turn_with_compaction_and_inspection_matches_server_counts(tmp_path: Path) -> None:
+    """C20 + Lead: live-only turn with cold compaction and inspect_with_subagent matches server counts."""
+
+    replies = [
+        # 1. Cold compaction on compactor's own live model.
+        {
+            "tool_call": ("StructuredConversationSynopsis", {"summary_markdown": "Compacted live context."}),
+            "input_tokens": 300,
+            "cached_tokens": 0,
+            "output_tokens": 30,
+        },
+        # 2. Main agent delegates to inspect_with_subagent.
+        {
+            "tool_call": (
+                "inspect_with_subagent",
+                {"question": "What is LIVE_TOKEN in facts.txt?", "target_hints": ["facts.txt"]},
+            ),
+            "input_tokens": 600,
+            "cached_tokens": 100,
+            "output_tokens": 40,
+        },
+        # 3. Inspection subagent reads facts.txt.
+        {
+            "tool_call": ("file_read", {"path": "facts.txt"}),
+            "input_tokens": 400,
+            "cached_tokens": 0,
+            "output_tokens": 20,
+        },
+        # 4. Inspection subagent answers in plain text.
+        {
+            "answer": "facts.txt contains LIVE_TOKEN=8842.",
+            "input_tokens": 450,
+            "cached_tokens": 150,
+            "output_tokens": 25,
+        },
+        # 5. Main agent produces final structured turn decision.
+        {
+            "answer": "LIVE_TOKEN is 8842.",
+            "input_tokens": 700,
+            "cached_tokens": 250,
+            "output_tokens": 35,
+        },
+    ]
+    with _FakeLiveProvider(replies) as server:
+        layout = InstanceLayout.at(tmp_path / "live_compaction_inspect")
+        layout.ensure_directories()
+        (layout.agents_dir / "facts.txt").write_text("LIVE_TOKEN=8842\n", encoding="utf-8")
+
+        spec = LiveModelSpec(
+            provider="litellm",
+            model_id="openai/gpt-4.1-mini",
+            litellm_api_base=server.base_url,
+            litellm_api_mode="responses",
+            request_timeout_seconds=10.0,
+        )
+
+        def _seed_compaction(agent: Any, _layout: InstanceLayout, _task_id: str) -> None:
+            synopsis = agent.stores.conversation_compactor._run_cold_compaction(
+                bounded_existing={},
+                prior_checkpoint=StructuredTopicCheckpoint(),
+                turns=[{"turn_index": 1, "task_id": "t0", "problem_text": "hello", "final_answer_text": "world"}],
+            )
+            assert synopsis.summary_markdown == "Compacted live context."
+
+        result = run_agent_turn(
+            layout=layout,
+            agent_type="CodeWritingAgent",
+            live_spec=spec,
+            live_env={"LITELLM_API_KEY": "test-local-key"},
+            budget=CallBudget(max_model_calls=6),
+            prompt="Inspect facts.txt using inspect_with_subagent and report LIVE_TOKEN.",
+            seed_agent=_seed_compaction,
+        )
+
+        assert result.outcome == OUTCOME_PASSED
+        assert "8842" in result.answer_text
+        assert server.request_count == 5
+        assert result.model_calls == server.request_count
+        assert result.input_tokens == server.sent_input_tokens == 2450
+        assert result.cached_tokens == server.sent_cached_tokens == 500
+        assert result.output_tokens == server.sent_output_tokens == 150
+
+
+def test_meter_model_does_not_double_count_stream_delegating_structured_output_and_preserves_cache_config() -> None:
+    """C20: Anthropic-style structured_output counts once; direct structured_output counts once; clone keeps cache_config."""
+
+    from strands.models.anthropic import AnthropicModel
+    from strands.models.litellm import LiteLLMModel
+    from strands.models.openai_responses import OpenAIResponsesModel
+
+    from scripts.evals.harness import UsageAccumulator, _meter_model, _structured_output_delegates_to_stream
+
+    assert _structured_output_delegates_to_stream(AnthropicModel) is True
+    assert _structured_output_delegates_to_stream(LiteLLMModel) is False
+    assert _structured_output_delegates_to_stream(OpenAIResponsesModel) is False
+
+    class _DelegatingModel:
+        def __init__(self) -> None:
+            self.config: dict[str, Any] = {"model_id": "claude-sonnet-4-5"}
+            self.seen_cache_configs: list[Any] = []
+
+        async def stream(self, *_args: Any, **_kwargs: Any):
+            self.seen_cache_configs.append(self.config.get("cache_config"))
+            yield {"metadata": {"usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}}}
+
+        async def structured_output(self, *_args: Any, **_kwargs: Any):
+            async for event in self.stream():
+                yield event
+
+    class _DirectStructuredModel:
+        def __init__(self) -> None:
+            self.config: dict[str, Any] = {"model_id": "gpt-4.1-mini"}
+
+        async def stream(self, *_args: Any, **_kwargs: Any):
+            yield {"metadata": {"usage": {"inputTokens": 50, "outputTokens": 10, "totalTokens": 60}}}
+
+        async def structured_output(self, *_args: Any, **_kwargs: Any):
+            yield {"metadata": {"usage": {"inputTokens": 200, "outputTokens": 30, "totalTokens": 230}}}
+
+    budget = CallBudget(max_model_calls=5)
+    usage = UsageAccumulator()
+    metered = _meter_model(_DelegatingModel(), budget=budget, usage=usage)
+    cloned = clone_model_with_cache_config(metered, {"strategy": "auto"})
+
+    direct_budget = CallBudget(max_model_calls=5)
+    direct_usage = UsageAccumulator()
+    direct_metered = _meter_model(_DirectStructuredModel(), budget=direct_budget, usage=direct_usage)
+    direct_cloned = clone_model_with_cache_config(direct_metered, {"strategy": "auto"})
+
+    async def _exercise() -> None:
+        async for _ in cloned.structured_output():
+            pass
+        async for _ in direct_cloned.structured_output():
+            pass
+
+    asyncio.run(_exercise())
+    assert budget.model_calls == 1
+    assert usage.input_tokens == 100
+    assert usage.output_tokens == 20
+    assert cloned.seen_cache_configs == [{"strategy": "auto"}]
+
+    assert direct_budget.model_calls == 1
+    assert direct_usage.input_tokens == 200
+    assert direct_usage.output_tokens == 30
+
+
+def test_live_mode_marks_zero_counted_calls_with_answer_as_error(tmp_path: Path) -> None:
+    """Lead guard: a live turn that returns an answer with 0 counted calls fails as an error."""
+
+    layout = InstanceLayout.at(tmp_path / "live_zero_calls")
+    layout.ensure_directories()
+    spec = LiveModelSpec(
+        provider="litellm",
+        model_id="openai/gpt-4.1-mini",
+        litellm_api_base="http://127.0.0.1:1/v1",
+        litellm_api_mode="chat_completions",
+    )
+
+    async def _fake_bypass_interaction(*_args: Any, **_kwargs: Any) -> str:
+        return "Unmetered answer."
+
+    with patch("custom_agents.strands_agent.UniversalAgent.process_llm_interaction", new=_fake_bypass_interaction):
+        result = run_agent_turn(
+            layout=layout,
+            agent_type="CodeWritingAgent",
+            live_spec=spec,
+            live_env={"LITELLM_API_KEY": "test-local-key"},
+            budget=CallBudget(max_model_calls=3),
+            prompt="Say hello.",
+        )
+
+    assert result.outcome == OUTCOME_ERROR
+    assert result.model_calls == 0
+    assert result.answer_text == ""
+    assert result.failure_reasons == ["live_turn_zero_model_calls"]
+
+
+def test_run_agent_turn_closes_database_file_handles_between_attempts(tmp_path: Path) -> None:
+    """C21: repeated attempts do not leave eval_tasks.db handles open."""
+
+    proc_fd = Path("/proc/self/fd")
+    if not proc_fd.is_dir():
+        pytest.skip("/proc/self/fd unavailable on this platform")
+
+    def _open_eval_db_fds() -> list[str]:
+        found: list[str] = []
+        for entry in proc_fd.iterdir():
+            try:
+                target = os.readlink(entry)
+            except OSError:
+                continue
+            if "eval_tasks.db" in target:
+                found.append(target)
+        return found
+
+    for idx in range(3):
+        result = run_agent_turn(
+            layout=InstanceLayout.at(tmp_path / f"fd_attempt_{idx}"),
+            agent_type="CodeWritingAgent",
+            model=ScriptedEvalModel([ScriptedReply(answer=f"ok-{idx}")]),
+            budget=CallBudget(max_model_calls=2),
+            prompt=f"Say ok-{idx}.",
+        )
+        assert result.outcome == OUTCOME_PASSED
+
+    assert _open_eval_db_fds() == []
+
+
+def test_run_agent_turn_wires_ports_in_fresh_subprocess(tmp_path: Path) -> None:
+    """C22: run_agent_turn works from a clean process without pre-wired ports."""
+
+    repo_root = Path(__file__).resolve().parents[1]
+    script = (
+        "from pathlib import Path\n"
+        "from ua_kernel.instance_layout import InstanceLayout\n"
+        "from scripts.evals.harness import CallBudget, ScriptedEvalModel, ScriptedReply, run_agent_turn\n"
+        f"layout = InstanceLayout.at(Path({str(tmp_path / 'sub_inst')!r}))\n"
+        "res = run_agent_turn(\n"
+        "    layout=layout,\n"
+        "    agent_type='CodeWritingAgent',\n"
+        "    model=ScriptedEvalModel([ScriptedReply(answer='subprocess-ok')]),\n"
+        "    budget=CallBudget(max_model_calls=2),\n"
+        "    prompt='Say subprocess-ok.',\n"
+        ")\n"
+        "assert res.outcome == 'passed', res\n"
+        "assert 'subprocess-ok' in res.answer_text, res.answer_text\n"
+        "print('SUBPROCESS_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "SUBPROCESS_OK" in proc.stdout

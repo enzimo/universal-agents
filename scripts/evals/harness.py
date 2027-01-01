@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-import functools
+import inspect
 import json
 import logging
 import os
@@ -138,6 +138,18 @@ def _is_anthropic_model(model: Any) -> bool:
     return "anthropic" in type(model).__name__.lower()
 
 
+def _structured_output_delegates_to_stream(model_cls: type) -> bool:
+    """Return True when ``model_cls.structured_output`` calls ``self.stream`` internally (e.g. Anthropic, Bedrock)."""
+
+    method = getattr(model_cls, "structured_output", None)
+    if not callable(method):
+        return False
+    try:
+        return "self.stream(" in inspect.getsource(method)
+    except (OSError, TypeError):
+        return False
+
+
 def _meter_model(
     model: Any,
     *,
@@ -145,34 +157,62 @@ def _meter_model(
     usage: UsageAccumulator,
     is_anthropic: bool | None = None,
 ) -> Any:
-    """Wrap ``model.stream`` (and ``structured_output``) once on a freshly created/cloned model."""
+    """Install attempt-wide metering underneath UA's key-binding and stream-watchdog wrappers.
+
+    Attaches a per-instance subclass of the model's class so every later
+    ``clone_model_with_cache_config`` copy keeps the meter, runs against the
+    cloned instance's own ``config`` (including updated ``cache_config``), and
+    reinstalls UA's key and watchdog wrappers above the meter.
+    """
+
+    from custom_agents.prompt_caching import clone_model_with_cache_config
 
     anthropic_style = _is_anthropic_model(model) if is_anthropic is None else is_anthropic
+    base_cls = getattr(type(model), "_eval_metered_base", type(model))
 
-    def _wrap_async_gen(original: Callable[..., AsyncGenerator[Any, None]]) -> Callable[..., AsyncGenerator[Any, None]]:
-        @functools.wraps(original)
-        async def metered(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
-            budget.consume_one()
-            try:
-                async for event in original(*args, **kwargs):
-                    if isinstance(event, Mapping):
-                        meta = event.get("metadata")
-                        if isinstance(meta, Mapping) and isinstance(meta.get("usage"), Mapping):
-                            usage.add_usage(meta["usage"], is_anthropic=anthropic_style)
-                    yield event
-            except Exception as exc:
-                usage.failed_calls += 1
-                usage.last_error = exc
-                raise
-            else:
-                usage.last_error = None  # Clear once a later call succeeds (agent recovered).
+    async def _run_metered(
+        call: Callable[..., AsyncGenerator[Any, None]],
+        *args: Any,
+        **kwargs: Any,
+    ) -> AsyncGenerator[Any, None]:
+        budget.consume_one()
+        try:
+            async for event in call(*args, **kwargs):
+                if isinstance(event, Mapping):
+                    meta = event.get("metadata")
+                    if isinstance(meta, Mapping) and isinstance(meta.get("usage"), Mapping):
+                        usage.add_usage(meta["usage"], is_anthropic=anthropic_style)
+                yield event
+        except Exception as exc:
+            usage.failed_calls += 1
+            usage.last_error = exc
+            raise
+        else:
+            usage.last_error = None  # Clear once a later call succeeds (agent recovered).
 
-        return metered
+    class _MeteredModel(base_cls):  # type: ignore[valid-type, misc]
+        __slots__ = ()
+        _eval_metered_base = base_cls
 
-    model.stream = _wrap_async_gen(model.stream)
-    if callable(getattr(model, "structured_output", None)):
-        model.structured_output = _wrap_async_gen(model.structured_output)
-    return model
+        async def stream(self, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+            async for event in _run_metered(super().stream, *args, **kwargs):
+                yield event
+
+    if callable(getattr(base_cls, "structured_output", None)) and not _structured_output_delegates_to_stream(base_cls):
+
+        async def _metered_structured_output(self: Any, *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+            async for event in _run_metered(super(_MeteredModel, self).structured_output, *args, **kwargs):
+                yield event
+
+        _MeteredModel.structured_output = _metered_structured_output  # type: ignore[attr-defined]
+
+    _MeteredModel.__name__ = f"Metered{base_cls.__name__}"
+    _MeteredModel.__qualname__ = _MeteredModel.__name__
+
+    model.__class__ = _MeteredModel
+    config = getattr(model, "config", None)
+    cache_config = config.get("cache_config") if isinstance(config, Mapping) else None
+    return clone_model_with_cache_config(model, cache_config)
 
 
 @dataclass(frozen=True)
@@ -711,11 +751,14 @@ def run_agent_turn(
     layout.ensure_directories()
 
     async def _run() -> TurnExecutionOutcome:
-        from custom_agents.strands_team import AGENT_TYPE_MAP, create_strands_agent
-        from custom_tools.runtime_context import set_agent_ref, task_work
         from runtime_wiring import wire_agent_ports
 
         wire_agent_ports()
+        from custom_agents.strands_team import AGENT_TYPE_MAP, create_strands_agent
+        from custom_tools.runtime_context import set_agent_ref, task_work
+        from storage.sqlite_connection import close_held_open_databases
+
+        is_live = model is None and live_spec is not None
         usage, calls_before = UsageAccumulator(), budget.model_calls
         config = _build_eval_agent_config(
             base_config=AGENT_TYPE_MAP[agent_type], layout=layout, agent_type=agent_type,
@@ -759,6 +802,7 @@ def run_agent_turn(
                 finally:
                     set_agent_ref(None)
 
+            model_calls = budget.model_calls - calls_before
             if budget.exceeded:
                 outcome, answer_text, failure_reasons = OUTCOME_BUDGET_EXCEEDED, "", ["model_call_budget_exceeded"]
             elif usage.last_error is not None:
@@ -766,14 +810,19 @@ def run_agent_turn(
                 failure_reasons = [format_exception_failure_reason(usage.last_error, label="model_error")]
             else:
                 answer_text = _extract_answer_text(response, sent_messages)
-                outcome = OUTCOME_PASSED if answer_text else OUTCOME_FAILED
-                failure_reasons = [] if answer_text else ["empty_answer"]
+                if is_live and answer_text and model_calls == 0:
+                    outcome, answer_text, failure_reasons = OUTCOME_ERROR, "", ["live_turn_zero_model_calls"]
+                else:
+                    outcome = OUTCOME_PASSED if answer_text else OUTCOME_FAILED
+                    failure_reasons = [] if answer_text else ["empty_answer"]
         except Exception as exc:  # noqa: BLE001 - harness records exception class only
             if budget.exceeded or isinstance(exc, EvalBudgetExceededError):
                 outcome, answer_text, failure_reasons = OUTCOME_BUDGET_EXCEEDED, "", ["model_call_budget_exceeded"]
             else:
                 outcome, answer_text = OUTCOME_ERROR, ""
                 failure_reasons = [format_exception_failure_reason(usage.last_error or exc, label="model_error")]
+        finally:
+            close_held_open_databases()
 
         return TurnExecutionOutcome(
             outcome=outcome, answer_text=answer_text, failure_reasons=failure_reasons,
