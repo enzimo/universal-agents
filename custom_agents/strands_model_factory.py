@@ -8,6 +8,7 @@ import re
 from typing import Any, Mapping, Optional
 from urllib.parse import urlparse
 
+from custom_agents.context_images import install_media_token_counting
 from custom_agents.model_keys import (
     NO_KEY_PLACEHOLDER,
     CallKeyedClientArgs,
@@ -145,12 +146,14 @@ def build_strands_model(config: StrandsModelFactoryConfig) -> Any:
     stay open without producing output (see ``model_stream_watchdog``).
     """
 
-    return guard_model_stream(
-        _build_provider_model(config),
-        ModelStreamLimits(
-            idle_timeout_seconds=float(config.stream_idle_timeout_seconds),
-            call_timeout_seconds=float(config.model_call_timeout_seconds),
-        ),
+    return install_media_token_counting(
+        guard_model_stream(
+            _build_provider_model(config),
+            ModelStreamLimits(
+                idle_timeout_seconds=float(config.stream_idle_timeout_seconds),
+                call_timeout_seconds=float(config.model_call_timeout_seconds),
+            ),
+        )
     )
 
 

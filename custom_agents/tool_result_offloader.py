@@ -456,14 +456,17 @@ class TaskAwareToolResultOffloader:
         if isinstance(content, list) and content and len(replaced_indices) == len(content):
             return
 
-        result_text = _safe_json_dumps(event.result)
-        result_tokens = self._estimate_tool_result_tokens(event)
+        non_media_result, media_blocks = _split_media_blocks(event.result)
+        if non_media_result is None:
+            return
+        result_tokens = self._estimate_tool_result_tokens(event, result_override=non_media_result)
         if result_tokens <= per_call_limit:
             return
 
+        result_text = _safe_json_dumps(non_media_result)
         try:
             stored = self.storage.store_result(
-                result=event.result,
+                result=non_media_result,
                 event=event,
                 tool_name=tool_name,
                 result_tokens=result_tokens,
@@ -483,6 +486,7 @@ class TaskAwareToolResultOffloader:
 
         payload = self._replacement_payload(
             event=event,
+            result=non_media_result,
             tool_name=tool_name,
             result_tokens=result_tokens,
             result_text=result_text,
@@ -502,7 +506,7 @@ class TaskAwareToolResultOffloader:
             "artifact_path": stored.get("artifact_manifest_path"),
             "artifact_manifest_path": stored.get("artifact_manifest_path"),
             "artifact_dir": stored.get("artifact_dir"),
-            "original_result_preview": _compact_preview(event.result, max_chars=1200),
+            "original_result_preview": _compact_preview(non_media_result, max_chars=1200),
         }
         request_state.setdefault(self._EVENTS_KEY, []).append(event_details)
         self.logger.warning(
@@ -516,10 +520,11 @@ class TaskAwareToolResultOffloader:
 
         serialized_replacement = json.dumps(payload, indent=2, sort_keys=True)
         self._record_produced_replacement(tool_use_id_key, serialized_replacement)
+        replacement_content: list[Any] = [{"text": serialized_replacement}, *media_blocks]
         event.result = {
             "toolUseId": tool_use_id,
             "status": replacement_status,
-            "content": [{"text": serialized_replacement}],
+            "content": replacement_content,
         }
 
     def _apply_ingestion_hygiene(
@@ -697,27 +702,35 @@ class TaskAwareToolResultOffloader:
         )
         return "error"
 
-    def _estimate_tool_result_tokens(self, event: AfterToolCallEvent) -> int:
+    def _estimate_tool_result_tokens(
+        self,
+        event: AfterToolCallEvent,
+        *,
+        result_override: Any = None,
+    ) -> int:
         model = getattr(getattr(event, "agent", None), "model", None) or self.model
-        return count_message_tokens(model, [{"role": "user", "content": [{"toolResult": event.result}]}])
+        target_result = event.result if result_override is None else result_override
+        return count_message_tokens(model, [{"role": "user", "content": [{"toolResult": target_result}]}])
 
     def _replacement_payload(
         self,
         *,
         event: AfterToolCallEvent,
+        result: Any = None,
         tool_name: str,
         result_tokens: int,
         result_text: str,
         per_call_limit: int,
         stored: Dict[str, Any],
     ) -> Dict[str, Any]:
+        target_result = event.result if result is None else result
         identity = stored.get("identity") if isinstance(stored.get("identity"), dict) else {}
         payload: Dict[str, Any] = {
             "offloaded_tool_result": True,
             "status": "offloaded",
             "message": f"This tool result was larger than the per-call limit. {SAVED_RESULT_MESSAGE}",
             "tool_name": tool_name,
-            "tool_use_id": event.tool_use.get("toolUseId") or self._result_value(event.result, "toolUseId"),
+            "tool_use_id": event.tool_use.get("toolUseId") or self._result_value(target_result, "toolUseId"),
             "task_id": identity.get("task_id"),
             "conversation_id": identity.get("conversation_id"),
             "artifact_manifest_path": stored.get("artifact_manifest_path"),
@@ -727,7 +740,7 @@ class TaskAwareToolResultOffloader:
             "max_tool_result_tokens_per_call": per_call_limit,
             "preview_tokens": self.config.preview_tokens,
             "preview": truncate_to_token_budget(
-                self._preview_source(event.result),
+                self._preview_source(target_result),
                 max_tokens=max(0, int(self.config.preview_tokens)),
                 estimate=lambda text: count_message_tokens(
                     getattr(getattr(event, "agent", None), "model", None) or self.model,
@@ -749,7 +762,7 @@ class TaskAwareToolResultOffloader:
                 "Rerun the prior tool with narrower parameters when possible.",
             ],
         }
-        outline_info = self._result_json_outline(event.result)
+        outline_info = self._result_json_outline(target_result)
         if outline_info is not None:
             block_index, outline, outline_truncated = outline_info
             payload["json_outline"] = outline
@@ -814,9 +827,12 @@ class TaskAwareToolResultOffloader:
         content = result.get("content")
         if not isinstance(content, list) or not content:
             return False
+        non_media = [block for block in content if not _is_media_block(block)]
+        if not non_media:
+            return False
         return all(
             self._is_produced_replacement_block(block, tool_use_id=tool_use_id)
-            for block in content
+            for block in non_media
         )
 
     @staticmethod
@@ -864,6 +880,26 @@ def _compact_preview(value: Any, *, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
     return text[:max_chars] + f"...<truncated {len(text) - max_chars} chars>"
+
+
+def _is_media_block(block: Any) -> bool:
+    return isinstance(block, dict) and ("image" in block or "document" in block)
+
+
+def _split_media_blocks(result: Any) -> tuple[Any, list[Any]]:
+    """Separate media blocks from a tool result so the per-call cap counts only non-media content."""
+    if not isinstance(result, dict):
+        return result, []
+    content = result.get("content")
+    if not isinstance(content, list):
+        return result, []
+    media_blocks = [block for block in content if _is_media_block(block)]
+    if not media_blocks:
+        return result, []
+    non_media_blocks = [block for block in content if not _is_media_block(block)]
+    if not non_media_blocks:
+        return None, media_blocks
+    return {**result, "content": non_media_blocks}, media_blocks
 
 
 def _bytes_from_source(source: Any) -> bytes:
