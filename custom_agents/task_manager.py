@@ -2409,7 +2409,7 @@ class TaskManager(
                     updated_subtask_info.task, "answer", None
                 ):
                     checks = completion_checks_text(
-                        updated_subtask_info.task, prefix=" Completion checks: "
+                        updated_subtask_info.task, prefix=" Completion checks: ", failed_first=True
                     )
                     self.append_history_entry(
                         parent_task_id,

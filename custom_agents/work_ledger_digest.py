@@ -272,12 +272,6 @@ def _format_label_line(
     target = subtask_target_agent_type(label_row.metadata)
     if target:
         meta_bits.append(f"target={target}")
-    if label_row.label_kind == LABEL_KIND_SUBTASK and label_row.state in {"resolved", "failed", "cancelled"}:
-        from custom_agents.completion_checks_runtime import format_ledger_label_completion_checks
-
-        checks_text = format_ledger_label_completion_checks(label_row)
-        if checks_text:
-            meta_bits.append(f"checks: {checks_text}")
     summary = _sanitize_inline(label_row.summary, max_len=100)
     desc = f": {summary}" if summary else ""
     return f"- {prefix}{label_row.label} [{', '.join(meta_bits)}]{desc}"

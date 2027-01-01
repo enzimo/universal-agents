@@ -85,7 +85,7 @@
       "$ref": "../common.schema.json#/$defs/worker_handoff_packet"
     },
     "completion_checks": {
-      "description": "Optional bounded list of completion checks evaluated by trusted worker code; forbidden on person_request.",
+      "description": "Optional bounded list of completion checks evaluated by trusted worker code; allowed only on origin 'delegation' and not combined with forward_result_to_person.",
       "type": "array",
       "items": {
         "$ref": "../common.schema.json#/$defs/completion_check"

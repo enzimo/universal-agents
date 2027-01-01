@@ -45,7 +45,7 @@
       "maxItems": 6
     },
     "completion_checks": {
-      "description": "Trusted completion check outcomes evaluated on the worker side; absent when no checks were evaluated or from an older minor version.",
+      "description": "Trusted completion check outcomes evaluated on the worker side for completed or partial outcomes; forbidden on other states, and absent when no checks were evaluated or from an older minor version.",
       "type": "array",
       "items": {
         "$ref": "../common.schema.json#/$defs/completion_check_outcome"

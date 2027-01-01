@@ -68,11 +68,20 @@ def bubble_partial_subtask_history(
         FAILED_CHECKS_MISSING_PREFIX,
         completion_checks_text,
     )
+    from custom_messages.contracts.completion_checks_v1 import OUTCOME_FAILED
 
     checks_suffix = completion_checks_text(
-        updated_subtask_info.task, prefix=" Completion checks: "
+        updated_subtask_info.task, prefix=" Completion checks: ", failed_first=True
     )
-    shown = [m for m in missing_items if not m.startswith(FAILED_CHECKS_MISSING_PREFIX)] if checks_suffix else missing_items
+    has_failed_outcome = any(
+        o.outcome == OUTCOME_FAILED
+        for o in (updated_subtask_info.task.completion_check_outcomes or ())
+    )
+    shown = (
+        [m for m in missing_items if not m.startswith(FAILED_CHECKS_MISSING_PREFIX)]
+        if has_failed_outcome
+        else missing_items
+    )
     missing_suffix = f" Missing: {'; '.join(shown)}" if shown else ""
     manager.append_history_entry(
         parent_task_id,

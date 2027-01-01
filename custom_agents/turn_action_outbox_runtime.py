@@ -1833,10 +1833,6 @@ async def _execute_turn_action_record(
                     label_meta["deadline_rule"] = delegated_deadline_rule
                 if delegated_expected_offline_until is not None:
                     label_meta["expected_offline_until"] = delegated_expected_offline_until
-                if content.completion_checks:
-                    label_meta["completion_checks"] = [
-                        {"id": check.id, "kind": check.kind} for check in content.completion_checks
-                    ]
                 await self.task_manager.operations_runtime.run(
                     partial(
                         allocate_action_label_idempotent,
@@ -2032,7 +2028,9 @@ async def _execute_turn_action_record(
                             evaluate_fn=evaluate_completion_checks,
                         )
                         if drop_ended:
-                            return content
+                            return NoOpMessage(
+                                info_message="Task response dropped because the task ended while completion checks ran."
+                            )
                         comms_message.msg_content = content
                     if await SUBTASK_WATCHDOG_RUNTIME_PORT.require().prepare_local_task_finalization_before_dispatch(
                         self,

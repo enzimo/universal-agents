@@ -3324,9 +3324,15 @@ async def _handle_task_response(
 
     from custom_agents.completion_checks_runtime import compare_completion_check_outcomes
 
-    check_outcomes = compare_completion_check_outcomes(
-        [(c.id, c.kind) for c in subtask_info.task.completion_checks or ()],
-        sub_task_response.completion_check_outcomes or (),
+    forwarded = isinstance(raw_answer, TaskAnswer) and bool(raw_answer.forwarded_from_task_id)
+    allow_reported = next_state in {ProgressState.COMPLETED, ProgressState.PARTIAL} and not forwarded
+    check_outcomes = (
+        compare_completion_check_outcomes(
+            [(c.id, c.kind) for c in subtask_info.task.completion_checks],
+            sub_task_response.completion_check_outcomes or () if allow_reported else (),
+        )
+        if is_subtask_terminal_state(next_state) and subtask_info.task.completion_checks
+        else None
     )
 
     # Commit answer, history/plan, parent taint, and terminal state inside ONE serialized

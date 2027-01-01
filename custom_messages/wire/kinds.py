@@ -9,7 +9,7 @@ PROTOCOL = '1.9'
 # The digest of the contract these files were generated from: informational for released
 # labels, and compared with a peer's while the label ends in -pre (README, "Versions").
 # Generated files are not contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '23da23f02b1e5cac000e0d02928ddbb62d50a24a560b0bf127e742c5cca107ee'
+CONTRACT_SHA256 = 'b826f8de67fcf1f3efd0fa546316f394d56eee64fd6ae6eef179994b5e836151'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -3978,7 +3978,7 @@ KINDS: dict[str, KindSpec] = {
         authority='none',
         authority_by_target={},
         authority_binding=(),
-        body_rules=({'unique': '/body/coordination', 'by': 'event'}, {'unique': '/body/completion_checks', 'by': 'id'}),
+        body_rules=({'unique': '/body/coordination', 'by': 'event'}, {'unique': '/body/completion_checks', 'by': 'id'}, {'forbids': '/body/completion_checks', 'when': [{'at': '/body/outcome/state', 'is': 'failed'}]}, {'forbids': '/body/completion_checks', 'when': [{'at': '/body/outcome/state', 'is': 'cancelled'}]}, {'forbids': '/body/completion_checks', 'when': [{'at': '/body/outcome/state', 'is': 'paused'}]}, {'forbids': '/body/completion_checks', 'when': [{'at': '/body/outcome/state', 'is': 'yielded'}]}, {'forbids': '/body/completion_checks', 'when': [{'at': '/body/outcome/state', 'is': 'rejected'}]}),
         execution_slot=True,
         accepted_while_paused=False,
         priority='high',

@@ -980,10 +980,13 @@ async def test_worker_checks_send_partial_once_reuse_saved_replay_handle_tool_li
     )
     from custom_agents.completion_checks_evaluator import evaluate_completion_checks
     from custom_agents.structured_llm_messages import StructuredAgentTurnDecision, TaskResponseAction
+    from custom_agents.strands_agent import _TURN_ACTION_ADAPTER
     from custom_agents.turn_action_outbox_runtime import (
-        _execute_turn_action_record,
+        _execute_turn_action_with_recovery,
         _execute_turn_decision_outbox,
+        reconstruct_retry_incoming_context,
     )
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
     from custom_messages.contracts.routing_v1 import GatewayContext
     from custom_messages.contracts.task_v1 import TaskQuery
     from custom_messages.enums import RequesterType, TaskQueryReason
@@ -1086,11 +1089,16 @@ async def test_worker_checks_send_partial_once_reuse_saved_replay_handle_tool_li
             _raise_if_stop_requested=lambda _tid: None,
             notify_context_after_turn=_none_async,
             _complete_task_and_schedule_aar_review=_none_async,
+            should_exit=threading.Event(),
+            pending_work=SimpleNamespace(timers=set(), wake_event=asyncio.Event()),
+            _turn_action_outbox_int=lambda _k, default: default,
+            _turn_action_outbox_float=lambda _k, default: default,
             logger=SimpleNamespace(
                 info=lambda *a, **k: None,
                 warning=lambda *a, **k: None,
                 error=lambda *a, **k: None,
                 debug=lambda *a, **k: None,
+                exception=lambda *a, **k: None,
             ),
         )
 
@@ -1114,8 +1122,10 @@ async def test_worker_checks_send_partial_once_reuse_saved_replay_handle_tool_li
     ]
 
     try:
-        # 1. Failed check + crash/retry before publish: evaluates ONCE off the event loop, saves outcomes on
-        # the outbox record, and on restart replay reuses the saved outcomes even if the file is fixed later!
+        # 1. Failed check + crash/retry before publish through real outbox recovery: evaluates ONCE off the
+        # event loop, saves outcomes on the outbox record, schedules recovery, and on restart replays through
+        # _TURN_ACTION_ADAPTER + reconstruct_retry_incoming_context + _execute_turn_action_with_recovery
+        # without re-evaluating even after the file is fixed on disk.
         t_replay = Task(
             task_id="sub_replay_1",
             parent_task_id="root_1",
@@ -1125,28 +1135,24 @@ async def test_worker_checks_send_partial_once_reuse_saved_replay_handle_tool_li
         )
         tm.add_task(t_replay, req_hdr, req_meta, owner_person_id="alice")
         tm.update_main_task_state("sub_replay_1", ProgressState.IN_PROGRESS, "2026-10-22T04:30:00Z")
-        batch = tm.runtime_operations_coordinator.create_turn_action_batch(
-            "sub_replay_1", [{"action_type": "task_response", "payload": {}}]
-        )
-        assert batch is not None
-        replay_records = tm.runtime_operations_coordinator.list_turn_action_records(batch.batch_id)
-        assert len(replay_records) == 1
-        replay_action_id = replay_records[0].action_id
-        act_replay = TaskResponseAction(
-            task=StructuredTaskPayload(
-                task_id="sub_replay_1",
-                parent_task_id="root_1",
-                task_type=MessageMetaType.RESPONSE,
-                answer="All done!",
-            )
+        decision_replay = StructuredAgentTurnDecision(
+            actions=[
+                TaskResponseAction(
+                    task=StructuredTaskPayload(
+                        task_id="sub_replay_1",
+                        parent_task_id="root_1",
+                        task_type=MessageMetaType.RESPONSE,
+                        answer="All done!",
+                    )
+                )
+            ]
         )
         fail_next_publish["flag"] = True
-        with pytest.raises(ConnectionError, match="transient publish failure"):
+        with pytest.raises(TurnActionRecoveryScheduled):
             with task_work("sub_replay_1"):
-                await _execute_turn_action_record(
+                await _execute_turn_decision_outbox(
                     worker,
-                    record_id=replay_action_id,
-                    action=act_replay,
+                    decision=decision_replay,
                     incoming_content=t_replay,
                     incoming_header=req_hdr,
                     incoming_meta=req_meta,
@@ -1155,23 +1161,35 @@ async def test_worker_checks_send_partial_once_reuse_saved_replay_handle_tool_li
         assert eval_calls[0][1] != main_thread
         assert sent_envelopes == []
 
-        # Now create metrics.json on disk and restart the worker from SQLite before replaying the same action.
+        # Create metrics.json on disk and restart the worker from SQLite before replaying via real recovery.
         (alice_dir / "reports" / "metrics.json").write_text('{"total": 99}', encoding="utf-8")
         restarted_tm = TaskManager(db_path=db_path)
         restarted_tm.set_owner_identity("worker_1", "Worker", "team-files", "CodeWritingAgent")
         restarted_tm.runtime_snapshot_coordinator.restore_runtime_state()
         restarted_worker = _make_worker(restarted_tm)
         set_agent_ref(restarted_worker)
-        with task_work("sub_replay_1"):
-            out_replay = await _execute_turn_action_record(
+        restored_recs = list(restarted_tm.execution_state.turn_action_outbox.values())
+        assert len(restored_recs) == 1
+        rec_replay = restored_recs[0]
+        assert rec_replay.status == "retry_scheduled"
+        assert "completion_check_outcomes" in (rec_replay.side_effects or {})
+        restored_source = restarted_tm.get_task_info(rec_replay.source_task_id)
+        assert restored_source is not None and restored_source.task.completion_checks == checks
+        rehydrated_act = _TURN_ACTION_ADAPTER.validate_python(dict(rec_replay.payload_json["action"]))
+        retry_content, retry_hdr, retry_meta = await reconstruct_retry_incoming_context(
+            restarted_worker, rec_replay, restored_source
+        )
+        with task_work(rec_replay.source_task_id):
+            out_replay = await _execute_turn_action_with_recovery(
                 restarted_worker,
-                record_id=replay_action_id,
-                action=act_replay,
-                incoming_content=t_replay,
-                incoming_header=req_hdr,
-                incoming_meta=req_meta,
+                batch_id=rec_replay.batch_id,
+                record_id=rec_replay.action_id,
+                action=rehydrated_act,
+                incoming_content=retry_content,
+                incoming_header=retry_hdr,
+                incoming_meta=retry_meta,
             )
-        # Evaluator was NOT called a second time; saved failed outcome was sent once as PARTIAL!
+        # Evaluator was NOT called a second time; saved failed outcome was sent once as PARTIAL.
         assert len(eval_calls) == 1
         assert len(sent_envelopes) == 1
         sent_partial = sent_envelopes[0].msg_content
@@ -1396,20 +1414,23 @@ async def test_worker_checks_send_partial_once_reuse_saved_replay_handle_tool_li
 
 
 @pytest.mark.asyncio
-async def test_lead_comparison_digest_history_summary_and_passed_on_result(
+async def test_lead_comparison_history_summary_ledger_isolation_and_passed_on_result(
     tmp_path, monkeypatch
 ) -> None:
-    """Lead compares outcomes against its requested list, renders one shared summary/history line and compact digest ids, and preserves partial on forward_subtask."""
+    """Lead compares outcomes once on arrival, keeps failed checks first in history, derives not_checked for local failures, leaves paused empty, keeps WorkLedger clean, and preserves partial on forward_subtask."""
     from custom_agents.completion_checks_runtime import (
         compare_completion_check_outcomes,
         completion_checks_text,
     )
+    from custom_agents.subtask_watchdog_runtime import fail_subtask_and_reconcile_parent
     from custom_agents.task_message_runtime import _handle_task_response
     from custom_agents.work_ledger import LABEL_KIND_SUBTASK, WorkLedger
-    from custom_agents.work_ledger_digest import _format_label_line
+    from custom_agents.work_ledger_digest import build_work_ledger_digest
     from custom_agents.work_ledger_effects import LedgerEffectContext, _handle_delegated_resolved
     from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+    from custom_messages.contracts.task_v1 import TaskAnswer
     from storage.work_ledger_sql import WorkLedgerChanges, WorkLedgerLabelAllocation, WorkLedgerTaskUpsert
+    from storage.work_ledger_types import LedgerVisibilityScope
 
     expected = [
         FileNonemptyCheckV1(id="report", path="reports/summary.md"),
@@ -1417,7 +1438,7 @@ async def test_lead_comparison_digest_history_summary_and_passed_on_result(
     ]
     expected_keys = [(c.id, c.kind) for c in expected]
 
-    # 1. Comparison: keeps matches, drops unrequested ids, turns wrong kind and missing (older worker or failed task) into not_checked.
+    # 1. Comparison: keeps matches, drops unrequested ids, turns wrong kind and missing into not_checked.
     compared = compare_completion_check_outcomes(
         expected_keys,
         [
@@ -1431,14 +1452,12 @@ async def test_lead_comparison_digest_history_summary_and_passed_on_result(
     assert compared[1].outcome == OUTCOME_NOT_CHECKED
     assert compared[1].reason == "No outcome came with the result."
 
-    # Older worker or worker reporting a failure sends no outcomes -> every check is not_checked with neutral reason.
     compared_missing = compare_completion_check_outcomes(expected_keys, ())
     assert all(
         o.outcome == OUTCOME_NOT_CHECKED and o.reason == "No outcome came with the result."
         for o in compared_missing
     )
 
-    # Passed wording states only what code verified (never 'the work is right').
     passed_text = completion_checks_text(
         SimpleNamespace(
             completion_check_outcomes=[
@@ -1451,8 +1470,8 @@ async def test_lead_comparison_digest_history_summary_and_passed_on_result(
     assert "the file is valid JSON" in passed_text
     assert "work is right" not in passed_text.lower()
 
-    # 2. Lead _handle_task_response compares outcomes, drops unrequested ids, renders shared text in summary
-    # and history without duplicating failed-check text under Missing, and omits unused details['completion_checks'].
+    # 2. Lead _handle_task_response compares outcomes, renders shared text in summary and history,
+    # ignores passed claims from failed/cancelled/forwarded results, and leaves paused subtasks empty.
     lead_tm = TaskManager(db_path=str(tmp_path / "lead.db"))
     lead_tm.set_owner_identity("lead_1", "TeamArchitect", "team", "TeamArchitect")
     lead_hdr = MessageHeader(from_agent_id="gateway", to_routing_path="lead_1", agent_signature="")
@@ -1461,16 +1480,24 @@ async def test_lead_comparison_digest_history_summary_and_passed_on_result(
     lead_tm.add_task(parent, lead_hdr, lead_meta, owner_person_id="alice")
     lead_tm.update_main_task_state("root_1", ProgressState.WAITING, "2026-10-22T04:30:00Z")
 
-    sub = Task(
-        task_id="sub_1",
-        parent_task_id="root_1",
-        task_type=MessageMetaType.REQUEST,
-        problem_statement="Write summary and metrics.",
-        completion_checks=expected,
-    )
     sub_hdr = MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature="")
     sub_meta = MessageMeta(from_agent_name="TeamArchitect", to_agent_name="worker_1")
-    lead_tm.add_subtask("root_1", sub, sub_hdr, sub_meta)
+
+    def _add_sub(sid: str, chks: list[Any]) -> None:
+        lead_tm.add_subtask(
+            "root_1",
+            Task(task_id=sid, parent_task_id="root_1", task_type=MessageMetaType.REQUEST, problem_statement="Work.", completion_checks=chks),
+            sub_hdr,
+            sub_meta,
+        )
+
+    _add_sub("sub_1", expected)
+    _add_sub("sub_ok", expected)
+    _add_sub("sub_fail_claim", expected)
+    _add_sub("sub_fwd_claim", expected)
+    _add_sub("sub_paused", expected)
+    _add_sub("sub_local_fail", expected)
+    _add_sub("sub_local_cancel", expected)
 
     resumed_parents: list[str] = []
 
@@ -1489,53 +1516,214 @@ async def test_lead_comparison_digest_history_summary_and_passed_on_result(
         protocol1=SimpleNamespace(work_bridge=None),
         get_runtime_coordinator=lambda: SimpleNamespace(
             defer_envelope_if_blocked=lambda **kw: False,
+            defer_subtask_failure_if_blocked=lambda **kw: False,
             replay_event_id=None,
         ),
+        _recoverable_trigger_from_task_history=lambda _t: None,
+        _runtime_budget_trigger_enabled=lambda _tr: True,
+        _runtime_budget_policy_mode=lambda: "user_guided",
+        _max_user_guided_pauses_per_task=lambda: 3,
+        resolved_max_tool_calls_per_task=lambda: 10,
+        _friendly_budget_reason=lambda **_kw: "Paused",
+        _send_runtime_pause_query=lambda **_kw: asyncio.sleep(0),
         resume_parent_task_if_ready=_resume,
-        logger=SimpleNamespace(
-            info=lambda *a, **k: None,
-            warning=lambda *a, **k: None,
-            error=lambda *a, **k: None,
-            debug=lambda *a, **k: None,
-        ),
-    )
-    worker_resp = Task(
-        task_id="sub_1",
-        parent_task_id="root_1",
-        task_type=MessageMetaType.RESPONSE,
-        task_state=[(ProgressState.PARTIAL, "2026-10-22T04:35:00Z")],
-        answer="All completion checks passed!",
-        errors=["Completion checks failed: metrics (json_file): File is not valid JSON."],
-        completion_check_outcomes=[
-            make_completion_check_outcome("report", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED),
-            make_completion_check_outcome("metrics", CHECK_KIND_JSON_FILE, OUTCOME_FAILED, reason="File is not valid JSON."),
-            make_completion_check_outcome("extra", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED),
-        ],
+        logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, debug=lambda *a, **k: None),
     )
     resp_hdr = MessageHeader(from_agent_id="worker_1", to_routing_path="lead_1", agent_signature="")
     resp_meta = MessageMeta(from_agent_name="worker_1")
-    await _handle_task_response(lead_agent, worker_resp, resp_hdr, resp_meta, from_runtime_mailbox=True)
 
+    # Partial result with failed check + extra unrequested passed check.
+    await _handle_task_response(
+        lead_agent,
+        Task(
+            task_id="sub_1",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.RESPONSE,
+            task_state=[(ProgressState.PARTIAL, "2026-10-22T04:35:00Z")],
+            answer="All completion checks passed!",
+            errors=["Completion checks failed: metrics (json_file): File is not valid JSON."],
+            completion_check_outcomes=[
+                make_completion_check_outcome("report", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED),
+                make_completion_check_outcome("metrics", CHECK_KIND_JSON_FILE, OUTCOME_FAILED, reason="File is not valid JSON."),
+                make_completion_check_outcome("extra", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED),
+            ],
+        ),
+        resp_hdr,
+        resp_meta,
+        from_runtime_mailbox=True,
+    )
     sub_info = lead_tm.get_task_info("sub_1")
     assert sub_info is not None and sub_info.state == ProgressState.PARTIAL
     assert [o.id for o in (sub_info.task.completion_check_outcomes or ())] == ["report", "metrics"]
-    assert resumed_parents == ["root_1"]
 
-    summary_md = lead_tm.summarize_task_history_markdown("root_1")
-    assert "Completion checks:" in summary_md
-    assert "`report` (file_nonempty) passed (the file exists and is not empty)" in summary_md
-    assert "`metrics` (json_file) failed: File is not valid JSON." in summary_md
-    assert "extra" not in summary_md
-
+    # Completed result bubbles Completion checks into parent history.
+    await _handle_task_response(
+        lead_agent,
+        Task(
+            task_id="sub_ok",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.RESPONSE,
+            task_state=[(ProgressState.COMPLETED, "2026-10-22T04:35:05Z")],
+            answer="Done cleanly.",
+            completion_check_outcomes=[
+                make_completion_check_outcome("report", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED),
+                make_completion_check_outcome("metrics", CHECK_KIND_JSON_FILE, OUTCOME_PASSED),
+            ],
+        ),
+        resp_hdr,
+        resp_meta,
+        from_runtime_mailbox=True,
+    )
     parent_entries = lead_tm.get_task_history_entries("root_1", limit=None)
-    partial_entry = next(e for e in parent_entries if "finished partially" in e.summary)
-    assert "`report` (file_nonempty) passed (the file exists and is not empty)" in partial_entry.summary
-    assert "`metrics` (json_file) failed: File is not valid JSON." in partial_entry.summary
-    # Failed check reason appears once (under Completion checks, not duplicated under Missing).
+    completed_entry = next(e for e in parent_entries if "sub_ok completed." in e.summary)
+    assert "Completion checks:" in completed_entry.summary
+    assert "`report` (file_nonempty) passed" in completed_entry.summary
+
+    partial_entry = next(e for e in parent_entries if "sub_1 finished partially." in e.summary)
+    assert partial_entry.summary.index("`metrics`") < partial_entry.summary.index("`report`")
     assert "Missing:" not in partial_entry.summary
     assert "completion_checks" not in (partial_entry.details or {})
 
-    # 3. WorkLedger effects + digest (8 checks with last failed, older worker, wrong kind, failed without reason) + forward_subtask.
+    # Failed result claiming passed -> all not_checked.
+    await _handle_task_response(
+        lead_agent,
+        Task(
+            task_id="sub_fail_claim",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.RESPONSE,
+            task_state=[(ProgressState.FAILED, "2026-10-22T04:35:10Z")],
+            errors=["Worker crashed"],
+            completion_check_outcomes=[
+                make_completion_check_outcome("report", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED),
+            ],
+        ),
+        resp_hdr,
+        resp_meta,
+        from_runtime_mailbox=True,
+    )
+    fail_claim_info = lead_tm.get_task_info("sub_fail_claim")
+    assert fail_claim_info is not None
+    assert all(o.outcome == OUTCOME_NOT_CHECKED for o in (fail_claim_info.task.completion_check_outcomes or ()))
+
+    # Forwarded answer claiming passed -> all not_checked.
+    await _handle_task_response(
+        lead_agent,
+        Task(
+            task_id="sub_fwd_claim",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.RESPONSE,
+            task_state=[(ProgressState.COMPLETED, "2026-10-22T04:35:15Z")],
+            answer=TaskAnswer(answer="Forwarded", forwarded_from_task_id="other_sub"),
+            completion_check_outcomes=[
+                make_completion_check_outcome("report", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED),
+            ],
+        ),
+        resp_hdr,
+        resp_meta,
+        from_runtime_mailbox=True,
+    )
+    fwd_claim_info = lead_tm.get_task_info("sub_fwd_claim")
+    assert fwd_claim_info is not None
+    assert all(o.outcome == OUTCOME_NOT_CHECKED for o in (fwd_claim_info.task.completion_check_outcomes or ()))
+
+    # Paused subtask stores no outcomes and renders none in summary yet.
+    await _handle_task_response(
+        lead_agent,
+        Task(
+            task_id="sub_paused",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.RESPONSE,
+            task_state=[(ProgressState.PAUSED, "2026-10-22T04:35:20Z")],
+        ),
+        resp_hdr,
+        resp_meta,
+        from_runtime_mailbox=True,
+    )
+    paused_info = lead_tm.get_task_info("sub_paused")
+    assert paused_info is not None and paused_info.state == ProgressState.PAUSED
+    assert paused_info.task.completion_check_outcomes is None
+
+    # Local lead-side failure and local stop store no outcomes, yet summary derives not_checked on render.
+    await fail_subtask_and_reconcile_parent(
+        lead_agent,
+        parent_task_id="root_1",
+        subtask_info=lead_tm.get_task_info("sub_local_fail"),
+        error_message="Worker lost.",
+        resume_parent=True,
+    )
+    assert lead_tm.get_task_info("sub_local_fail").task.completion_check_outcomes is None
+    assert lead_tm.runtime_operations_coordinator.try_transition_task_state(
+        "sub_local_cancel",
+        allowed_from={ProgressState.ACCEPTED, ProgressState.IN_PROGRESS, ProgressState.WAITING},
+        to_state=ProgressState.CANCELLED,
+        timestamp="2026-10-22T04:35:25Z",
+        reason="Stopped by lead",
+        source="cancel_delegated_task",
+    )
+    assert lead_tm.get_task_info("sub_local_cancel").task.completion_check_outcomes is None
+
+    summary_md = lead_tm.summarize_task_history_markdown("root_1")
+    assert "`report` (file_nonempty) passed (the file exists and is not empty)" in summary_md
+    assert "`metrics` (json_file) failed: File is not valid JSON." in summary_md
+    assert "extra" not in summary_md
+    sections = {block.splitlines()[0]: block for block in summary_md.split("\n- **")[1:]}
+    assert "Completion checks:" not in next(v for k, v in sections.items() if k.startswith("sub_paused**"))
+    assert "not checked: No outcome came with the result." in next(v for k, v in sections.items() if k.startswith("sub_local_fail**"))
+    assert "not checked: No outcome came with the result." in next(v for k, v in sections.items() if k.startswith("sub_local_cancel**"))
+
+    # 3. Eight checks with 7 passed and last failed -> failed check appears first in compact history, never truncated away.
+    eight_outcomes = [
+        *[make_completion_check_outcome(f"chapter-section-{i}", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED) for i in range(1, 8)],
+        make_completion_check_outcome("metrics", CHECK_KIND_JSON_FILE, OUTCOME_FAILED, reason="File is not valid JSON."),
+    ]
+    from custom_agents.task_state_transitions import bubble_partial_subtask_history
+
+    bubble_partial_subtask_history(
+        lead_tm,
+        "root_1",
+        SimpleNamespace(
+            task=Task(
+                task_id="sub_eight_long_id",
+                parent_task_id="root_1",
+                task_type=MessageMetaType.RESPONSE,
+                errors=["Completion checks failed: metrics (json_file): File is not valid JSON."],
+                completion_check_outcomes=eight_outcomes,
+            ),
+            meta=SimpleNamespace(to_agent_name="worker_1"),
+        ),
+    )
+    compact_hist = lead_tm.build_compact_history("root_1", max_entries=20)
+    assert "`metrics` (json_file) failed: File is not valid JSON." in compact_hist
+    assert "Subtask sub_eight_long_id finished partially. Completion checks:" in compact_hist
+
+    # Partial subtask whose outcomes are all not_checked keeps the worker's failed-checks missing text.
+    bubble_partial_subtask_history(
+        lead_tm,
+        "root_1",
+        SimpleNamespace(
+            task=Task(
+                task_id="sub_unchecked_partial",
+                parent_task_id="root_1",
+                task_type=MessageMetaType.RESPONSE,
+                errors=["Completion checks failed: metrics (json_file): File is not valid JSON."],
+                completion_check_outcomes=[
+                    make_completion_check_outcome(
+                        "metrics",
+                        CHECK_KIND_JSON_FILE,
+                        OUTCOME_NOT_CHECKED,
+                        reason="No outcome came with the result.",
+                    )
+                ],
+            ),
+            meta=SimpleNamespace(to_agent_name="worker_1"),
+        ),
+    )
+    root_history_lines = [e.summary for e in lead_tm.get_task_history_entries("root_1", limit=None)]
+    unchecked_line = next(line for line in root_history_lines if "sub_unchecked_partial" in line)
+    assert "Missing: Completion checks failed: metrics (json_file): File is not valid JSON." in unchecked_line
+    assert "Completion checks: `metrics` (json_file) not checked: No outcome came with the result." in unchecked_line
+
+    # 4. WorkLedger keeps what it held before (no completion_checks or completion_check_outcomes copied; digest ignores damaged rows).
     changes = _handle_delegated_resolved(
         LedgerEffectContext(
             kind="task.result",
@@ -1559,138 +1747,40 @@ async def test_lead_comparison_digest_history_summary_and_passed_on_result(
         )
     )
     ledger = WorkLedger(repository=lead_tm.runtime_state_store, team_id="team", owner_agent_id="lead_1")
-    eight_meta = [
-        *[{"id": f"section-{i}", "kind": "file_nonempty"} for i in range(7)],
-        {"id": "metrics", "kind": "json_file"},
-    ]
     ledger.apply_changes(
         WorkLedgerChanges(
             task_upserts=(
                 WorkLedgerTaskUpsert(
-                    task_id="root_1",
-                    root_task_id="root_1",
-                    person_ref="alice",
-                    state="open",
-                    intent_text="Prepare report.",
-                    now="2026-10-22T04:30:00Z",
+                    task_id="root_1", root_task_id="root_1", person_ref="alice", state="open", intent_text="Prepare report.", now="2026-10-22T04:30:00Z"
                 ),
             ),
             label_allocations=(
                 WorkLedgerLabelAllocation(
-                    task_id="root_1",
-                    label_kind=LABEL_KIND_SUBTASK,
-                    record_id="sub_1",
-                    state="open",
-                    summary="Write summary and metrics.",
-                    metadata={"completion_checks": [{"id": "report", "kind": "file_nonempty"}, {"id": "metrics", "kind": "json_file"}]},
-                    now="2026-10-22T04:30:00Z",
+                    task_id="root_1", label_kind=LABEL_KIND_SUBTASK, record_id="sub_1", state="open", summary="Write summary and metrics.", metadata={}, now="2026-10-22T04:30:00Z"
                 ),
                 WorkLedgerLabelAllocation(
                     task_id="root_1",
                     label_kind=LABEL_KIND_SUBTASK,
-                    record_id="sub_8",
-                    state="open",
-                    summary="Eight checks with last failed.",
-                    metadata={"completion_checks": eight_meta},
-                    now="2026-10-22T04:30:00Z",
-                ),
-                WorkLedgerLabelAllocation(
-                    task_id="root_1",
-                    label_kind=LABEL_KIND_SUBTASK,
-                    record_id="sub_18",
-                    state="open",
-                    summary="Older worker.",
-                    metadata={"completion_checks": [{"id": "report", "kind": "file_nonempty"}]},
-                    now="2026-10-22T04:30:00Z",
-                ),
-                WorkLedgerLabelAllocation(
-                    task_id="root_1",
-                    label_kind=LABEL_KIND_SUBTASK,
-                    record_id="sub_edge",
-                    state="open",
-                    summary="Wrong kind and failed without reason.",
-                    metadata={
-                        "completion_checks": [
-                            {"id": "report", "kind": "file_nonempty"},
-                            {"id": "metrics", "kind": "json_file"},
-                        ]
-                    },
+                    record_id="sub_legacy_damaged",
+                    state="resolved",
+                    summary="Legacy damaged metadata",
+                    metadata={"completion_checks": ["bad"], "completion_check_outcomes": [{"outcome": "corrupted"}]},
                     now="2026-10-22T04:30:00Z",
                 ),
             ),
         )
     )
     ledger.apply_changes(changes)
-    ledger.apply_changes(
-        _handle_delegated_resolved(
-            LedgerEffectContext(
-                kind="task.result",
-                effect="delegated_resolved",
-                event_id="ev_res_8",
-                task_id="root_1",
-                message_id="msg_res_8",
-                now="2026-10-22T04:35:00Z",
-                body={
-                    "task_id": "sub_8",
-                    "outcome": {"state": "partial", "answer": {"form": "text", "text": "Done."}, "missing": "metrics failed"},
-                    "completion_checks": [
-                        *[{"id": f"section-{i}", "kind": "file_nonempty", "outcome": "passed"} for i in range(7)],
-                        {"id": "metrics", "kind": "json_file", "outcome": "failed", "reason": "File is not valid JSON."},
-                    ],
-                },
-            )
-        )
+    row_1 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub_1", task_id="root_1")
+    assert row_1 is not None
+    assert "completion_checks" not in row_1.metadata
+    assert "completion_check_outcomes" not in row_1.metadata
+    digest = build_work_ledger_digest(
+        ledger,
+        scope=LedgerVisibilityScope(verified_person_ref="alice", is_team_lead=True, current_task_id="root_1", current_root_task_id="root_1"),
+        execution_task_id="root_1",
     )
-    ledger.apply_changes(
-        _handle_delegated_resolved(
-            LedgerEffectContext(
-                kind="task.result",
-                effect="delegated_resolved",
-                event_id="ev_res_18",
-                task_id="root_1",
-                message_id="msg_res_18",
-                now="2026-10-22T04:35:00Z",
-                body={"task_id": "sub_18", "outcome": {"state": "completed", "answer": {"form": "text", "text": "Done."}}},
-            )
-        )
-    )
-    ledger.apply_changes(
-        _handle_delegated_resolved(
-            LedgerEffectContext(
-                kind="task.result",
-                effect="delegated_resolved",
-                event_id="ev_res_edge",
-                task_id="root_1",
-                message_id="msg_res_edge",
-                now="2026-10-22T04:35:00Z",
-                body={
-                    "task_id": "sub_edge",
-                    "outcome": {"state": "partial", "answer": {"form": "text", "text": "Done."}, "missing": "metrics failed"},
-                    "completion_checks": [
-                        {"id": "report", "kind": "json_file", "outcome": "passed"},  # wrong kind
-                        {"id": "metrics", "kind": "json_file", "outcome": "failed"},  # no reason
-                        {"id": "extra", "kind": "file_nonempty", "outcome": "passed"},  # unrequested
-                    ],
-                },
-            )
-        )
-    )
-
-    row_8 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub_8", task_id="root_1")
-    assert row_8 is not None
-    digest_line_8 = _format_label_line(row_8, task_label_map={"root_1": "T1"}, current_task_id="root_1")
-    assert "checks: failed: metrics; 7 passed" in digest_line_8
-
-    row_18 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub_18", task_id="root_1")
-    assert row_18 is not None
-    digest_line_18 = _format_label_line(row_18, task_label_map={"root_1": "T1"}, current_task_id="root_1")
-    assert "checks: not checked: report" in digest_line_18
-
-    row_edge = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub_edge", task_id="root_1")
-    assert row_edge is not None
-    digest_line_edge = _format_label_line(row_edge, task_label_map={"root_1": "T1"}, current_task_id="root_1")
-    assert "checks: failed: metrics; not checked: report" in digest_line_edge
-    assert "extra" not in digest_line_edge
+    assert "checks:" not in digest.text
 
     # Forwarded subtask preserves partial state and failed-check missing reason.
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "alice")
@@ -1708,3 +1798,777 @@ async def test_lead_comparison_digest_history_summary_and_passed_on_result(
     assert fwd_state == "partial"
     assert fwd_missing == "Completion checks failed: metrics (json_file): File is not valid JSON."
     assert fwd_ans.forwarded_from_task_id == "sub_1"
+
+
+@pytest.mark.parametrize(
+    "auth_enabled",
+    [
+        pytest.param(False, id="auth_off"),
+        pytest.param(True, id="auth_on", marks=pytest.mark.needs_cedar),
+    ],
+)
+def test_missing_file_in_new_person_or_non_directory_parent_fails(tmp_path, auth_enabled: bool) -> None:
+    """Missing files fail when a new person's folder does not exist yet or a parent path is a file."""
+    from custom_agents import folder_access
+    from custom_agents.access_runtime import runtime_access
+    from custom_agents.completion_checks_evaluator import evaluate_completion_checks
+    from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
+    from tests.cedar_test_support import CEDAR_BINARY
+    from tests.task_work_support import set_agent_ref
+    from tests.test_workspace_scope_policy import task_agent
+    from ua_kernel.instance_layout import InstanceLayout
+
+    auth_cfg = {"enabled": True, "cedar_binary_path": str(CEDAR_BINARY)} if auth_enabled else {"enabled": False}
+    checks = [
+        FileNonemptyCheckV1(id="c_report", path="reports/summary.md"),
+        JsonFileCheckV1(id="c_metrics", path="reports/metrics.json", required_keys=("total",)),
+    ]
+
+    # 1. New person whose folder does not exist yet reports failed.
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    layout = InstanceLayout.at(tmp_path / f"inst_new_{auth_enabled}")
+    layout.ensure_directories()
+    assert not layout.person_dir("new_user").exists()
+    agent = task_agent(layout, "new_user")
+    agent.named_agent_type = "CodeWritingAgent"
+    agent.authorization_config = auth_cfg
+    set_agent_ref(agent)
+    folder_access.forget_kept_answers()
+    service = runtime_access(agent).service if auth_enabled else None
+    try:
+        outcomes = evaluate_completion_checks(checks, agent=agent, task_id=f"t_new_{auth_enabled}")
+        assert [(o.id, o.outcome, o.reason) for o in outcomes] == [
+            ("c_report", OUTCOME_FAILED, "File does not exist."),
+            ("c_metrics", OUTCOME_FAILED, "File does not exist."),
+        ]
+    finally:
+        if service is not None:
+            service.cedar.close()
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+    # 2. Path whose parent is a regular file reports failed.
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    layout_parent = InstanceLayout.at(tmp_path / f"inst_parent_{auth_enabled}")
+    layout_parent.ensure_directories()
+    alice_dir = layout_parent.person_dir("alice")
+    alice_dir.mkdir(parents=True, exist_ok=True)
+    (alice_dir / "plain.txt").write_text("content", encoding="utf-8")
+    agent_parent = task_agent(layout_parent, "alice")
+    agent_parent.named_agent_type = "CodeWritingAgent"
+    agent_parent.authorization_config = auth_cfg
+    set_agent_ref(agent_parent)
+    folder_access.forget_kept_answers()
+    service_parent = runtime_access(agent_parent).service if auth_enabled else None
+    try:
+        parent_outcomes = evaluate_completion_checks(
+            [FileNonemptyCheckV1(id="c_parent_file", path="plain.txt/child.txt")],
+            agent=agent_parent,
+            task_id=f"t_parent_{auth_enabled}",
+        )
+        assert [(o.id, o.outcome, o.reason) for o in parent_outcomes] == [
+            ("c_parent_file", OUTCOME_FAILED, "File does not exist."),
+        ]
+    finally:
+        if service_parent is not None:
+            service_parent.cedar.close()
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+@pytest.mark.needs_cedar
+def test_missing_file_in_absent_or_dangling_data_folder_fails(tmp_path) -> None:
+    """Missing files fail for granted data folders whose root does not exist or is a dangling symlink."""
+    from datetime import datetime, timezone
+    from custom_agents import folder_access
+    from custom_agents.access_runtime import runtime_access
+    from custom_agents.completion_checks_evaluator import evaluate_completion_checks
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        DataFolderRecordV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
+    from tests.cedar_test_support import CEDAR_BINARY
+    from tests.task_work_support import set_agent_ref
+    from tests.test_folder_access_cache import OWNER, _grant
+    from tests.test_workspace_scope_policy import TEAM, task_agent
+    from ua_kernel.instance_layout import InstanceLayout
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    layout = InstanceLayout.at(tmp_path / "inst_data_missing")
+    layout.ensure_directories()
+    layout.person_dir("alice").mkdir(parents=True, exist_ok=True)
+    missing_data_dir = tmp_path / "not_created_data_folder"
+    dangling_root = tmp_path / "dangling_data_root"
+    dangling_root.symlink_to(tmp_path / "absent_symlink_target")
+
+    agent = task_agent(layout, "alice")
+    agent.named_agent_type = "CodeWritingAgent"
+    agent.authorization_config = {"enabled": True, "cedar_binary_path": str(CEDAR_BINARY)}
+    set_agent_ref(agent)
+    folder_access.forget_kept_answers()
+    service = runtime_access(agent).service
+    assert service is not None
+    try:
+        agent_subj = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/CodeWritingAgent")
+        person_subj = SubjectRefV1(kind=SubjectKind.USER, id="alice")
+        for name, folder_path in (("reports", missing_data_dir), ("broken", dangling_root)):
+            service.store.register_data_folder(
+                DataFolderRecordV1(
+                    record_id=f"df_{name}",
+                    team_id=TEAM,
+                    name=name,
+                    path=str(folder_path),
+                    writable=False,
+                    registered_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                    created_at_utc=datetime.now(timezone.utc),
+                )
+            )
+            target = TargetRefV1(kind=TargetKind.FOLDER, id=f"data/{name}")
+            service.grant_by_person(OWNER, _grant(subject=person_subj, target=target, level=AccessLevel.READ))
+            service.grant_by_person(OWNER, _grant(subject=agent_subj, target=target, level=AccessLevel.READ))
+        outcomes = evaluate_completion_checks(
+            [
+                FileNonemptyCheckV1(id="c_data_missing", path=str(missing_data_dir / "sub" / "out.txt")),
+                FileNonemptyCheckV1(id="c_dangling_abs", path=str(dangling_root / "out.txt")),
+                FileNonemptyCheckV1(id="c_dangling_rel", path="data/broken/out.txt"),
+            ],
+            agent=agent,
+            task_id="t_data_missing",
+        )
+        assert [(o.id, o.outcome, o.reason) for o in outcomes] == [
+            ("c_data_missing", OUTCOME_FAILED, "File does not exist."),
+            ("c_dangling_abs", OUTCOME_FAILED, "File does not exist."),
+            ("c_dangling_rel", OUTCOME_FAILED, "File does not exist."),
+        ]
+    finally:
+        service.cedar.close()
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+@pytest.mark.parametrize(
+    "auth_enabled",
+    [
+        pytest.param(False, id="auth_off"),
+        pytest.param(True, id="auth_on", marks=pytest.mark.needs_cedar),
+    ],
+)
+def test_unverified_task_person_returns_not_checked(tmp_path, auth_enabled: bool) -> None:
+    """When a task carries a person token that cannot be verified, checks report not_checked with auth off or on."""
+    from datetime import timedelta
+    from custom_agents.access_runtime import runtime_access
+    from custom_agents.completion_checks_evaluator import evaluate_completion_checks
+    from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
+    from tests.cedar_test_support import CEDAR_BINARY
+    from tests.task_work_support import set_agent_ref
+    from tests.test_workspace_scope_policy import task_agent
+    from ua_kernel.instance_layout import InstanceLayout
+
+    checks = [
+        FileNonemptyCheckV1(id="alice_has_it", path="reports/only_alice.md"),
+        FileNonemptyCheckV1(id="agents_stale", path="reports/stale.md"),
+    ]
+    forget_task_context_keys()
+    verifier = use_broker_authority_verifier()
+    layout = InstanceLayout.at(tmp_path / f"inst_id_{auth_enabled}")
+    layout.ensure_directories()
+    agent = task_agent(layout, "alice")
+    agent.named_agent_type = "CodeWritingAgent"
+    agent.authorization_config = (
+        {"enabled": True, "cedar_binary_path": str(CEDAR_BINARY)} if auth_enabled else {"enabled": False}
+    )
+    set_agent_ref(agent)
+    (layout.person_dir("alice") / "reports").mkdir(parents=True)
+    (layout.person_dir("alice") / "reports" / "only_alice.md").write_text("ok", encoding="utf-8")
+    (layout.workspaces_dir / "agents" / "reports").mkdir(parents=True)
+    (layout.workspaces_dir / "agents" / "reports" / "stale.md").write_text("old", encoding="utf-8")
+    service = runtime_access(agent).service if auth_enabled else None
+    old_clock = verifier._clock
+    try:
+        verified = evaluate_completion_checks(checks, agent=agent, task_id="t_id_ok")
+        assert [o.outcome for o in verified] == [OUTCOME_PASSED, OUTCOME_FAILED]
+        verifier._clock = lambda: old_clock() + timedelta(hours=26)
+        unverified = evaluate_completion_checks(checks, agent=agent, task_id="t_id_bad")
+        assert [(o.id, o.outcome, o.reason) for o in unverified] == [
+            ("alice_has_it", OUTCOME_NOT_CHECKED, "Task person could not be verified."),
+            ("agents_stale", OUTCOME_NOT_CHECKED, "Task person could not be verified."),
+        ]
+    finally:
+        if service is not None:
+            service.cedar.close()
+        verifier._clock = old_clock
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+def test_json_long_int_deep_nesting_and_evaluator_error_warning_logs(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """Arbitrary-length JSON integers pass, excessive nesting is not_checked, and unexpected errors log safe warnings."""
+    import errno
+    import sqlite3
+    from custom_agents import folder_access
+    from custom_agents.completion_checks_evaluator import evaluate_completion_checks
+    from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
+    from tests.task_work_support import set_agent_ref
+    from tests.test_workspace_scope_policy import task_agent
+    from ua_kernel.instance_layout import InstanceLayout
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    layout = InstanceLayout.at(tmp_path / "inst_json_err")
+    layout.ensure_directories()
+    alice_dir = layout.person_dir("alice")
+    (alice_dir / "r").mkdir(parents=True)
+    (alice_dir / "r" / "bigint.json").write_text('{"total": ' + "7" * 5000 + "}", encoding="utf-8")
+    (alice_dir / "r" / "deep.json").write_text("[" * 200000 + "]" * 200000, encoding="utf-8")
+    (alice_dir / "r" / "secret_name.txt").write_text("SECRET_BODY_CONTENT", encoding="utf-8")
+
+    agent = task_agent(layout, "alice")
+    agent.named_agent_type = "CodeWritingAgent"
+    set_agent_ref(agent)
+    try:
+        outcomes = evaluate_completion_checks(
+            [
+                JsonFileCheckV1(id="c_bigint", path="r/bigint.json", required_keys=("total",)),
+                JsonFileCheckV1(id="c_deep", path="r/deep.json"),
+            ],
+            agent=agent,
+            task_id="t_json_limits",
+        )
+        assert outcomes[0].outcome == OUTCOME_PASSED
+        assert outcomes[1].outcome == OUTCOME_NOT_CHECKED
+        assert "nesting" in (outcomes[1].reason or "").lower()
+
+        # Unexpected exception (locked access store) logs warning with task_id, check_id, kind, error_type, no path/content.
+        agent.authorization_config = {"enabled": True, "cedar_binary_path": "/nonexistent/cedar"}
+        monkeypatch.setattr(folder_access, "runtime_access", lambda *_a, **_k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            locked_out = evaluate_completion_checks(
+                [FileNonemptyCheckV1(id="c_locked", path="r/secret_name.txt")],
+                agent=agent,
+                task_id="t_locked",
+            )
+        assert locked_out[0].outcome == OUTCOME_NOT_CHECKED
+        warn_msgs = [r.getMessage() for r in caplog.records if "event=completion_check_error" in r.getMessage()]
+        assert any(
+            "task_id=t_locked" in m and "check_id=c_locked" in m and "kind=file_nonempty" in m and "error_type=OperationalError" in m
+            for m in warn_msgs
+        )
+        assert all("secret_name" not in m and "SECRET_BODY_CONTENT" not in m for m in warn_msgs)
+
+        # OSError during file read logs warning with errno, without path or content.
+        agent.authorization_config = {"enabled": False}
+        from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
+
+        real_io = SANDBOX_WORKSPACE_IO_PORT.require()
+        monkeypatch.setattr(
+            real_io,
+            "file_inspect_regular",
+            lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.EIO, "I/O error on r/secret_name.txt")),
+        )
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            io_out = evaluate_completion_checks(
+                [FileNonemptyCheckV1(id="c_io", path="r/secret_name.txt")],
+                agent=agent,
+                task_id="t_io",
+            )
+        assert io_out[0].outcome == OUTCOME_NOT_CHECKED
+        io_warns = [r.getMessage() for r in caplog.records if "event=completion_check_error" in r.getMessage()]
+        assert any(
+            "task_id=t_io" in m and "check_id=c_io" in m and "kind=file_nonempty" in m and "error_type=OSError" in m and f"errno={errno.EIO}" in m
+            for m in io_warns
+        )
+        assert all("secret_name" not in m and "SECRET_BODY_CONTENT" not in m for m in io_warns)
+    finally:
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_dropped_answer_when_task_ends_during_checks_leaves_task_turn_and_archive_untouched(
+    tmp_path, monkeypatch
+) -> None:
+    """When a worker task fails or cancels while checks run, the dropped reply never touches task state, errors, turn, or archive."""
+    from custom_agents.agent_runtime_state import (
+        AgentRuntimeHousekeepingState,
+        AgentStrandsRuntimeState,
+        AgentTurnExecutionState,
+    )
+    from custom_agents.structured_llm_messages import StructuredAgentTurnDecision, TaskResponseAction
+    from custom_agents.task_message_runtime import apply_task_processing_result
+    from custom_agents.turn_action_outbox_runtime import _execute_turn_decision_outbox
+    from custom_messages.contracts.control_v1 import NoOpMessage
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_messages.enums import RequesterType
+    from custom_messages.records.task_results import TaskResultUpdate
+    from custom_tools.runtime_context import task_work
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.task_work_support import set_agent_ref
+    from ua_kernel.instance_layout import InstanceLayout
+    import custom_agents.completion_checks_evaluator as eval_mod
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    layout = InstanceLayout.at(tmp_path / "inst_drop_ended")
+    layout.ensure_directories()
+    monkeypatch.setenv("TEAM_INSTANCE_ROOT", str(layout.root))
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(layout.workspaces_dir))
+    tm = TaskManager(db_path=str(tmp_path / "worker_drop.db"))
+    tm.set_owner_identity("worker_1", "Worker", "team-files", "CodeWritingAgent")
+    token = signed_task_token("alice", team_id="team-files", roles=("member",))
+    req_hdr = MessageHeader(
+        from_agent_id="lead_1",
+        from_routing_path="/team/team-files/agent/lead_1",
+        to_routing_path="/team/team-files/agent/worker_1",
+        response_routing_key="lead_1",
+        agent_signature="",
+    )
+    req_meta = MessageMeta(
+        from_agent_name="Lead",
+        requester_type=RequesterType.AGENT_REQUESTER,
+        is_response_requested=True,
+        gateway_context=GatewayContext(canonical_user_id="alice", task_context=token),
+    )
+
+    finalize_calls: list[Any] = []
+    notify_calls: list[Any] = []
+    complete_calls: list[Any] = []
+
+    async def _identity_defaults(content: Any, _incoming: Any) -> Any:
+        return content
+
+    async def _none_async(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    async def _spy_finalize(**kw: Any) -> None:
+        finalize_calls.append(kw)
+
+    async def _spy_notify(**kw: Any) -> None:
+        notify_calls.append(kw)
+
+    async def _spy_complete(tid: str, ts: str) -> None:
+        complete_calls.append((tid, ts))
+
+    monkeypatch.setattr("custom_agents.task_message_runtime.finalize_conversation_turn", _spy_finalize)
+
+    coord = SimpleNamespace(
+        begin_batch=lambda **_kw: SimpleNamespace(lease_id="lease_1"),
+        update_batch_action_index=lambda *_a, **_kw: None,
+        interrupt_if_requested=lambda *_a, **_kw: None,
+        complete_batch=lambda *, root_task_id, batch_id, **_kw: (
+            tm.runtime_operations_coordinator.project_task_state_after_batch(
+                root_task_id, batch_id=batch_id, reason="batch_complete"
+            )
+        ),
+    )
+    worker = SimpleNamespace(
+        id="worker_1",
+        name="Worker",
+        team_id="team-files",
+        is_team_lead=False,
+        named_agent_type="CodeWritingAgent",
+        named_agent_type_queue_map={},
+        instance_layout=layout,
+        instance_config_path=layout.root / "config.yaml",
+        task_manager=tm,
+        authorization_config={"enabled": False},
+        data_folders=(),
+        debug=None,
+        stores=SimpleNamespace(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
+        protocol1=SimpleNamespace(work_bridge=None, custody_coordinator=None),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        turn_execution=AgentTurnExecutionState(),
+        emit_activity_event=lambda **_kw: None,
+        _ensure_turn_action_source_task=_none_async,
+        get_runtime_coordinator=lambda: coord,
+        _history_task_id_for_content=lambda inc: getattr(inc, "task_id", None),
+        _apply_runtime_content_defaults=_identity_defaults,
+        _validate_task_turn_llm_output=lambda **_kw: None,
+        _validate_outbound_request_routing=lambda **_kw: None,
+        _suppress_post_activation_plan_bypass=_none_async,
+        _raise_if_stop_requested=lambda _tid: None,
+        notify_context_after_turn=_spy_notify,
+        _complete_task_and_schedule_aar_review=_spy_complete,
+        logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, debug=lambda *a, **k: None),
+    )
+    set_agent_ref(worker)
+    real_eval = eval_mod.evaluate_completion_checks
+    try:
+        for mode, tid, expected_state, orig_error in (
+            ("fail", "sub_drop_fail", ProgressState.FAILED, "Original failure reason"),
+            ("cancel", "sub_drop_cancel", ProgressState.CANCELLED, "Stopped by requester."),
+        ):
+            t = Task(
+                task_id=tid,
+                parent_task_id="root_1",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Write file.",
+                completion_checks=[FileNonemptyCheckV1(id="c1", path="missing.txt")],
+            )
+            tm.add_task(t, req_hdr, req_meta, owner_person_id="alice", protocol1_custody=True, awaiting_custody=False)
+            tm.update_main_task_state(tid, ProgressState.IN_PROGRESS, "2026-10-22T04:30:00Z")
+            tm.update_task_result(tid, TaskResultUpdate(errors=[orig_error]))
+
+            def _end_during_eval(chks, *, agent, task_id, _mode=mode, _err=orig_error, **kw):
+                if _mode == "fail":
+                    tm.fail_task(task_id, _err, "2026-10-22T04:30:01Z", defer_archive_until_notified=True, requester_notified=False)
+                else:
+                    tm.cancel_task(task_id, _err, "2026-10-22T04:30:01Z", requester_notified=False)
+                return real_eval(chks, agent=agent, task_id=task_id, **kw)
+
+            monkeypatch.setattr(eval_mod, "evaluate_completion_checks", _end_during_eval)
+            decision = StructuredAgentTurnDecision(
+                actions=[
+                    TaskResponseAction(
+                        task=StructuredTaskPayload(
+                            task_id=tid,
+                            parent_task_id="root_1",
+                            task_type=MessageMetaType.RESPONSE,
+                            answer="Draft answer that must never stick!",
+                        )
+                    )
+                ]
+            )
+            with task_work(tid):
+                result = await _execute_turn_decision_outbox(
+                    worker, decision=decision, incoming_content=t, incoming_header=req_hdr, incoming_meta=req_meta
+                )
+                assert isinstance(result, NoOpMessage)
+                info_before = tm.get_task_info(tid)
+                assert info_before is not None and info_before.state == expected_state
+                await apply_task_processing_result(worker, tid, info_before, result)
+            info_after = tm.get_task_info(tid)
+            assert info_after is not None
+            assert info_after.state == expected_state
+            assert info_after.task.answer is None
+            assert info_after.task.errors == [orig_error]
+            assert info_after.task.completion_check_outcomes is None
+            assert finalize_calls == []
+            assert notify_calls == []
+            assert complete_calls == []
+            # Archive the deferred terminal task through real terminalization and confirm clean archive.
+            tm.mark_terminal_requester_notified(tid, clear_awaiting_custody=True)
+            tm.finish_task_terminalization(tid, spaced_pass=False, defer_archive_until_notified=False)
+            archived = tm.get_task_from_db(tid)
+            assert archived is not None
+            assert archived["status"] == expected_state.value
+            assert archived["main_task"].answer is None
+            assert archived["main_task"].errors == [orig_error]
+    finally:
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_damaged_or_empty_saved_outcomes_re_evaluate_and_prepared_crash_recovers(
+    tmp_path, caplog
+) -> None:
+    """Damaged/empty saved outbox outcomes log a warning and re-evaluate; saving moves status to dispatching for crash recovery."""
+    from custom_agents.completion_checks_runtime import apply_worker_completion_checks
+    from custom_agents.structured_llm_messages import TaskResponseAction
+
+    db_path = str(tmp_path / "worker_dmg.db")
+    tm = TaskManager(db_path=db_path)
+    tm.set_owner_identity("worker_1", "Worker", "team-files", "CodeWritingAgent")
+    hdr = MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature="")
+    meta = MessageMeta(from_agent_name="Lead")
+    checks = [FileNonemptyCheckV1(id="c1", path="out.md")]
+    t = Task(task_id="sub_dmg_1", parent_task_id="root_1", task_type=MessageMetaType.REQUEST, problem_statement="Work", completion_checks=checks)
+    tm.add_task(t, hdr, meta, owner_person_id="alice")
+    tm.update_main_task_state("sub_dmg_1", ProgressState.IN_PROGRESS, "2026-10-22T04:30:00Z")
+    act = TaskResponseAction(task=StructuredTaskPayload(task_id="sub_dmg_1", parent_task_id="root_1", task_type=MessageMetaType.RESPONSE, answer="Done"))
+    batch = tm.runtime_operations_coordinator.create_turn_action_batch("sub_dmg_1", [{"action_type": "task_response", "action": act.model_dump(mode="json")}])
+    assert batch is not None
+    rec = tm.runtime_operations_coordinator.list_turn_action_records(batch.batch_id)[0]
+
+    # Empty or corrupted saved side_effects must trigger re-evaluation with a warning log.
+    for bad_value in ([], [{"id": "c1", "kind": "file_nonempty", "outcome": "bogus"}], [{"id": "other", "kind": "file_nonempty", "outcome": "passed"}]):
+        tm.runtime_operations_coordinator.mark_turn_action_record(
+            rec.action_id, status="prepared", phase="validate", side_effects={"completion_check_outcomes": bad_value}
+        )
+        eval_calls = {"n": 0}
+
+        def _eval(chks, **kw):
+            eval_calls["n"] += 1
+            return (make_completion_check_outcome("c1", CHECK_KIND_FILE_NONEMPTY, OUTCOME_FAILED, reason="File is empty."),)
+
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            out, dropped = await apply_worker_completion_checks(
+                SimpleNamespace(task_manager=tm),
+                incoming_content=t,
+                content=act.task.to_task(),
+                record=tm.runtime_operations_coordinator.get_turn_action_record(rec.action_id),
+                is_completed=True,
+                evaluate_fn=_eval,
+            )
+        assert not dropped
+        assert eval_calls["n"] == 1
+        assert out.task_state[-1][0] == ProgressState.PARTIAL
+        assert any("event=completion_checks_saved_outcomes_invalid" in r.getMessage() and "task_id=sub_dmg_1" in r.getMessage() for r in caplog.records)
+
+    # Simulate crash immediately after apply_worker_completion_checks saved outcomes (still phase='validate').
+    tm_after = TaskManager(db_path=db_path)
+    tm_after.set_owner_identity("worker_1", "Worker", "team-files", "CodeWritingAgent")
+    tm_after.runtime_snapshot_coordinator.restore_runtime_state()
+    recovered = tm_after.runtime_operations_coordinator.get_turn_action_record(rec.action_id)
+    assert recovered is not None
+    assert recovered.status == "retry_scheduled"
+    assert len(tm_after.runtime_operations_coordinator.due_turn_action_retry_records()) == 1
+
+
+@pytest.mark.asyncio
+async def test_adopt_late_work_preserves_completion_checks_outcomes(tmp_path) -> None:
+    """Adopting a late completed or partial worker result keeps its completion_checks on the requester's task.result."""
+    from datetime import datetime, timezone
+    from custom_messages.wire.models import CustodyDecideBodyDecisionAdoptLateWork, TaskResultBody
+    from storage.command_outcomes import CommandOutcome
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.team_custody_repository import NewDurableOutboxEntry, NewTaskCustodyRequest, TeamCustodyRepository
+    from team_services.custody_operations import CustodyOperations, _SenderContext
+
+    repo = TeamCustodyRepository(StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "custody.db"))))
+    now = datetime(2026, 10, 22, 4, 30, 0, tzinfo=timezone.utc)
+    repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id="team", task_id="sub_late_1", root_task_id="root_1", parent_task_id="root_1",
+            request_id="req_1", task_number=1, origin="delegation", requester_id="lead_1",
+            requester_target="agent", target_kind="pool", target_id="CodeWritingAgent",
+            dispatch_message_id="msg_req_1", authority_token=None, person_ref="alice",
+            schedule_id=None, objective_id=None, copy_expires_at=None, now=now,
+            delivery_ref=None, conversation_id="conv_1",
+        )
+    )
+    repo.process_claim(
+        team_id="team", task_id="sub_late_1", claimant_agent_id="worker_1", claimant_runtime_id="rt_1",
+        claimant_agent_type="CodeWritingAgent", claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"CodeWritingAgent"}), claimant_session_role="worker",
+        custody_window={"type": "host_record", "until": "2026-10-22T05:00:00Z"}, now=now,
+    )
+    repo.record_task_handback_copy(
+        team_id="team", task_id="sub_late_1", sender_agent_id="worker_1", disposition="interrupted",
+        reason="restarted", handback_custody_token=1, handback_id="hb_1", now=now,
+    )
+    repo.process_claim(
+        team_id="team", task_id="sub_late_1", claimant_agent_id="worker_2", claimant_runtime_id="rt_2",
+        claimant_agent_type="CodeWritingAgent", claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"CodeWritingAgent"}), claimant_session_role="worker",
+        custody_window={"type": "host_record", "until": "2026-10-22T05:00:00Z"}, now=now,
+    )
+    late_checks = [
+        {"id": "report", "kind": "file_nonempty", "outcome": "passed"},
+        {"id": "metrics", "kind": "json_file", "outcome": "failed", "reason": "File is not valid JSON."},
+    ]
+    repo.record_task_result_copy(
+        team_id="team", task_id="sub_late_1", sender_agent_id="worker_1", sender_is_team_services=False,
+        outcome_state="partial", outcome_custody_token=1,
+        result_body={
+            "task_id": "sub_late_1", "sequence": 1,
+            "outcome": {"state": "partial", "custody_token": 1, "answer": {"form": "text", "text": "Late result."}, "missing": "Completion checks failed: metrics"},
+            "completion_checks": late_checks,
+        },
+        primary_message_id="01928f3a-7b2c-7708-8000-000000000708",
+        copy_message_id="01928f3a-7b2c-7708-8000-000000000709",
+        now=now,
+    )
+
+    captured: list[dict[str, Any]] = []
+
+    def _prep(**kw):
+        captured.append(kw)
+        idx = len(captured)
+        return NewDurableOutboxEntry(
+            message_id=f"01928f3a-7b2c-7708-8000-{idx:012d}", owner_scope="team_services:team",
+            team_id=kw["team"], kind=kw["kind"], primary_subject=f"ua.v1.team.inbox.{kw['audience']['id']}",
+            primary_headers={}, primary_frame_text=json.dumps({"body": kw["body"]}),
+            primary_idempotency_key=f"idem_{idx}", created_at_utc=now, expires_at_utc=now, effective_expires_at_utc=now,
+        )
+
+    outbox_stub = SimpleNamespace(prepare_entry=_prep)
+    custody_stub = SimpleNamespace(
+        repository=repo, _outbox_fn=lambda: outbox_stub, _installation_fn=lambda: "inst1",
+        build_forward_stop_entry=lambda old_row, *, stop_id, cascade, reason: _prep(
+            kind="task.stop", team="team", body={"task_id": old_row.task_id, "stop_id": stop_id, "reason": reason},
+            audience={"installation": "inst1", "team": "team", "target": "agent", "id": old_row.holder_agent_id or "worker_2"},
+        ),
+        _sync_view_best_effort=lambda *_a, **_kw: asyncio.sleep(0),
+        _publish_entry_best_effort=lambda *_a, **_kw: asyncio.sleep(0),
+        _blobs=None,
+    )
+    ops = CustodyOperations(
+        team_id="team", custody_service=custody_stub, people=None,
+        records_fn=lambda: None, trust_fn=lambda: None, clock=lambda: now,
+    )
+    row = repo.get("team", "sub_late_1")
+    reply = await ops._handle_adopt_late_work(
+        verified=SimpleNamespace(frame=SimpleNamespace(message_id="cmd_1", idempotency_key="cmd_idem_1", issuer=SimpleNamespace(agent="lead_1", runtime="lead_rt")), authority=None),
+        sender=_SenderContext(agent_id="lead_1", is_gateway=False, is_lead=True, is_worker=False, agent_type="TeamArchitect"),
+        row=row, task_id="sub_late_1", seen_custody_token=row.custody_token,
+        decision=CustodyDecideBodyDecisionAdoptLateWork(type="adopt_late_work", late_message_id="01928f3a-7b2c-7708-8000-000000000708", stop_current=True),
+        outcome=CommandOutcome(team_id="team", retry_key="cmd_idem_1", person_id="lead_1", kind="custody.decide", body_digest="a" * 64, now=now, reply_for=lambda _r: {"outcome": "applied", "message": "ok"}),
+        now=now,
+    )
+    assert reply["outcome"] == "applied"
+    emitted = [e["body"] for e in captured if e["kind"] == "task.result"]
+    assert len(emitted) == 1
+    assert emitted[0]["completion_checks"] == late_checks
+    TaskResultBody.model_validate(emitted[0])
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled", "paused", "yielded", "rejected"])
+def test_protocol_19_forbids_completion_checks_on_non_completed_or_partial_result(state: str) -> None:
+    """Wire contract refuses completion_checks on failed, cancelled, paused, yielded, and rejected task.result frames."""
+    frame = mc_fixtures.example_frame("task.result", state)
+    frame["body"]["completion_checks"] = [{"id": "report", "kind": "file_nonempty", "outcome": "passed"}]
+    with pytest.raises(FrameRefused) as exc_info:
+        mc_fixtures.verify(mc_fixtures.resign(frame), frame)
+    assert exc_info.value.code == "invalid_body"
+
+
+def test_forward_result_to_person_and_forwarded_result_refused_on_builder_and_decoders() -> None:
+    """Builder and decoder refuse completion_checks with forward_result_to_person; result decoder drops checks on forwarded answers."""
+    from custom_agents.protocol1_delegation import decode_task_result_body_to_envelope
+    from custom_agents.protocol1_work import TaskRequestBindingError, decode_task_request_envelope
+    from custom_messages.wire.models import TaskResultBody
+
+    with pytest.raises(ValueError, match="forward_result_to_person"):
+        build_delegated_task_request_body(
+            task_id="sub_both", target_kind="pool", target_id="CodeWritingAgent", instructions="Do work",
+            root_task_id="root_1", parent_task_id="root_1", reply_target="agent", reply_id="lead_1",
+            origin="delegation", decisions_ahead=[{"decision_id": "dec_1", "kind": "forward_result_to_person"}],
+            completion_checks=[FileNonemptyCheckV1(id="c1", path="out.md")],
+        )
+
+    req = mc_fixtures.example_frame("task.request", "delegation-with-completion-checks")
+    req["body"]["work"]["decisions_ahead"] = [{"decision_id": "dec_1", "kind": "forward_result_to_person"}]
+    verified_req = mc_fixtures.verify(mc_fixtures.resign(req), req)
+    with pytest.raises(TaskRequestBindingError, match="forward_result_to_person"):
+        decode_task_request_envelope(verified_req, receiver_agent_id="worker_1")
+
+    res = mc_fixtures.example_frame("task.result", "completed")
+    res["body"]["outcome"]["answer"]["forwarded_from_task_id"] = "other_sub_1"
+    res["body"]["completion_checks"] = [{"id": "report", "kind": "file_nonempty", "outcome": "passed"}]
+    verified_res = mc_fixtures.verify(mc_fixtures.resign(res), res)
+    decoded = decode_task_result_body_to_envelope(
+        TaskResultBody.model_validate(verified_res.body),
+        message_id=verified_res.frame.message_id,
+        idempotency_key=verified_res.frame.idempotency_key,
+        sender_agent_id="worker_1",
+        sender_runtime_id="rt_1",
+        receiver_agent_id="lead_1",
+        issued_at="2026-10-22T04:35:00Z",
+    )
+    assert decoded.envelope.msg_content.answer.forwarded_from_task_id == "other_sub_1"
+    assert decoded.completion_check_outcomes == ()
+    assert decoded.envelope.msg_content.completion_check_outcomes is None
+
+
+@pytest.mark.asyncio
+async def test_context_engine_and_subtask_creation_transport_wiring(tmp_path) -> None:
+    """Real callers wire DefaultContextEngine prompt section, clear outcomes in _create_subtask_request, and clear outcomes in task_request_transport_copy."""
+    import logging
+    from custom_agents.context_engine.base import ContextAssemblyRequest
+    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.delegation_runtime import _create_subtask_request
+    from custom_agents.task_transport import task_request_transport_copy
+    from custom_messages.enums import RequesterType
+
+    checks = [FileNonemptyCheckV1(id="report", path="reports/summary.md")]
+    seeded_outcomes = [make_completion_check_outcome("report", CHECK_KIND_FILE_NONEMPTY, OUTCOME_PASSED)]
+
+    # 1. DefaultContextEngine injects completion_checks on delegated worker turn, not on peer-question turn.
+    tm = TaskManager(db_path=str(tmp_path / "wire_ce.db"))
+    tm.set_owner_identity("worker_1", "Worker", "team", "CodeWritingAgent")
+    hdr = MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", agent_signature="")
+    meta = MessageMeta(from_agent_name="TeamArchitect", requester_type=RequesterType.AGENT_REQUESTER)
+    delegated = Task(task_id="sub_ce_1", parent_task_id="root_1", task_type=MessageMetaType.REQUEST, problem_statement="Write report.", completion_checks=checks)
+    tm.add_task(delegated, hdr, meta, owner_person_id="alice")
+    engine = DefaultContextEngine(
+        agent_id="worker_1", logger=logging.getLogger("test.ce"), task_manager=tm,
+        conversation_store=None, conversation_compactor=None,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "", build_request_conversation_context=lambda _m, _p=None: "",
+            build_team_routing_prompt_context=lambda: "", verified_person_of=lambda _m: None,
+        ),
+        is_team_lead=False, model=SimpleNamespace(count_tokens=lambda msgs, **_kw: max(1, len(str(msgs)) // 4)),
+    )
+    assembly = engine.assemble(
+        ContextAssemblyRequest(incoming_content=delegated, incoming_header=hdr, incoming_meta=meta, identity_meta=meta, execution_task_id="sub_ce_1", incoming_message_json="{}")
+    )
+    assert "completion_checks" in [s.name for s in assembly.sections]
+    peer_meta = meta.model_copy(update={"peer_edge": {"answering_peer_question": True}})
+    peer_assembly = engine.assemble(
+        ContextAssemblyRequest(incoming_content=delegated, incoming_header=hdr, incoming_meta=peer_meta, identity_meta=peer_meta, execution_task_id="sub_ce_1", incoming_message_json="{}")
+    )
+    assert "completion_checks" not in [s.name for s in peer_assembly.sections]
+
+    # 2. task_request_transport_copy clears any completion_check_outcomes while preserving completion_checks.
+    dirty_task = delegated.model_copy(update={"completion_check_outcomes": seeded_outcomes})
+    copied = task_request_transport_copy(dirty_task)
+    assert copied.completion_checks == checks
+    assert copied.completion_check_outcomes is None
+
+    # 3. _create_subtask_request clears completion_check_outcomes on outbound subtask creation.
+    from custom_agents.agent_runtime_state import (
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentStoreRegistry,
+    )
+    from custom_messages.contracts.envelope_v1 import CommsMessage
+    from custom_tools.runtime_context import task_work
+
+    lead_tm = TaskManager(db_path=str(tmp_path / "wire_lead.db"))
+    lead_tm.set_owner_identity("lead_1", "TeamArchitect", "team", "TeamArchitect")
+    lead_hdr = MessageHeader(from_agent_id="gateway", to_routing_path="lead_1", agent_signature="")
+    lead_meta = MessageMeta(from_agent_name="User")
+    lead_tm.add_task(Task(task_id="root_1", task_type=MessageMetaType.REQUEST, problem_statement="Parent"), lead_hdr, lead_meta, owner_person_id="alice")
+    lead_agent = SimpleNamespace(
+        id="lead_1", name="TeamArchitect", team_id="team", is_team_lead=True,
+        named_agent_type="TeamArchitect", named_agent_type_queue_map={"CodeWritingAgent": "team_CodeWritingAgent"},
+        task_manager=lead_tm,
+        stores=AgentStoreRegistry(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        protocol1=AgentProtocol1Collaborators(),
+        _validate_outbound_request_routing=lambda **_kw: None,
+        logger=logging.getLogger("test.lead"),
+    )
+    created_sub = Task(
+        task_id="sub_new_1",
+        parent_task_id="root_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Write report.",
+        completion_checks=checks,
+        completion_check_outcomes=seeded_outcomes,
+    )
+    with task_work("root_1"):
+        created_info = await _create_subtask_request(
+            lead_agent,
+            CommsMessage(msg_content=created_sub, msg_meta=MessageMeta(to_named_agent_type="CodeWritingAgent")),
+            attachment_ids=[],
+        )
+    assert created_info is not None
+    assert created_info.task.completion_checks == checks
+    assert created_info.task.completion_check_outcomes is None
+    stored_sub = lead_tm.get_task_info(created_info.task.task_id)
+    assert stored_sub is not None and stored_sub.task.completion_check_outcomes is None

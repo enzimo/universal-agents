@@ -392,6 +392,11 @@ kinds:
     body_rules:
       - {unique: /body/coordination, by: event}
       - {unique: /body/completion_checks, by: id}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: failed}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: cancelled}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: paused}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: yielded}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: rejected}]}
     senders: [worker_host, lead_host, edge_adapter, team_services]
     senders_by_address:
       work.edge.{edge}: [worker_host, lead_host, team_services]

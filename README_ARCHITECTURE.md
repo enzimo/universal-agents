@@ -10667,31 +10667,47 @@ direct database connections or widening trust boundaries:
     thread rows for saved `PARTIAL` subtasks from earlier releases and backfill
     missing parent partial history before waiting parents re-queue. Remove both
     upgrade steps once Universal Agents `0.13.0` ships.
-- **Delegated task completion checks (Protocol `1.9`, `custom_messages/contracts/completion_checks_v1.py`, `custom_agents/completion_checks_evaluator.py`, `custom_agents/completion_checks_runtime.py`, `custom_agents/protocol1_delegation.py`, `custom_agents/protocol1_work.py`, `custom_agents/turn_action_outbox_runtime.py`, `custom_agents/task_message_runtime.py`, `custom_agents/work_ledger_digest.py`):**
+- **Delegated task completion checks (Protocol `1.9`, `custom_messages/contracts/completion_checks_v1.py`, `custom_agents/completion_checks_evaluator.py`, `custom_agents/completion_checks_runtime.py`, `custom_agents/protocol1_delegation.py`, `custom_agents/protocol1_work.py`, `custom_agents/turn_action_outbox_runtime.py`, `custom_agents/task_message_runtime.py`, `team_services/custody_operations.py`):**
   - *Additive contract and compatibility:* Protocol `1.9` adds an optional
     `completion_checks` list (at most 8 items) to `task.request` (allowed only
-    when `work.origin == "delegation"`, forbidden with
-    `forward_result_to_person`) and `task.result`. Supported kinds are
+    when `work.origin == "delegation"`, enforced by contract rules, builder,
+    and decoder; combining with `forward_result_to_person` is refused at
+    delegation intake, wire builder, and wire decoder) and to `task.result`
+    (allowed only on `completed` or `partial` outcomes, enforced by contract
+    rules, builder, decoder, and lead reconciliation). Supported kinds are
     `file_nonempty` and `json_file` (optional `required_keys`), kept in one
     typed contract module so future kinds stay additive while unknown future
     kinds decode as `UnsupportedCompletionCheckV1` (`not_checked`). Older `1.8`
-    workers and leads ignore the field; `HANDBACK_REQUEST_FIELDS` and `Task`
-    snapshots preserve checks across handbacks and restarts.
+    workers and leads ignore the field; `HANDBACK_REQUEST_FIELDS`, `Task`
+    snapshots, and `team_services` late-work adoption preserve checks and
+    outcomes across handbacks, restarts, and takeovers.
   - *Worker-side trusted evaluation:* Checks run only when the worker reports
     the task as finished (`ProgressState.COMPLETED`), off the event loop,
     through `custom_tools.file_access` with `include_one_time=False` plus byte
-    and time limits. Outcomes are saved once on the outbox action record so
-    retries reuse them without re-evaluating; if the task ended while checks
-    ran, the reply is dropped. Any failed check turns the outgoing result
-    `partial` with the failed check summary.
+    and time limits, after verifying the task's person/schedule identity when
+    present or claimed. A missing file is `failed` even when the person's
+    folder, a parent folder, or a data folder does not exist yet; JSON numbers
+    of any length parse while excessive nesting becomes `not_checked`.
+    Outcomes are saved once on the outbox action record (moving it to
+    `dispatching`) so retries reuse valid saved outcomes without
+    re-evaluating, while empty or damaged saved outcomes log a warning and
+    re-evaluate; if the task ended while checks ran, the reply is dropped as a
+    no-op so nothing touches task state, conversation turns, or the archive.
+    Any failed check turns the outgoing result `partial` with the failed check
+    summary.
   - *Lead-side comparison and views:* `compare_completion_check_outcomes`
-    matches reported outcomes against the lead's requested `(id, kind)` list
-    when the result arrives and when formatting the digest; missing outcomes
-    (older worker or failed/unfinished task) and mismatched kinds become
-    `not_checked` (`No outcome came with the result.`), never `passed`. History
-    and task summaries share `completion_checks_text`, the digest lists failed
-    and unchecked check ids plus a passed count, and structured logs emit only
-    `task_id`, `check_id`, `kind`, and `outcome`.
+    runs once when `task.result` arrives, accepting reported outcomes only for
+    `completed` or `partial` results not passed on from another task
+    (`forwarded_from_task_id`); missing outcomes, mismatched kinds, forwarded
+    results, and failed/cancelled outcomes become `not_checked`
+    (`No outcome came with the result.`), never `passed`. Checks and outcomes
+    are not copied into `WorkLedger` or its digest. Task summaries and parent
+    history share `completion_checks_text` (listing failed and unchecked items
+    first in history lines; deriving `not_checked` on the fly in summaries for
+    terminal subtasks that failed or were stopped on the lead's side, while
+    paused or open subtasks show none yet). Structured logs emit only
+    `task_id`, `check_id`, `kind`, `outcome`, and error type/errno without
+    paths or file contents.
 - **Minimal `worker_peer` exchange ledger and Protocol `1.3` receive/reply path (`custom_agents/context_engine/peer_exchange_ledger.py`, `custom_agents/protocol1_routing.py`, `custom_agents/protocol1_work.py`, `custom_agents/protocol1_work_bridge/setup_escalation.py`, `custom_agents/turn_action_outbox_runtime.py`, `custom_agents/sdk/strands/turn.py`):**
   - *Receive, reply, and Layer-2/Layer-3 verification:* Verified Protocol 1.3
     sideways peer `task.question` and `task.answer` frames populate a

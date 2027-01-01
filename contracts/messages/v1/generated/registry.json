@@ -6473,6 +6473,51 @@
         {
           "by": "id",
           "unique": "/body/completion_checks"
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/outcome/state",
+              "is": "failed"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/outcome/state",
+              "is": "cancelled"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/outcome/state",
+              "is": "paused"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/outcome/state",
+              "is": "yielded"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/outcome/state",
+              "is": "rejected"
+            }
+          ]
         }
       ],
       "class": "durable",

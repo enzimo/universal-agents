@@ -754,6 +754,8 @@ def decode_task_request_envelope(
     if (raw_checks := wire_optional(body.completion_checks)) is not None:
         if origin != "delegation":
             raise TaskRequestBindingError(f"completion_checks are forbidden on {origin!r} task.request frames")
+        if any(getattr(entry, "kind", None) == "forward_result_to_person" for entry in wire_optional(work.decisions_ahead) or ()):
+            raise TaskRequestBindingError(cc.COMPLETION_CHECKS_FORWARD_RESULT_CONFLICT)
         decoded_completion_checks = cc.decode_completion_checks_from_wire(
             [wire_dump(c) for c in raw_checks]
         )
@@ -1105,7 +1107,8 @@ def build_task_result_body(
         body["assumptions"] = encoded_assumptions
     if coordination:
         body["coordination"] = [dict(item) for item in coordination]
-    if task.completion_check_outcomes:
+    forwarded = bool(getattr(task.answer, "forwarded_from_task_id", None))
+    if task.completion_check_outcomes and outcome.get("state") in {"completed", "partial"} and not forwarded:
         body["completion_checks"] = [
             o.model_dump(mode="json", exclude_none=True) for o in task.completion_check_outcomes
         ]

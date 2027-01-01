@@ -43,8 +43,9 @@ partially for another reason), using only files the worker can read for that
 task. A `passed` check proves only that the file exists and is non-empty or
 valid JSON, not that its contents are correct. A `failed` check marks the
 result partial and lists what failed; `not_checked` means code could not
-verify the file (for example no access, one-time access, a link, a file over
-the size limit, a timeout, an older worker, or a task that did not finish).
+verify the file (for example no access, one-time access, a link outside the
+allowed folders, a file with several hard links, a file over the size limit,
+a timeout, an older worker, or a task that did not finish).
 
 ## How delegated work runs
 

@@ -241,10 +241,15 @@ def _for_writing(raw: str | Path, agent: Any, *, is_file: bool = True) -> FileLo
     return location
 
 
+def _root_missing(exc: UnsafePath) -> bool:
+    """Whether opening the trusted root failed solely because the directory does not exist yet."""
+    return exc.reason == safe_open.REASON_ROOT_UNAVAILABLE and isinstance(exc.__cause__, FileNotFoundError)
+
+
 def _translated(exc: UnsafePath, location: FileLocation) -> OSError:
     """A missing file stays ``FileNotFoundError``; every other refusal is a policy error."""
 
-    if exc.reason == safe_open.REASON_NOT_FOUND:
+    if exc.reason == safe_open.REASON_NOT_FOUND or _root_missing(exc):
         return FileNotFoundError(f"Not found: {location.path}")
     reason_code = _REASON_CODES.get(exc.reason, UNSAFE_PATH)
     logger.warning(
@@ -353,8 +358,11 @@ def status(raw: str | Path, *, agent: Any = None) -> tuple[FileLocation, os.stat
     """The checked location and its own status (a link is not followed); None when missing."""
 
     location = locate(raw, agent=agent, is_file=None)
-    with _safely(location):
-        return location, safe_open.entry_status(location.root, location.parts)
+    try:
+        with _safely(location):
+            return location, safe_open.entry_status(location.root, location.parts)
+    except FileNotFoundError:
+        return location, None
 
 
 def inspect_regular_file(
@@ -472,6 +480,8 @@ def check_readable_paths(
                 _check_spelling(roots, location.root, location.parts, check.target_id)
             with _safely(location):
                 safe_open.entry_status(location.root, location.parts)
+        except FileNotFoundError:
+            continue
         except PathPolicyError as exc:
             status_errors.append((index, exc))
     return status_errors

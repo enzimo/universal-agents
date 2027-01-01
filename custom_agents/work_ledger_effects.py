@@ -734,11 +734,6 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         raw_missing = _str_opt(outcome.get("missing"))
         if raw_missing:
             metadata_patch["result_missing"] = raw_missing
-        raw_checks = ctx.body.get("completion_checks")
-        if isinstance(raw_checks, list):
-            checks_list = [dict(item) for item in raw_checks if isinstance(item, Mapping)]
-            if checks_list:
-                metadata_patch["completion_check_outcomes"] = checks_list
         label_updates = (
             WorkLedgerLabelStateUpdate(
                 task_id=parent_task_id,
