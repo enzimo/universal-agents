@@ -2181,26 +2181,37 @@ def _close_upgraded_partial_delegated_subtasks_on_lane(
         subtask_info = manager.get_task_info(subtask_id)
         if subtask_info is None or subtask_info.state != ProgressState.PARTIAL:
             continue
-        closed_delegated_row = _close_open_delegated_row_for_upgrade(
-            agent,
-            team_id=team_id,
-            storage_settings=storage_settings,
-            subtask_id=subtask_id,
-        )
-        closed_thread_row = _close_open_thread_delegation_for_upgrade(
-            manager,
-            team_id=team_id,
-            owner_agent_id=owner_agent_id,
-            parent_task_id=parent_task_id,
-            subtask_id=subtask_id,
-            now_ts=now_ts,
-        )
-        added_parent_history = _ensure_partial_subtask_parent_history_for_upgrade(
-            manager,
-            parent_task_id=parent_task_id,
-            subtask_id=subtask_id,
-            subtask_info=subtask_info,
-        )
+        try:
+            closed_delegated_row = _close_open_delegated_row_for_upgrade(
+                agent,
+                team_id=team_id,
+                storage_settings=storage_settings,
+                subtask_id=subtask_id,
+            )
+            closed_thread_row = _close_open_thread_delegation_for_upgrade(
+                manager,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                parent_task_id=parent_task_id,
+                subtask_id=subtask_id,
+                now_ts=now_ts,
+            )
+            added_parent_history = _ensure_partial_subtask_parent_history_for_upgrade(
+                manager,
+                parent_task_id=parent_task_id,
+                subtask_id=subtask_id,
+                subtask_info=subtask_info,
+            )
+        except Exception:
+            agent.logger.exception(
+                "Upgrade step failed while closing pre-upgrade partial delegated subtask state. "
+                "event=upgrade_close_partial_delegated_subtask_failed agent_id=%s "
+                "parent_task_id=%s subtask_id=%s",
+                getattr(agent, "id", "-"),
+                parent_task_id,
+                subtask_id,
+            )
+            continue
         if closed_delegated_row or closed_thread_row or added_parent_history:
             agent.logger.info(
                 "Upgrade step closed pre-upgrade partial delegated subtask state during recovery. "

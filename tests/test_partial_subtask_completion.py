@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
+import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -19,6 +21,8 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
+from custom_agents.change_review_runtime import _change_review_waits
+from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
 from custom_agents.control_runtime import _pending_graph_subtasks
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.delegated_work_runtime import (
@@ -26,11 +30,17 @@ from custom_agents.delegated_work_runtime import (
     record_publication,
     register_delegated_task_endings,
 )
+from custom_agents.manager_control_runtime import _runtime_work_roots
+import custom_agents.runtime_recovery as runtime_recovery_module
 from custom_agents.runtime_recovery import _transition_recovered_tasks
+from custom_agents.scheduled_runtime import _active_task_for_scheduled_job
+from custom_agents.stuck_tasks import OwnerWork, StuckTasks
 from custom_agents.subtask_watchdog_runtime import (
+    _recover_stalled_subtasks,
     fail_subtask_and_reconcile_parent,
     resume_parent_task_if_ready,
 )
+from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_message_runtime import (
     _fail_delegated_subtask_after_pause_resolution,
@@ -43,7 +53,15 @@ from custom_agents.worker_handback_runtime import (
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3
-from custom_messages.contracts.task_v1 import Task, TaskAnswer
+from custom_messages.contracts.task_v1 import (
+    CHANGE_REVIEW_CASE_ID_KEY,
+    CHANGE_REVIEW_INTERRUPT_KIND,
+    CHANGE_REVIEW_REQUEST_ID_KEY,
+    Task,
+    TaskAnswer,
+    TaskQuery,
+)
+from custom_messages.contracts.worker_handoff_v1 import WorkerHandoffPacketV1
 from custom_messages.enums import (
     MessageMetaType,
     ObjectiveCompletionPolicy,
@@ -52,10 +70,14 @@ from custom_messages.enums import (
     ProgressState,
     RecoverablePauseTrigger,
     RequesterType,
+    TaskHistoryImportance,
+    TaskHistoryType,
 )
+from runtime_settings.stuck_tasks import StuckTaskSettings
 from storage.config import resolve_storage_settings
 from storage.delegated_task_repository import DELEGATED_FINISHED, DELEGATED_RUNNING
 from storage.task_runtime_state import is_task_finished_for_manager
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
 
 
 def _storage_settings(tmp_path: Path, name: str):
@@ -194,7 +216,7 @@ def _build_lead_harness(
 async def test_partial_subtask_response_closes_subtask_and_resumes_parent(
     tmp_path: Path,
 ) -> None:
-    """A delegated partial result (without completion checks) must close the subtask and wake the parent."""
+    """A delegated partial result must close the subtask and wake the parent."""
 
     parent_id = "task_parent_partial"
     subtask_id = "task_sub_partial"
@@ -717,3 +739,455 @@ async def test_upgrade_recovery_releases_waiting_parent_and_closes_pre_upgrade_p
     ]
     assert len(partial_entries_after) == 1
     assert not any("event=upgrade_closed_partial_delegated_subtask" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [ProgressState.COMPLETED, ProgressState.PARTIAL])
+async def test_runtime_helpers_exclude_finished_completed_or_partial_subtasks(
+    tmp_path: Path, state: ProgressState
+) -> None:
+    """Scheduled, control, change-review, and context-engine helpers treat COMPLETED/PARTIAL subtasks as finished."""
+
+    parent_id = "task_parent_helpers"
+    subtask_id = "task_sub_helpers"
+    sibling_id = "task_sub_helpers_active"
+    local_root_id = "task_root_partial_active"
+    lead, tm, conv_store, *_ = _build_lead_harness(
+        tmp_path,
+        db_name=f"helpers_{state.value}.db",
+        parent_id=parent_id,
+        subtask_id=subtask_id,
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Give the subtask a scheduled-job match, an owner match, a change-review blocker, and a handoff packet.
+    tm.append_history_entry(
+        subtask_id,
+        "Started for scheduled job",
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.NORMAL,
+        timestamp=now_iso,
+        details={"schedule_id": "sched_sub_1"},
+    )
+    sub_info = tm.get_task_info(subtask_id)
+    assert sub_info is not None
+    sub_info.owner_person_id = "person_alice"
+    sub_info.task.worker_handoff_packet = WorkerHandoffPacketV1(
+        root_task_id=parent_id,
+        parent_task_id=parent_id,
+        contract_summary="Stale finished subtask contract",
+    )
+    record_human_interaction_blocker(
+        tm,
+        subtask_id,
+        {
+            "kind": CHANGE_REVIEW_INTERRUPT_KIND,
+            CHANGE_REVIEW_REQUEST_ID_KEY: "req_cr_sub",
+            CHANGE_REVIEW_CASE_ID_KEY: "case_cr_sub",
+        },
+    )
+
+    # Positive controls while the subtask is still IN_PROGRESS (and parent is already terminal for _runtime_work_roots).
+    tm.update_main_task_state(parent_id, ProgressState.COMPLETED, now_iso)
+    assert (await _active_task_for_scheduled_job(lead, "sched_sub_1")).task.task_id == subtask_id
+    assert [r.task.task_id for r in await _runtime_work_roots(lead, "person_alice")] == [parent_id]
+    assert _change_review_waits(lead) == [(subtask_id, "req_cr_sub", "case_cr_sub")]
+
+    # Finish the subtask in COMPLETED or PARTIAL: all three callers must now exclude it.
+    tm.update_main_task_state(subtask_id, state, now_iso)
+    assert await _active_task_for_scheduled_job(lead, "sched_sub_1") is None
+    assert await _runtime_work_roots(lead, "person_alice") == []
+    assert _change_review_waits(lead) == []
+
+    # Context engine peer-contract rendering prefers an active sibling over the finished COMPLETED/PARTIAL subtask.
+    sibling_task = Task(
+        task_id=sibling_id,
+        parent_task_id=parent_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Active sibling work",
+        worker_handoff_packet=WorkerHandoffPacketV1(
+            root_task_id=parent_id,
+            parent_task_id=parent_id,
+            contract_summary="Active sibling peer contract",
+        ),
+    )
+    tm.add_subtask(
+        parent_id,
+        sibling_task,
+        MessageHeader(from_agent_id="lead_1", to_agent_id="worker_2"),
+        MessageMeta(conversation_id="conv_partial_1"),
+    )
+    tm.update_main_task_state(sibling_id, ProgressState.IN_PROGRESS, now_iso)
+    engine = DefaultContextEngine(
+        agent_id=lead.id,
+        logger=lead.logger,
+        task_manager=tm,
+        conversation_store=conv_store,
+        conversation_compactor=None,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _p=None: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: None,
+        ),
+    )
+    rendered = engine._render_worker_peer_contract_context(parent_id)
+    assert "Active sibling peer contract" in rendered
+    assert "Stale finished subtask contract" not in rendered
+
+    # Local root task in PARTIAL remains active for scheduled-job overlap and change-review waits.
+    local_root = Task(
+        task_id=local_root_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Local root work",
+    )
+    tm.add_task(
+        task=local_root,
+        header=MessageHeader(
+            from_routing_path="/team/team_alpha/user/person_alice",
+            to_routing_path="/team/team_alpha/agent/lead_1",
+        ),
+        meta=MessageMeta(conversation_id="conv_local_root", requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="person_alice",
+    )
+    tm.append_history_entry(
+        local_root_id,
+        "Started scheduled root",
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.NORMAL,
+        timestamp=now_iso,
+        details={"schedule_id": "sched_root_1"},
+    )
+    record_human_interaction_blocker(
+        tm,
+        local_root_id,
+        {
+            "kind": CHANGE_REVIEW_INTERRUPT_KIND,
+            CHANGE_REVIEW_REQUEST_ID_KEY: "req_cr_root",
+            CHANGE_REVIEW_CASE_ID_KEY: "case_cr_root",
+        },
+    )
+    tm.update_main_task_state(local_root_id, ProgressState.PARTIAL, now_iso)
+    assert (await _active_task_for_scheduled_job(lead, "sched_root_1")).task.task_id == local_root_id
+    assert _change_review_waits(lead) == [(local_root_id, "req_cr_root", "case_cr_root")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [ProgressState.COMPLETED, ProgressState.PARTIAL])
+async def test_watchdog_overdue_query_loop_skips_finished_completed_or_partial_subtask(
+    tmp_path: Path, state: ProgressState
+) -> None:
+    """The watchdog's overdue TaskQuery loop skips finished COMPLETED/PARTIAL subtasks instead of failing them."""
+
+    parent_id = "task_parent_wd_query"
+    subtask_id = "task_sub_wd_query"
+    lead, tm, conv_store, *_ = _build_lead_harness(
+        tmp_path,
+        db_name=f"wd_query_{state.value}.db",
+        parent_id=parent_id,
+        subtask_id=subtask_id,
+    )
+    old_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    # Attach an overdue pending TaskQuery to the subtask before finishing it.
+    query = TaskQuery(
+        task_query_id="tq_overdue_1",
+        task_id=subtask_id,
+        query_type=MessageMetaType.REQUEST,
+        message="Need clarification",
+    )
+    tm.add_task_query(subtask_id, query)
+    tm.append_history_entry(
+        subtask_id,
+        "Asked question",
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.NORMAL,
+        related_task_id=query.task_query_id,
+        timestamp=old_ts,
+        details={"query_type": MessageMetaType.REQUEST.value},
+    )
+    tm.update_main_task_state(subtask_id, state, now_iso)
+    assert tm.get_latest_pending_task_query(subtask_id) is not None
+
+    async def _noop_async(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
+    lead.paused = False
+    lead.subtask_timeout_seconds = 60
+    lead.protocol1 = AgentProtocol1Collaborators()
+    lead.worker_pool_state = AgentWorkerPoolState()
+    lead.runtime_housekeeping = AgentRuntimeHousekeepingState()
+    lead.stores = SimpleNamespace(
+        conversation_store=conv_store,
+        conversation_compactor=None,
+        conversation_artifact_offloader=None,
+        conversation_summary_generator=None,
+        artifact_repository=None,
+    )
+    lead.notify_context_after_turn = _noop_async
+    lead.send_task_error_response = _noop_async
+    lead.is_team_lead = False
+
+    await _recover_stalled_subtasks(lead)
+
+    after = tm.get_task_info(subtask_id)
+    assert after is not None
+    assert after.state == state
+
+
+@pytest.mark.parametrize("state", [ProgressState.COMPLETED, ProgressState.PARTIAL])
+def test_stuck_tasks_omits_finished_completed_or_partial_subtask_and_keeps_partial_root(
+    tmp_path: Path, state: ProgressState
+) -> None:
+    """StuckTasks.held_tasks and _owners_gone exclude finished COMPLETED/PARTIAL subtasks and keep PARTIAL roots."""
+
+    parent_id = "task_parent_stuck"
+    subtask_id = "task_sub_stuck"
+    local_root_id = "task_root_partial_stuck"
+    lead, tm, *_ = _build_lead_harness(
+        tmp_path,
+        db_name=f"stuck_{state.value}.db",
+        parent_id=parent_id,
+        subtask_id=subtask_id,
+    )
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    tm.add_task(
+        task=Task(task_id=local_root_id, task_type=MessageMetaType.REQUEST, problem_statement="Local partial root"),
+        header=MessageHeader(
+            from_routing_path="/team/team_alpha/user/person_alice",
+            to_routing_path="/team/team_alpha/agent/lead_1",
+        ),
+        meta=MessageMeta(conversation_id="conv_stuck_root", requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="person_alice",
+    )
+    tm.update_main_task_state(subtask_id, state, now_iso)
+    tm.update_main_task_state(local_root_id, ProgressState.PARTIAL, now_iso)
+
+    snapshot = RuntimeSnapshotV3.model_validate(tm.runtime_snapshot_coordinator._export_runtime_state())
+    owner = OwnerWork(
+        owner_agent_id=lead.id,
+        owner_named_agent_type="TeamArchitect",
+        updated_at=now - timedelta(hours=1),
+        snapshot=snapshot,
+    )
+
+    held = StuckTasks.held_tasks([owner])
+    assert subtask_id not in held
+    assert parent_id in held
+    assert local_root_id in held
+
+    checker = StuckTasks(lead, StuckTaskSettings())
+    checker.owner_gone_since = lambda _owner, _now: now - timedelta(hours=1)
+    lead.runtime_housekeeping = AgentRuntimeHousekeepingState()
+    reported: list[tuple[str, str]] = []
+    checker._owners_gone(
+        [owner],
+        held,
+        now,
+        lambda task, reason, _since: reported.append((task.record.task_id, reason)),
+    )
+    reported_ids = {task_id for task_id, _reason in reported}
+    assert subtask_id not in reported_ids
+    assert parent_id in reported_ids
+    assert local_root_id in reported_ids
+
+
+@pytest.mark.asyncio
+async def test_upgrade_recovery_partial_subtask_failure_continues_to_remaining_subtasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A per-subtask write failure in the upgrade step logs parent/subtask ids and still closes later subtasks."""
+
+    parent_id = "task_parent_upgrade_err"
+    sub1_id = "task_sub_upgrade_1"
+    sub2_id = "task_sub_upgrade_2"
+    db_name = "upgrade_partial_err.db"
+    db_path = tmp_path / db_name
+    lead, tm, *_ = _build_lead_harness(
+        tmp_path,
+        db_name=db_name,
+        parent_id=parent_id,
+        subtask_id=sub1_id,
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    tm.add_subtask(
+        parent_id,
+        Task(
+            task_id=sub2_id,
+            parent_task_id=parent_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Write section 3",
+        ),
+        MessageHeader(
+            from_routing_path="/team/team_alpha/agent/lead_1",
+            to_routing_path="/team/team_alpha/agent/worker_2",
+            to_agent_id="worker_2",
+        ),
+        MessageMeta(
+            msg_correlation_id="corr_sub_2",
+            conversation_id="conv_partial_1",
+            requester_type=RequesterType.AGENT_REQUESTER,
+            to_agent_name="ResearchAgent",
+            to_named_agent_type="ResearchAgent",
+        ),
+    )
+    tm.update_main_task_state(sub2_id, ProgressState.IN_PROGRESS, now_iso)
+
+    for seq, sid in enumerate((sub1_id, sub2_id), start=1):
+        record_publication(
+            lead,
+            subtask_id=sid,
+            parent_task_id=parent_id,
+            named_agent_type="ResearchAgent",
+            target_agent_name="ResearchAgent",
+            publish_sequence=seq,
+        )
+        info = tm.get_task_info(sid)
+        assert info is not None
+        info.task.errors = [f"Missing part for {sid}"]
+        tm.update_main_task_state(sid, ProgressState.PARTIAL, now_iso)
+
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE agent_task_thread_delegations SET status = 'open' "
+            "WHERE team_id = 'team_alpha' AND owner_agent_id = 'lead_1' AND child_task_id IN (?, ?)",
+            (sub1_id, sub2_id),
+        )
+        conn.commit()
+
+    tm2 = TaskManager(db_path=str(db_path), storage_settings=_storage_settings(tmp_path, db_name))
+    tm2.set_owner_identity(
+        agent_id="lead_1",
+        agent_name="TeamArchitect",
+        team_id="team_alpha",
+        named_agent_type="TeamArchitect",
+    )
+    tm2.runtime_snapshot_coordinator.restore_runtime_state()
+    lead.task_manager = tm2
+    lead._delegated_task_repository = None
+    lead.protocol1 = AgentProtocol1Collaborators()
+    lead.worker_pool_state = AgentWorkerPoolState()
+    lead.runtime_housekeeping = AgentRuntimeHousekeepingState()
+    lead.is_team_lead = False
+    lead.recovery_retry_deadline_seconds = lambda: None
+    lead.paused = False
+    register_delegated_task_endings(lead)
+
+    real_close_thread = runtime_recovery_module._close_open_thread_delegation_for_upgrade
+
+    def _fail_first_subtask(*args: Any, **kwargs: Any) -> bool:
+        if kwargs.get("subtask_id") == sub1_id:
+            raise sqlite3.OperationalError("database is locked")
+        return real_close_thread(*args, **kwargs)
+
+    monkeypatch.setattr(
+        runtime_recovery_module,
+        "_close_open_thread_delegation_for_upgrade",
+        _fail_first_subtask,
+    )
+
+    with caplog.at_level(logging.ERROR, logger=lead.logger.name):
+        await _transition_recovered_tasks(lead)
+
+    # S2 was still closed completely despite S1 raising on its thread-delegation write.
+    assert delegated_tasks(lead).get("team_alpha", sub2_id).status == DELEGATED_FINISHED
+    thread_rows = {
+        row.child_task_id: row.status
+        for row in tm2.runtime_state_store.list_task_thread_delegations(
+            team_id="team_alpha", owner_agent_id="lead_1", parent_task_id=parent_id
+        )
+    }
+    assert thread_rows[sub2_id] == "closed"
+    parent_summaries = [entry.summary for entry in tm2.get_task_history_entries(parent_id)]
+    assert any(sub2_id in summary and "finished partially" in summary for summary in parent_summaries)
+    assert any(
+        "event=upgrade_close_partial_delegated_subtask_failed" in rec.message
+        and f"parent_task_id={parent_id}" in rec.message
+        and f"subtask_id={sub1_id}" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_is_task_finished_for_manager_requires_real_manager_attributes() -> None:
+    """Missing task_state or is_terminal_state fails loudly instead of silently reporting not finished."""
+
+    with pytest.raises(AttributeError):
+        is_task_finished_for_manager(SimpleNamespace(), "t1", ProgressState.COMPLETED)
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.parametrize("state", [ProgressState.COMPLETED, ProgressState.PARTIAL])
+def test_postgres_thread_delegation_row_closes_for_completed_or_partial_subtask(
+    state: ProgressState,
+) -> None:
+    """PostgreSQL runtime-state write path closes agent_task_thread_delegations on COMPLETED and PARTIAL subtasks."""
+
+    from psycopg.conninfo import make_conninfo
+    from storage.postgres_connection import connect_postgres
+
+    base_dsn = (
+        os.environ.get("LIVE_TEST_POSTGRES_DSN")
+        or os.environ.get("TEST_POSTGRES_DSN")
+        or ""
+    ).strip()
+    if not base_dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN or TEST_POSTGRES_DSN required")
+
+    schema = f"ua_partial_sub_{uuid4().hex[:12]}"
+    with connect_postgres(base_dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    scoped_dsn = make_conninfo(base_dsn, options=f"-csearch_path={schema}")
+    settings = resolve_storage_settings(
+        {"backend": STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_POSTGRES: {"dsn": scoped_dsn}}
+    )
+    parent_id = f"pg_parent_{state.value}"
+    subtask_id = f"pg_sub_{state.value}"
+    try:
+        tm = TaskManager(db_path="unused.db", storage_settings=settings)
+        tm.set_owner_identity(
+            agent_id="lead_pg_1",
+            agent_name="TeamArchitect",
+            team_id="team_pg_alpha",
+            named_agent_type="TeamArchitect",
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        tm.add_task(
+            task=Task(task_id=parent_id, task_type=MessageMetaType.REQUEST, problem_statement="Parent work"),
+            header=MessageHeader(
+                from_routing_path="/team/team_pg_alpha/user/person_alice",
+                to_routing_path="/team/team_pg_alpha/agent/lead_pg_1",
+            ),
+            meta=MessageMeta(conversation_id="conv_pg_1", requester_type=RequesterType.USER_REQUESTER),
+            owner_person_id="person_alice",
+        )
+        tm.update_main_task_state(parent_id, ProgressState.WAITING, now_iso)
+        tm.add_subtask(
+            parent_id,
+            Task(
+                task_id=subtask_id,
+                parent_task_id=parent_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Subtask work",
+            ),
+            MessageHeader(from_agent_id="lead_pg_1", to_agent_id="worker_pg_1"),
+            MessageMeta(conversation_id="conv_pg_1"),
+        )
+        tm.update_main_task_state(subtask_id, ProgressState.IN_PROGRESS, now_iso)
+        tm.update_main_task_state(subtask_id, state, now_iso)
+
+        rows = tm.runtime_state_store.list_task_thread_delegations(
+            team_id="team_pg_alpha",
+            owner_agent_id="lead_pg_1",
+            parent_task_id=parent_id,
+        )
+        assert [row.status for row in rows if row.child_task_id == subtask_id] == ["closed"]
+
+        # Local root task entering PARTIAL remains non-terminal on PostgreSQL as well.
+        tm.update_main_task_state(parent_id, ProgressState.PARTIAL, now_iso)
+        assert tm.is_terminal_state(tm.get_task_info(parent_id).state) is False
+    finally:
+        with connect_postgres(base_dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

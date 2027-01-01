@@ -67,17 +67,11 @@ def is_task_finished_for_manager(
     state: Any,
 ) -> bool:
     """Apply the single delegated-vs-local terminal rule for ``task_id`` on ``manager``."""
-    task_state = getattr(manager, "task_state", None)
-    if task_state is None:
-        get_parent = getattr(manager, "get_parent_task_id", None)
-        if callable(get_parent) and get_parent(task_id) is not None:
-            return is_subtask_terminal_state(state)
-    is_terminal = getattr(manager, "is_terminal_state", None)
     return is_task_finished_in_state(
-        task_state,
+        manager.task_state,
         task_id,
         state,
-        is_terminal_state=is_terminal if callable(is_terminal) else (lambda _s: False),
+        is_terminal_state=manager.is_terminal_state,
     )
 
 

@@ -114,7 +114,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     TaskSnapshotRecord,
     decode_runtime_snapshot,
 )
-from custom_messages.enums import ProgressState, TaskHistoryType
+from custom_messages.enums import ProgressState, SUBTASK_TERMINAL_STATES, TaskHistoryType
 from runtime_settings.stuck_tasks import StuckTaskSettings
 from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckSubjectKind, StuckWorkIncidentV1
@@ -244,11 +244,18 @@ class StuckTasks:
         return owners
 
     @staticmethod
+    def _is_record_finished(snapshot: RuntimeSnapshotV3, record: TaskSnapshotRecord) -> bool:
+        """Delegated subtask records finish in SUBTASK_TERMINAL_STATES (including PARTIAL); root tasks keep PARTIAL open."""
+        if record.task_id in snapshot.subtask_to_parent_map:
+            return record.state in SUBTASK_TERMINAL_STATES
+        return record.state in TERMINAL_STATES
+
+    @staticmethod
     def held_tasks(owners: Iterable[OwnerWork]) -> dict[str, HeldTask]:
         held: dict[str, HeldTask] = {}
         for owner in owners:
             for record in owner.snapshot.tasks:
-                if record.state not in TERMINAL_STATES:
+                if not StuckTasks._is_record_finished(owner.snapshot, record):
                     held[record.task_id] = HeldTask(owner.owner_agent_id, owner.owner_named_agent_type, record)
         return held
 
@@ -457,7 +464,7 @@ class StuckTasks:
                 live.add(owner.owner_agent_id)
                 continue
             for record in owner.snapshot.tasks:
-                if record.state not in TERMINAL_STATES:
+                if not self._is_record_finished(owner.snapshot, record):
                     add(held[record.task_id], TASK_OWNER_GONE, gone_since)
         return live
 
