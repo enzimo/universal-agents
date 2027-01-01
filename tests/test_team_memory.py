@@ -46,6 +46,8 @@ from tests.test_pinned_memory_stale_edits import _storage as memory_storage
 
 TEAM = "team_one"
 NOW = datetime(2026, 11, 4, 9, 0, tzinfo=timezone.utc)
+# Lists leave out expired facts by the computer's clock, not by the team's, so a
+# fact that must stay listed expires in 2999.
 ADA, BO, CY = "p-AdaAdaAdaAdaAdaAdaAdaA", "p-BoBoBoBoBoBoBoBoBoBoBo", "p-CyCyCyCyCyCyCyCyCyCyCy"
 DI = "p-DiDiDiDiDiDiDiDiDiDiDi"
 PEOPLE = {ADA: "Ada Admin", BO: "Bo Member", CY: "Cy Gone", DI: "Di Removed"}
@@ -184,9 +186,9 @@ def test_a_change_based_on_an_older_read_names_the_current_version(memory: Memor
 
 def test_times_paging_undo_and_clearing_an_expiry(memory: MemoryOperations) -> None:
     created = create(memory, "Travels in May next year.", valid_from="2026-01-01T00:00:00.000Z",
-                     expires="2027-06-01T00:00:00.000Z")
+                     expires="2999-06-01T00:00:00.000Z")
     assert (created["fact"]["valid_from"], created["fact"]["expires"]) == ("2026-01-01T00:00:00.000Z",
-                                                                           "2027-06-01T00:00:00.000Z")
+                                                                           "2999-06-01T00:00:00.000Z")
     cleared = ask(memory, "memory.replace", {"bank": "usermem", "memory_id": 1, "clear_expiry": True},
                   request_id="cmd-clear")
     assert "expires" not in cleared["fact"]
@@ -199,7 +201,7 @@ def test_times_paging_undo_and_clearing_an_expiry(memory: MemoryOperations) -> N
     assert undone["outcome"] == "changed_since_read"  # the fact changed after that event
     latest = ask(memory, "memory.undo", {"bank": "usermem", "event_id": cleared["event_id"]}, request_id="cmd-u2")
     assert latest["outcome"] == "ok" and latest["undone_event_type"] == "replace"
-    assert latest["fact"]["expires"] == "2027-06-01T00:00:00.000Z"
+    assert latest["fact"]["expires"] == "2999-06-01T00:00:00.000Z"
 
 
 def test_the_outcome_table_is_created_on_an_older_database(tmp_path: Path) -> None:
@@ -464,24 +466,24 @@ def test_a_change_and_its_stored_reply_are_one_transaction(team: Team, monkeypat
 
 
 def test_clearing_an_expiry_and_naming_one_together_is_refused(memory: MemoryOperations) -> None:
-    create(memory, "Travels in May.", expires="2027-06-01T00:00:00.000Z")
-    both = {"bank": "usermem", "memory_id": 1, "clear_expiry": True, "expires": "2027-07-01T00:00:00.000Z"}
+    create(memory, "Travels in May.", expires="2999-06-01T00:00:00.000Z")
+    both = {"bank": "usermem", "memory_id": 1, "clear_expiry": True, "expires": "2999-07-01T00:00:00.000Z"}
     refused = ask(memory, "memory.replace", both, request_id="cmd-both")
     assert refused["outcome"] == "invalid_request" and "not both" in refused["message"]
-    assert listed(memory)["facts"][0]["expires"] == "2027-06-01T00:00:00.000Z"
+    assert listed(memory)["facts"][0]["expires"] == "2999-06-01T00:00:00.000Z"
 
 
 def test_a_stored_time_without_a_time_zone_is_read_as_utc(team: Team) -> None:
-    create(team.memory, "Office move.", valid_from="2026-01-01T09:00:00.000Z", expires="2027-01-01T00:00:00.000Z")
+    create(team.memory, "Office move.", valid_from="2026-01-01T09:00:00.000Z", expires="2999-01-01T00:00:00.000Z")
     # As imports before 0.10 wrote them.
     with database(team.storage) as (conn, p):
         conn.execute(f"UPDATE pinned_memory_facts_active SET valid_from_utc = {p}, invalid_after_utc = {p} "
-                     f"WHERE memory_id = 1", ("2026-01-01T09:00:00", "2027-01-01T00:00:00"))
+                     f"WHERE memory_id = 1", ("2026-01-01T09:00:00", "2999-01-01T00:00:00"))
         conn.commit()
     (from_list,) = listed(team.memory)["facts"]
     from_show = ask(team.memory, "memory.show", {"bank": "usermem", "memory_id": 1}, request_id="cmd-show")["fact"]
     for fact in (from_list, from_show):
-        assert (fact["valid_from"], fact["expires"]) == ("2026-01-01T09:00:00.000Z", "2027-01-01T00:00:00.000Z")
+        assert (fact["valid_from"], fact["expires"]) == ("2026-01-01T09:00:00.000Z", "2999-01-01T00:00:00.000Z")
 
 
 # -- who a command acts for -----------------------------------------------------------------------------------
