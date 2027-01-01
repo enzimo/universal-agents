@@ -23,6 +23,7 @@ from runtime_settings.telemetry import (
     PREVIEW_MAX_CHARS_MAX,
     PREVIEW_MAX_CHARS_MIN,
 )
+from runtime_settings.repeated_call_guard_contract import DEFAULT_REPEATED_CALL_GUARD
 from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION
 from runtime_settings.values import deep_merge_dicts
 from runtime_settings.values import (
@@ -245,6 +246,7 @@ def _project_agent(
         "tool_allowlist": agent_cfg.get("tool_allowlist"),
         "tool_blocklist": list(agent_cfg.get("tool_blocklist", []) or []),
         "tool_presentation": agent_cfg.get("tool_presentation", DEFAULT_TOOL_PRESENTATION),
+        "repeated_call_guard": agent_cfg.get("repeated_call_guard", DEFAULT_REPEATED_CALL_GUARD),
         "network_public_origin": network_public_origin,
         "internal_website_base_url": internal_website_base_url,
         "internal_website_docs_root": internal_website_cfg.get("docs_root"),

@@ -492,6 +492,11 @@
           "title": "Prompt Skill Description Limit",
           "type": "integer"
         },
+        "repeated_call_guard": {
+          "default": "observe",
+          "title": "Repeated Call Guard",
+          "type": "string"
+        },
         "request_conflict_checks": {
           "default": true,
           "title": "Request Conflict Checks",
@@ -853,6 +858,18 @@
           ],
           "default": null,
           "title": "Prompt Skill Description Limit"
+        },
+        "repeated_call_guard": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Repeated Call Guard"
         },
         "restart_executing_task_grace_seconds": {
           "anyOf": [

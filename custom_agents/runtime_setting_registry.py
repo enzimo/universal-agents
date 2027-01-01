@@ -17,6 +17,7 @@ from custom_messages.contracts.runtime_v1 import (
     RESTART_SCOPE_MANAGER,
     RESTART_SCOPE_NONE,
 )
+from runtime_settings.repeated_call_guard_contract import REPEATED_CALL_GUARD_MODES
 from runtime_settings.schedule_workers import SCHEDULE_WORKER_ELIGIBILITY_PATH
 
 # Settings under these two prefixes that are stored in LLM_OVERRIDES.yaml need
@@ -735,6 +736,17 @@ _DEFINITIONS = [
         minimum=1,
         maximum=1_000,
         summary="Cumulative tool calls across one local reasoning pass, not per model turn.",
+    ),
+    _setting(
+        "agent.repeated_call_guard",
+        "str",
+        SettingPersistenceTarget.INSTANCE_CONFIG,
+        SettingTargetScope.TEAM,
+        TEAM_ONLY,
+        restart_scope=RESTART_SCOPE_MANAGER,
+        choices=REPEATED_CALL_GUARD_MODES,
+        max_utf8_bytes=16,
+        summary="How to handle consecutive identical tool calls returning the same result: observe (default, count and log), enforce (warn on 3rd, refuse 4th+), or off.",
     ),
     _setting(
         "agent.max_tool_result_tokens_per_call",
