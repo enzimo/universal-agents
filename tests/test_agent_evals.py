@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import random
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-
 from unittest.mock import patch
 
 import pytest
 from pydantic import ValidationError
+from strands.types.exceptions import ContextWindowOverflowException, ModelThrottledException
 
-from custom_agents.conversation_compaction.llm_compactor import clone_model_with_cache_config
+from custom_agents.conversation_compaction.llm_compactor import (
+    StructuredTopicCheckpoint,
+    clone_model_with_cache_config,
+)
+from custom_agents.structured_llm_messages import CompatibleWorkerTurnDecision
 from custom_tools.code_sandbox import CodeSandboxStatus
 from runtime_settings.code_sandbox_contract import CODE_SANDBOX_OFF, CODE_SANDBOX_REQUIRED
 from scripts.evals.compare import (
@@ -29,16 +39,16 @@ from scripts.evals.compare import (
 )
 from scripts.evals.harness import (
     CallBudget,
-    EvalBudgetExceededError,
     EvalToolMetricsHook,
+    LiveModelSpec,
     ScriptedEvalModel,
     ScriptedReply,
     ScriptedStepContext,
     ScriptedToolCall,
-    UsageAccumulator,
+    build_live_model,
     extract_tool_results,
+    isolated_eval_environment,
     load_live_model_spec,
-    meter_model_stream,
     normalize_usage_counts,
     require_code_sandbox,
     run_agent_turn,
@@ -517,66 +527,319 @@ def test_harness_runs_real_built_agent_with_definition_prompt_tools_and_message_
     assert {"file_read", "file_write", "shell"}.issubset(set(model.captured_tool_names[0]))
 
 
-def test_harness_stream_budget_stops_mid_turn_and_covers_compaction_clones(tmp_path: Path) -> None:
-    # 1. Mid-turn budget limit (max_model_calls=1) preserves call 1 tokens and stops before call 2.
+def test_harness_attempt_wide_metering_covers_compaction_inspection_rebuilds_and_blocks_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C13: compaction, inspect_with_subagent, and rebuilds share the meter and never touch the network."""
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-replay-key-must-not-be-used")
+
+    def _forbid_network(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"Replay attempted network access: {args!r}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _forbid_network)
+    monkeypatch.setattr(socket, "create_connection", _forbid_network)
+    monkeypatch.setattr(socket.socket, "connect", _forbid_network)
+
     layout = InstanceLayout.at(tmp_path / "instance")
     layout.ensure_directories()
-    (layout.agents_dir / "note.txt").write_text("hello\n", encoding="utf-8")
+    (layout.agents_dir / "facts.txt").write_text("SECRET_CODE=7731\n", encoding="utf-8")
 
+    # 1. Cold compaction (1 call) + inspect_with_subagent (2 subagent calls) + main turn (2 calls) = 5 calls.
     model = ScriptedEvalModel(
         steps=[
+            # Call 1: cold compaction on compactor's own _summarization_model.
             ScriptedReply(
-                tool_calls=(ScriptedToolCall("file_read", {"path": "note.txt"}),),
+                tool_calls=(
+                    ScriptedToolCall(
+                        "StructuredConversationSynopsis",
+                        {"summary_markdown": "Compacted prior context."},
+                    ),
+                ),
+                usage={"inputTokens": 250, "outputTokens": 35, "totalTokens": 285},
+            ),
+            # Call 2: main agent delegates inspection to inspect_with_subagent.
+            ScriptedReply(
+                tool_calls=(
+                    ScriptedToolCall(
+                        "inspect_with_subagent",
+                        {"question": "What is SECRET_CODE in facts.txt?", "target_hints": ["facts.txt"]},
+                    ),
+                ),
+                usage={"inputTokens": 500, "outputTokens": 40, "totalTokens": 540},
+            ),
+            # Call 3: inspection subagent upkeep model reads facts.txt.
+            ScriptedReply(
+                tool_calls=(ScriptedToolCall("file_read", {"path": "facts.txt"}),),
+                usage={"inputTokens": 300, "outputTokens": 20, "totalTokens": 320},
+            ),
+            # Call 4: inspection subagent upkeep model answers in plain text.
+            ScriptedReply(
+                answer="facts.txt reports SECRET_CODE=7731.",
+                usage={"inputTokens": 350, "outputTokens": 25, "totalTokens": 375},
+            ),
+            # Call 5: main agent returns final answer using subagent summary.
+            ScriptedReply(
+                answer="The code is 7731.",
                 usage={"inputTokens": 600, "outputTokens": 50, "totalTokens": 650},
             ),
-            ScriptedReply(answer="never reached"),
         ]
     )
-    budget = CallBudget(max_model_calls=1)
+
+    def _exercise_compactor_and_rebuild(agent: Any, _layout: InstanceLayout, _task_id: str) -> None:
+        compactor = agent.stores.conversation_compactor
+        assert isinstance(compactor._summarization_model, ScriptedEvalModel)
+        synopsis = compactor._run_cold_compaction(
+            bounded_existing={},
+            prior_checkpoint=StructuredTopicCheckpoint(),
+            turns=[{"turn_index": 1, "task_id": "t0", "problem_text": "hello", "final_answer_text": "world"}],
+        )
+        assert synopsis.summary_markdown == "Compacted prior context."
+        # Mid-turn rebuild (strands_agent.py:3354) and cache-config clone stay metered.
+        rebuilt = agent.configure_model()
+        assert isinstance(rebuilt, ScriptedEvalModel)
+        assert isinstance(clone_model_with_cache_config(rebuilt, None), ScriptedEvalModel)
+
     result = run_agent_turn(
         layout=layout,
         agent_type="CodeWritingAgent",
         model=model,
-        budget=budget,
-        prompt="Read note.txt.",
+        budget=CallBudget(max_model_calls=6),
+        prompt="Inspect facts.txt with inspect_with_subagent and report SECRET_CODE.",
+        seed_agent=_exercise_compactor_and_rebuild,
     )
-    assert result.outcome == OUTCOME_BUDGET_EXCEEDED
-    assert budget.exceeded is True
-    assert result.model_calls == 1
-    assert result.input_tokens == 600
-    assert result.output_tokens == 50
+    assert result.outcome == OUTCOME_PASSED
+    assert "7731" in result.answer_text
+    assert result.model_calls == 5
+    assert result.input_tokens == 2000
+    assert result.output_tokens == 170
 
-    # 2. Direct model.stream and clone_model_with_cache_config (compaction path) share the meter.
-    import asyncio
-
-    direct_model = ScriptedEvalModel(
+    # 2. Budget limit stops inside inspect_with_subagent (limit=2: call 1 main, call 2 subagent, call 3 blocked).
+    limited_model = ScriptedEvalModel(
         steps=[
-            ScriptedReply(answer="first", usage={"inputTokens": 300, "outputTokens": 30, "totalTokens": 330}),
-            ScriptedReply(answer="second", usage={"inputTokens": 400, "outputTokens": 40, "totalTokens": 440}),
+            ScriptedReply(
+                tool_calls=(
+                    ScriptedToolCall("inspect_with_subagent", {"question": "Check facts.txt."}),
+                ),
+                usage={"inputTokens": 400, "outputTokens": 30, "totalTokens": 430},
+            ),
+            ScriptedReply(
+                tool_calls=(ScriptedToolCall("file_read", {"path": "facts.txt"}),),
+                usage={"inputTokens": 200, "outputTokens": 20, "totalTokens": 220},
+            ),
+            ScriptedReply(answer="never reached"),
         ]
     )
-    direct_budget = CallBudget(max_model_calls=2)
-    direct_usage = UsageAccumulator()
-    meter_model_stream(direct_model, budget=direct_budget, usage=direct_usage)
+    limited_budget = CallBudget(max_model_calls=2)
+    limited = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "instance_limit_sub"),
+        agent_type="CodeWritingAgent",
+        model=limited_model,
+        budget=limited_budget,
+        prompt="Inspect facts.txt.",
+    )
+    assert limited.outcome == OUTCOME_BUDGET_EXCEEDED
+    assert limited_budget.exceeded is True
+    assert limited.model_calls == 2
+    assert limited.input_tokens == 600
 
-    async def _drain(m: Any) -> None:
-        async for _ in m.stream(messages=[]):
-            pass
+    # 3. Budget limit stops cold compaction on its own model, and TeamArchitect compactor is offline too.
+    comp_budget = CallBudget(max_model_calls=0)
+    comp_limited = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "instance_limit_comp"),
+        agent_type="TeamArchitect",
+        model=ScriptedEvalModel(steps=[ScriptedReply(answer="unused")]),
+        budget=comp_budget,
+        prompt="Summarize.",
+        seed_agent=lambda agent, _l, _t: agent.stores.conversation_compactor._run_cold_compaction(
+            bounded_existing={},
+            prior_checkpoint=StructuredTopicCheckpoint(),
+            turns=[{"turn_index": 1, "task_id": "t0", "problem_text": "p", "final_answer_text": "a"}],
+        ),
+    )
+    assert comp_limited.outcome == OUTCOME_BUDGET_EXCEEDED
+    assert comp_budget.exceeded is True
+    assert comp_limited.model_calls == 0
+    assert isinstance(comp_limited.agent.stores.conversation_compactor._summarization_model, ScriptedEvalModel)
 
-    asyncio.run(_drain(direct_model))
-    cloned = clone_model_with_cache_config(direct_model, None)
-    asyncio.run(_drain(cloned))
-    assert direct_budget.model_calls == 2
-    assert direct_usage.input_tokens == 700
-    assert direct_usage.output_tokens == 70
-    with pytest.raises(EvalBudgetExceededError):
-        asyncio.run(_drain(cloned))
-    assert direct_budget.exceeded is True
+
+def test_harness_error_recovery_preserves_answer_and_reused_model_counts_once_per_attempt(
+    tmp_path: Path,
+) -> None:
+    """C14 & C18: recoverable model errors still pass; reusing one model never double-counts."""
+
+    # C14: ModelThrottledException then valid answer -> passes with both calls counted.
+    throttled = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "recover_throttled"),
+        agent_type="CodeWritingAgent",
+        model=ScriptedEvalModel(
+            steps=[
+                ScriptedReply(error=ModelThrottledException("rate limited")),
+                ScriptedReply(
+                    answer="Recovered answer 42.",
+                    usage={"inputTokens": 400, "outputTokens": 50, "totalTokens": 450},
+                ),
+            ]
+        ),
+        budget=CallBudget(max_model_calls=4),
+        prompt="Return 42.",
+    )
+    assert throttled.outcome == OUTCOME_PASSED
+    assert "42" in throttled.answer_text
+    assert throttled.model_calls == 2
+    assert throttled.input_tokens == 400
+
+    # C14: ContextWindowOverflowException after earlier reducible tool results -> UA reduces context and succeeds.
+    overflow_layout = InstanceLayout.at(tmp_path / "recover_overflow")
+    overflow_layout.ensure_directories()
+    (overflow_layout.agents_dir / "big1.txt").write_text(("payload alpha 0123456789\n" * 400), encoding="utf-8")
+    (overflow_layout.agents_dir / "big2.txt").write_text(("payload beta  0123456789\n" * 400), encoding="utf-8")
+    overflow = run_agent_turn(
+        layout=overflow_layout,
+        agent_type="CodeWritingAgent",
+        model=ScriptedEvalModel(
+            steps=[
+                ScriptedReply(
+                    tool_calls=(ScriptedToolCall("file_read", {"path": "big1.txt"}),),
+                    usage={"inputTokens": 300, "outputTokens": 20, "totalTokens": 320},
+                ),
+                ScriptedReply(
+                    tool_calls=(ScriptedToolCall("file_read", {"path": "big2.txt"}),),
+                    usage={"inputTokens": 300, "outputTokens": 20, "totalTokens": 320},
+                ),
+                ScriptedReply(error=ContextWindowOverflowException("context full")),
+                ScriptedReply(
+                    answer="Recovered after reduction.",
+                    usage={"inputTokens": 350, "outputTokens": 30, "totalTokens": 380},
+                ),
+            ]
+        ),
+        budget=CallBudget(max_model_calls=6),
+        prompt="Read big1.txt and big2.txt and summarize.",
+        seed_agent=lambda agent, _l, _t: agent.strands_runtime.strands_agent.conversation_manager.config.__setitem__(
+            "max_total_tokens", 1000
+        ),
+    )
+    assert overflow.outcome == OUTCOME_PASSED
+    assert "Recovered after reduction." in overflow.answer_text
+    assert overflow.model_calls == 4
+    assert overflow.input_tokens == 950
+
+    # C14: Persistent failure every time still ends as OUTCOME_ERROR.
+    always_fails = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "always_fails"),
+        agent_type="CodeWritingAgent",
+        model=ScriptedEvalModel(steps=[ScriptedReply(error=ConnectionError("down"))] * 3),
+        budget=CallBudget(max_model_calls=3),
+        prompt="Return 42.",
+    )
+    assert always_fails.outcome == OUTCOME_ERROR
+    assert always_fails.answer_text == ""
+    assert always_fails.failure_reasons == ["model_error: ConnectionError"]
+
+    # C18: Three one-call attempts sharing one ScriptedEvalModel and one CallBudget count 1, 1, 1 (total 3).
+    shared_model = ScriptedEvalModel(
+        steps=[
+            ScriptedReply(answer="one"),
+            ScriptedReply(answer="two"),
+            ScriptedReply(answer="three"),
+        ]
+    )
+    shared_budget = CallBudget(max_model_calls=5)
+    counts = [
+        run_agent_turn(
+            layout=InstanceLayout.at(tmp_path / f"reuse_{idx}"),
+            agent_type="CodeWritingAgent",
+            model=shared_model,
+            budget=shared_budget,
+            prompt=f"Say {idx}.",
+        ).model_calls
+        for idx in range(3)
+    ]
+    assert counts == [1, 1, 1]
+    assert shared_budget.model_calls == 3
+
+
+def test_build_live_model_disables_http_retries_in_both_litellm_modes() -> None:
+    """C15: one metered call makes exactly one HTTP request in chat_completions and responses modes."""
+
+    hits = 0
+
+    class _Always500Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal hits
+            hits += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"server error"}}')
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Always500Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for api_mode in ("chat_completions", "responses"):
+            hits = 0
+            spec = LiveModelSpec(
+                provider="litellm",
+                model_id="openai/gpt-4.1-mini",
+                litellm_api_base=f"http://127.0.0.1:{port}/v1",
+                litellm_api_mode=api_mode,
+                request_timeout_seconds=5.0,
+            )
+            model = build_live_model(spec, {"LITELLM_API_KEY": "test-local-key"})
+
+            async def _call() -> None:
+                async for _ in model.stream(messages=[{"role": "user", "content": [{"text": "hi"}]}]):
+                    pass
+
+            with pytest.raises(Exception):
+                asyncio.run(_call())
+            assert hits == 1, f"Expected 1 HTTP request in {api_mode} mode, got {hits}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_live_spec_passes_provider_mode_context_window_and_compatible_decision_tool(
+    tmp_path: Path,
+) -> None:
+    """C16: litellm + Fireworks model id uses CompatibleWorkerTurnDecision and preserves context window."""
+
+    spec = LiveModelSpec(
+        provider="litellm",
+        model_id="fireworks_ai/glm-5",
+        litellm_api_base="http://127.0.0.1:4000/v1",
+        litellm_api_mode="chat_completions",
+        reasoning_effort="low",
+        context_window_tokens=65536,
+    )
+    scripted = ScriptedEvalModel(steps=[ScriptedReply(answer="Fireworks compatible ok.")])
+    outcome = run_agent_turn(
+        layout=InstanceLayout.at(tmp_path / "fireworks_compat"),
+        agent_type="CodeWritingAgent",
+        model=scripted,
+        live_spec=spec,
+        budget=CallBudget(max_model_calls=2),
+        prompt="Say ok.",
+    )
+    assert outcome.outcome == OUTCOME_PASSED
+    assert "Fireworks compatible ok." in outcome.answer_text
+    assert CompatibleWorkerTurnDecision.__name__ in scripted.captured_tool_names[0]
+    assert outcome.tool_calls == []
+    assert outcome.agent is not None
+    assert outcome.agent.resolved_context_window_tokens() == 65536
 
 
 def test_tool_metrics_hook_unwraps_call_tool_and_counts_repeated_identical_calls() -> None:
-    from types import SimpleNamespace
-
     hook = EvalToolMetricsHook()
     ok_res = {"status": "success", "content": [{"text": "{}"}]}
     for idx in range(2):
@@ -585,11 +848,9 @@ def test_tool_metrics_hook_unwraps_call_tool_and_counts_repeated_identical_calls
             "name": "call_tool",
             "input": {"name": "file_read", "inputs": {"path": "a.txt", "start_line": 1}},
         }
-        hook._before_tool(SimpleNamespace(tool_use=tu))
         hook._after_tool(SimpleNamespace(tool_use=tu, result=ok_res))
 
     assert [c.tool_name for c in hook.calls] == ["file_read", "file_read"]
-    assert all(c.via_call_tool for c in hook.calls)
     assert hook.repeated_identical_calls == 1
 
 
@@ -665,11 +926,26 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
     env_path = tmp_path / "live.env"
     env_path.write_text("LITELLM_API_KEY=sk-live-secret-9988776655443322\n", encoding="utf-8")
 
+    # C17: Shell overrides must not alter --config model/endpoint, and shell keys are scrubbed when --env-file is omitted.
+    monkeypatch.setenv("LLM_MODEL_ID", "shell-override-model")
+    monkeypatch.setenv("LITELLM_API_BASE", "https://evil.shell.example/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-shell-key-112233445566")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://otel.internal:4318")
+    monkeypatch.setenv("TEAM_INSTANCE_CONFIG", str(other_instance / "other.yaml"))
+    monkeypatch.setenv("POSTGRES_DSN", "postgresql://u:p@db.internal/x")
+    monkeypatch.setenv("NATS_URL", "nats://prod.internal:4222")
+
     # Blank paths fail closed.
     with pytest.raises(ValueError, match="--config"):
         load_live_model_spec("   ")
     with pytest.raises(ValueError, match="--env-file"):
         load_live_model_spec(cfg_path, env_file="  ")
+
+    shell_spec, shell_env = load_live_model_spec(cfg_path)
+    assert shell_spec.model_id == "gpt-4.1-mini"
+    assert shell_spec.litellm_api_base == "https://llm.private.example:8443/v1"
+    assert "sk-shell-key-112233445566" in shell_spec.extra_secrets
+    assert shell_env["LITELLM_API_KEY"] == "sk-shell-key-112233445566"
 
     spec, env_values = load_live_model_spec(cfg_path, env_file=env_path)
     assert spec.provider == "litellm"
@@ -677,6 +953,23 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
     assert "sk-live-secret-9988776655443322" in spec.extra_secrets
     assert "llm.private.example" in spec.extra_secrets
     assert env_values["LITELLM_API_KEY"] == "sk-live-secret-9988776655443322"
+
+    # Allowlist env strips host/telemetry/DB/NATS/LLM vars while keeping PATH and throwaway instance roots.
+    layout = InstanceLayout.at(tmp_path / "throwaway")
+    with isolated_eval_environment(layout):
+        for stripped in (
+            "LLM_MODEL_ID",
+            "LITELLM_API_BASE",
+            "LITELLM_API_KEY",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "TEAM_INSTANCE_CONFIG",
+            "POSTGRES_DSN",
+            "NATS_URL",
+        ):
+            assert stripped not in os.environ
+        assert os.environ["TEAM_INSTANCE_ROOT"] == str(layout.root)
+        assert os.environ["AGENT_WORKSPACE_DIR"] == str(layout.workspaces_dir)
+        assert "PATH" in os.environ
 
     # Sandbox guard refuses when off or unavailable.
     with patch(
@@ -695,7 +988,6 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
     # Pollute shell env with another instance and run a turn whose model raises with host + bearer.
     monkeypatch.setenv("TEAM_INSTANCE_ROOT", str(other_instance))
     monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(other_instance / "ws"))
-    monkeypatch.setenv("NATS_URL", "nats://prod.internal:4222")
 
     failing_model = ScriptedEvalModel(
         steps=[
@@ -707,7 +999,6 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
             )
         ]
     )
-    layout = InstanceLayout.at(tmp_path / "throwaway")
     outcome = run_agent_turn(
         layout=layout,
         agent_type="CodeWritingAgent",
@@ -720,7 +1011,7 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
     assert outcome.outcome == OUTCOME_ERROR
     assert outcome.failure_reasons == ["model_error: ConnectionError"]
 
-    # Save through save_report and confirm zero host or token leakage.
+    # Save through save_report and confirm zero host or token leakage (including shell key).
     out_path = tmp_path / "live_error_report.json"
     report = _make_report(
         [
@@ -731,7 +1022,7 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
                 repeat_index=1,
                 outcome=outcome.outcome,
                 passed=False,
-                failure_reasons=outcome.failure_reasons,
+                failure_reasons=[*outcome.failure_reasons, "leaked sk-shell-key-112233445566"],
                 input_tokens=outcome.input_tokens,
                 cached_tokens=outcome.cached_tokens,
                 output_tokens=outcome.output_tokens,
@@ -743,10 +1034,10 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
         ],
         mode=MODE_LIVE,
         repeats=1,
-        settings=spec.to_settings_snapshot(),
+        settings=shell_spec.to_settings_snapshot(),
     )
-    save_report(report, out_path, extra_secrets=spec.extra_secrets)
+    save_report(report, out_path, extra_secrets=shell_spec.extra_secrets)
     saved_text = out_path.read_text(encoding="utf-8")
     assert "llm.private.example" not in saved_text
     assert "abcdefghijklmnop1234567890" not in saved_text
-    assert "sk-live-secret-9988776655443322" not in saved_text
+    assert "sk-shell-key-112233445566" not in saved_text

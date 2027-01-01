@@ -116,6 +116,7 @@ class SettingsSnapshot(BaseModel):
     disable_reasoning: bool = False
     supports_image_input: bool = True
     max_output_tokens: int | None = Field(default=None, ge=1)
+    context_window_tokens: int | None = Field(default=None, ge=1)
     default_agent_type: str = Field(default="CodeWritingAgent", min_length=1)
     tool_presentation: str = Field(default="full_definitions", min_length=1)
     authorization_enabled: bool = False
