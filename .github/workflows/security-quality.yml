@@ -1,19 +1,23 @@
 name: Security Quality
 
-# CI runs only for published release candidates (vX.Y.Z-rc.N tags) and when
-# started by hand. Pull requests and branch pushes start no CI; run the
-# relevant tests locally before pushing (docs/LOCAL_CI.md, "When CI runs").
+# CI runs only for published release candidates (vX.Y.Z-rc.N tags), at night on
+# main (nightly-checks.yml calls this workflow) and when started by hand. Pull
+# requests and branch pushes start no CI; run the relevant tests locally before
+# pushing (docs/LOCAL_CI.md, "When CI runs").
 on:
   push:
     tags:
       - 'v*.*.*-rc.*'
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Not github.workflow: in a called workflow that is the caller's name, so the
+  # workflows nightly-checks.yml calls would cancel each other.
+  group: security-quality-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -240,7 +244,7 @@ jobs:
           cargo build --locked --workspace
       - name: Vulture security-sensitive modules
         run: |
-          python -m vulture \
+          python scripts/check_unused_code.py \
             activity_collector/binary.py \
             custom_agents/telemetry_capture.py \
             runtime_settings/telemetry.py \
