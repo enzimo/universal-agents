@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-import math
-import statistics
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
+import statistics
 
-from scripts.evals.schema import (
-    OUTCOME_BUDGET_EXCEEDED,
-    OUTCOME_ERROR,
-    EvalRunReport,
-    TaskAttemptResult,
-)
+from scripts.evals.schema import OUTCOME_BUDGET_EXCEEDED, OUTCOME_ERROR, EvalRunReport, TaskAttemptResult
 
 MIN_REPEATS_FOR_DECISION = 3
 RECOMMENDED_REPEATS = 5
@@ -26,7 +21,6 @@ VERDICT_CHANGED = "changed"
 VERDICT_CHANGED_COMPLETION_FELL = "changed (completion fell)"
 VERDICT_CHANGED_COMPLETION_ROSE = "changed (completion rose)"
 
-# (metric_name, direction, format_precision)
 _NUMERIC_METRICS: tuple[tuple[str, str, int], ...] = (
     ("total_tokens", "lower", 1),
     ("cached_tokens", "neutral", 1),
@@ -89,7 +83,7 @@ def baseline_spread(samples: Sequence[float]) -> float:
     if len(samples) < 2:
         return 0.0
     mean = statistics.fmean(samples)
-    return max(max(abs(value - mean) for value in samples), statistics.stdev(samples))
+    return max(max(abs(v - mean) for v in samples), statistics.stdev(samples))
 
 
 def fisher_exact_two_sided(a: int, b: int, c: int, d: int) -> float:
@@ -101,26 +95,18 @@ def fisher_exact_two_sided(a: int, b: int, c: int, d: int) -> float:
         return 1.0
     denom = math.comb(total, col1)
     lo, hi = max(0, col1 - row2), min(row1, col1)
-    p_obs = math.comb(row1, a) * math.comb(row2, col1 - a) / denom
-    cutoff = p_obs * (1.0 + 1e-12)
-    p_val = sum(
-        math.comb(row1, x) * math.comb(row2, col1 - x) / denom
-        for x in range(lo, hi + 1)
-        if (math.comb(row1, x) * math.comb(row2, col1 - x) / denom) <= cutoff
-    )
-    return min(1.0, p_val)
+    cutoff = (math.comb(row1, a) * math.comb(row2, col1 - a) / denom) * (1.0 + 1e-12)
+    probs = (math.comb(row1, x) * math.comb(row2, col1 - x) / denom for x in range(lo, hi + 1))
+    return min(1.0, sum(p for p in probs if p <= cutoff))
 
 
 def _ranges_overlap(baseline: Sequence[float], candidate: Sequence[float]) -> bool:
     return not (max(candidate) < min(baseline) or min(candidate) > max(baseline))
 
 
-def _incomparable_verdict(
-    base_attempts: Sequence[TaskAttemptResult],
-    cand_attempts: Sequence[TaskAttemptResult],
-) -> str | None:
+def _incomparable_verdict(base: Sequence[TaskAttemptResult], cand: Sequence[TaskAttemptResult]) -> str | None:
     parts: list[str] = []
-    for side, attempts in (("baseline", base_attempts), ("candidate", cand_attempts)):
+    for side, attempts in (("baseline", base), ("candidate", cand)):
         errors = sum(1 for item in attempts if item.outcome == OUTCOME_ERROR)
         budgets = sum(1 for item in attempts if item.outcome == OUTCOME_BUDGET_EXCEEDED)
         if errors:
@@ -136,53 +122,33 @@ def _compare_completion(
     baseline_total: int,
     candidate_passed: int,
     candidate_total: int,
-    baseline_repeat_rates: Sequence[float],
-    candidate_repeat_rates: Sequence[float],
+    baseline_rates: Sequence[float],
+    candidate_rates: Sequence[float],
     is_overall: bool,
     incomparable: str | None,
 ) -> CompletionComparison:
     base_rate = baseline_passed / baseline_total if baseline_total else 0.0
     cand_rate = candidate_passed / candidate_total if candidate_total else 0.0
-    delta = cand_rate - base_rate
-    spread = baseline_spread(baseline_repeat_rates)
+    delta, spread = cand_rate - base_rate, baseline_spread(baseline_rates)
 
     if incomparable is not None:
         verdict = incomparable
     elif (
-        len(baseline_repeat_rates) < MIN_REPEATS_FOR_DECISION
-        or len(candidate_repeat_rates) < MIN_REPEATS_FOR_DECISION
+        len(baseline_rates) < MIN_REPEATS_FOR_DECISION
+        or len(candidate_rates) < MIN_REPEATS_FOR_DECISION
         or abs(delta) * min(baseline_total, candidate_total) <= 1.0 + 1e-9
         or abs(delta) <= spread
     ):
         verdict = VERDICT_NO_DIFFERENCE
     elif is_overall:
-        verdict = (
-            VERDICT_NO_DIFFERENCE
-            if _ranges_overlap(baseline_repeat_rates, candidate_repeat_rates)
-            else (VERDICT_IMPROVED if delta > 0 else VERDICT_REGRESSED)
-        )
+        verdict = VERDICT_NO_DIFFERENCE if _ranges_overlap(baseline_rates, candidate_rates) else (VERDICT_IMPROVED if delta > 0 else VERDICT_REGRESSED)
     else:
-        p_val = fisher_exact_two_sided(
-            baseline_passed,
-            baseline_total - baseline_passed,
-            candidate_passed,
-            candidate_total - candidate_passed,
-        )
-        verdict = (
-            VERDICT_NO_DIFFERENCE
-            if p_val > FISHER_ALPHA + 1e-12
-            else (VERDICT_IMPROVED if delta > 0 else VERDICT_REGRESSED)
-        )
+        p_val = fisher_exact_two_sided(baseline_passed, baseline_total - baseline_passed, candidate_passed, candidate_total - candidate_passed)
+        verdict = VERDICT_NO_DIFFERENCE if p_val > FISHER_ALPHA + 1e-12 else (VERDICT_IMPROVED if delta > 0 else VERDICT_REGRESSED)
 
     return CompletionComparison(
-        baseline_passed=baseline_passed,
-        baseline_total=baseline_total,
-        candidate_passed=candidate_passed,
-        candidate_total=candidate_total,
-        delta=round(delta, 4),
-        baseline_spread=round(spread, 4),
-        verdict=verdict,
-        counts_label=f"{baseline_passed}/{baseline_total} to {candidate_passed}/{candidate_total}",
+        baseline_passed, baseline_total, candidate_passed, candidate_total,
+        round(delta, 4), round(spread, 4), verdict, f"{baseline_passed}/{baseline_total} to {candidate_passed}/{candidate_total}",
     )
 
 
@@ -197,8 +163,7 @@ def _compare_numeric_metric(
 ) -> MetricComparison:
     base_mean = statistics.fmean(baseline) if baseline else 0.0
     cand_mean = statistics.fmean(candidate) if candidate else 0.0
-    delta = cand_mean - base_mean
-    spread = baseline_spread(baseline)
+    delta, spread = cand_mean - base_mean, baseline_spread(baseline)
 
     if incomparable is not None:
         verdict = incomparable
@@ -216,20 +181,11 @@ def _compare_numeric_metric(
     else:
         verdict = VERDICT_CHANGED_COMPLETION_ROSE if completion_delta > 0 else VERDICT_REGRESSED
 
-    return MetricComparison(
-        metric=metric,
-        baseline_mean=round(base_mean, 4),
-        candidate_mean=round(cand_mean, 4),
-        delta=round(delta, 4),
-        baseline_spread=round(spread, 4),
-        verdict=verdict,
-    )
+    return MetricComparison(metric, round(base_mean, 4), round(cand_mean, 4), round(delta, 4), round(spread, 4), verdict)
 
 
 def _metric_value(attempt: TaskAttemptResult, metric: str) -> float:
-    if metric == "total_tokens":
-        return float(attempt.input_tokens + attempt.output_tokens)
-    return float(getattr(attempt, metric))
+    return float(attempt.input_tokens + attempt.output_tokens) if metric == "total_tokens" else float(getattr(attempt, metric))
 
 
 def _group_attempts(report: EvalRunReport) -> dict[str, list[TaskAttemptResult]]:
@@ -253,52 +209,30 @@ def _collect_warnings(
     warnings: list[str] = []
     if baseline.mode != candidate.mode:
         warnings.append(f"Run modes differ: baseline={baseline.mode!r}, candidate={candidate.mode!r}.")
-    if (baseline.settings.model_provider, baseline.settings.model_id) != (
-        candidate.settings.model_provider,
-        candidate.settings.model_id,
-    ):
+    if (baseline.settings.model_provider, baseline.settings.model_id) != (candidate.settings.model_provider, candidate.settings.model_id):
         warnings.append(
             f"Models differ: baseline={baseline.settings.model_provider}/{baseline.settings.model_id}, "
             f"candidate={candidate.settings.model_provider}/{candidate.settings.model_id}."
         )
     base_s, cand_s = baseline.settings.model_dump(), candidate.settings.model_dump()
-    diffs = [
-        f"{k} ({base_s[k]!r} vs {cand_s[k]!r})"
-        for k in base_s
-        if k not in {"model_provider", "model_id"} and base_s[k] != cand_s[k]
-    ]
+    diffs = [f"{k} ({base_s[k]!r} vs {cand_s[k]!r})" for k in base_s if k not in {"model_provider", "model_id"} and base_s[k] != cand_s[k]]
     if diffs:
         warnings.append("Settings differ: " + ", ".join(diffs) + ".")
     if baseline.task_suite_version != candidate.task_suite_version:
-        warnings.append(
-            f"Task suite versions differ: baseline={baseline.task_suite_version!r}, "
-            f"candidate={candidate.task_suite_version!r}."
-        )
-    dirty_sides = [
-        side for side, dirty in (("baseline", baseline.git_dirty), ("candidate", candidate.git_dirty)) if dirty
-    ]
+        warnings.append(f"Task suite versions differ: baseline={baseline.task_suite_version!r}, candidate={candidate.task_suite_version!r}.")
+    dirty_sides = [side for side, dirty in (("baseline", baseline.git_dirty), ("candidate", candidate.git_dirty)) if dirty]
     if dirty_sides:
-        warnings.append(
-            "Uncommitted changes were present when running: "
-            + ", ".join(dirty_sides)
-            + "; commit SHA alone does not uniquely identify the code."
-        )
+        warnings.append("Uncommitted changes were present when running: " + ", ".join(dirty_sides) + "; commit SHA alone does not uniquely identify the code.")
     if baseline.stopped_by_call_limit or candidate.stopped_by_call_limit:
         warnings.append("At least one run stopped early at its model-call limit.")
 
     for tid in matched_tasks:
-        if base_by_task[tid][0].task_version != cand_by_task[tid][0].task_version:
-            warnings.append(
-                f"Task {tid!r} version differs: "
-                f"baseline={base_by_task[tid][0].task_version!r}, candidate={cand_by_task[tid][0].task_version!r}."
-            )
-        if base_by_task[tid][0].agent_type != cand_by_task[tid][0].agent_type:
-            warnings.append(
-                f"Task {tid!r} agent_type differs: "
-                f"baseline={base_by_task[tid][0].agent_type!r}, candidate={cand_by_task[tid][0].agent_type!r}."
-            )
-        problem = _incomparable_verdict(base_by_task[tid], cand_by_task[tid])
-        if problem is not None:
+        b0, c0 = base_by_task[tid][0], cand_by_task[tid][0]
+        if b0.task_version != c0.task_version:
+            warnings.append(f"Task {tid!r} version differs: baseline={b0.task_version!r}, candidate={c0.task_version!r}.")
+        if b0.agent_type != c0.agent_type:
+            warnings.append(f"Task {tid!r} agent_type differs: baseline={b0.agent_type!r}, candidate={c0.agent_type!r}.")
+        if (problem := _incomparable_verdict(base_by_task[tid], cand_by_task[tid])) is not None:
             warnings.append(f"Task {tid!r} is {problem}.")
     if only_in_baseline:
         warnings.append("Tasks only in baseline (excluded from overall): " + ", ".join(only_in_baseline) + ".")
@@ -312,9 +246,8 @@ def _build_chance_note(matched_count: int, base_repeats: int, cand_repeats: int)
         return "No matched tasks to compare."
     if base_repeats < MIN_REPEATS_FOR_DECISION or cand_repeats < MIN_REPEATS_FOR_DECISION:
         return (
-            f"At least {MIN_REPEATS_FOR_DECISION} repeats in both files are required before "
-            f"calling a difference real (found {base_repeats} vs {cand_repeats}). "
-            f"Use {RECOMMENDED_REPEATS} or more repeats for a decision."
+            f"At least {MIN_REPEATS_FOR_DECISION} repeats in both files are required before calling a difference real "
+            f"(found {base_repeats} vs {cand_repeats}). Use {RECOMMENDED_REPEATS} or more repeats for a decision."
         )
     non_overlap_prob = 2.0 / math.comb(base_repeats + cand_repeats, base_repeats)
     note = (
@@ -330,39 +263,24 @@ def _build_chance_note(matched_count: int, base_repeats: int, cand_repeats: int)
 
 
 def _compare_task_group(
-    task_id: str,
-    base_attempts: Sequence[TaskAttemptResult],
-    cand_attempts: Sequence[TaskAttemptResult],
+    task_id: str, base_attempts: Sequence[TaskAttemptResult], cand_attempts: Sequence[TaskAttemptResult]
 ) -> TaskComparison:
     incomparable = _incomparable_verdict(base_attempts, cand_attempts)
     completion = _compare_completion(
-        baseline_passed=sum(1 for item in base_attempts if item.passed),
-        baseline_total=len(base_attempts),
-        candidate_passed=sum(1 for item in cand_attempts if item.passed),
-        candidate_total=len(cand_attempts),
-        baseline_repeat_rates=[1.0 if item.passed else 0.0 for item in base_attempts],
-        candidate_repeat_rates=[1.0 if item.passed else 0.0 for item in cand_attempts],
-        is_overall=False,
-        incomparable=incomparable,
+        baseline_passed=sum(1 for x in base_attempts if x.passed), baseline_total=len(base_attempts),
+        candidate_passed=sum(1 for x in cand_attempts if x.passed), candidate_total=len(cand_attempts),
+        baseline_rates=[1.0 if x.passed else 0.0 for x in base_attempts],
+        candidate_rates=[1.0 if x.passed else 0.0 for x in cand_attempts],
+        is_overall=False, incomparable=incomparable,
     )
     metrics = {
         name: _compare_numeric_metric(
-            name,
-            direction,
-            [_metric_value(item, name) for item in base_attempts],
-            [_metric_value(item, name) for item in cand_attempts],
-            completion_delta=completion.delta,
-            incomparable=incomparable,
+            name, direction, [_metric_value(x, name) for x in base_attempts], [_metric_value(x, name) for x in cand_attempts],
+            completion_delta=completion.delta, incomparable=incomparable,
         )
         for name, direction, _prec in _NUMERIC_METRICS
     }
-    return TaskComparison(
-        task_id=task_id,
-        baseline_repeats=len(base_attempts),
-        candidate_repeats=len(cand_attempts),
-        completion=completion,
-        metrics=metrics,
-    )
+    return TaskComparison(task_id, len(base_attempts), len(cand_attempts), completion, metrics)
 
 
 def _compare_overall(
@@ -376,77 +294,43 @@ def _compare_overall(
     cand_n = min(len(cand_by_task[tid]) for tid in matched_tasks)
     if base_n == 0 or cand_n == 0:
         return None
-
-    base_flat = [base_by_task[tid][idx] for idx in range(base_n) for tid in matched_tasks]
-    cand_flat = [cand_by_task[tid][idx] for idx in range(cand_n) for tid in matched_tasks]
+    base_flat = [base_by_task[tid][i] for i in range(base_n) for tid in matched_tasks]
+    cand_flat = [cand_by_task[tid][i] for i in range(cand_n) for tid in matched_tasks]
     incomparable = _incomparable_verdict(base_flat, cand_flat)
-    base_rates = [
-        sum(1 for tid in matched_tasks if base_by_task[tid][idx].passed) / len(matched_tasks)
-        for idx in range(base_n)
-    ]
-    cand_rates = [
-        sum(1 for tid in matched_tasks if cand_by_task[tid][idx].passed) / len(matched_tasks)
-        for idx in range(cand_n)
-    ]
+    base_rates = [sum(1 for t in matched_tasks if base_by_task[t][i].passed) / len(matched_tasks) for i in range(base_n)]
+    cand_rates = [sum(1 for t in matched_tasks if cand_by_task[t][i].passed) / len(matched_tasks) for i in range(cand_n)]
     completion = _compare_completion(
-        baseline_passed=sum(1 for item in base_flat if item.passed),
-        baseline_total=len(base_flat),
-        candidate_passed=sum(1 for item in cand_flat if item.passed),
-        candidate_total=len(cand_flat),
-        baseline_repeat_rates=base_rates,
-        candidate_repeat_rates=cand_rates,
-        is_overall=True,
-        incomparable=incomparable,
+        baseline_passed=sum(1 for x in base_flat if x.passed), baseline_total=len(base_flat),
+        candidate_passed=sum(1 for x in cand_flat if x.passed), candidate_total=len(cand_flat),
+        baseline_rates=base_rates, candidate_rates=cand_rates, is_overall=True, incomparable=incomparable,
     )
     metrics = {
         name: _compare_numeric_metric(
-            name,
-            direction,
-            [sum(_metric_value(base_by_task[tid][idx], name) for tid in matched_tasks) for idx in range(base_n)],
-            [sum(_metric_value(cand_by_task[tid][idx], name) for tid in matched_tasks) for idx in range(cand_n)],
-            completion_delta=completion.delta,
-            incomparable=incomparable,
+            name, direction,
+            [sum(_metric_value(base_by_task[t][i], name) for t in matched_tasks) for i in range(base_n)],
+            [sum(_metric_value(cand_by_task[t][i], name) for t in matched_tasks) for i in range(cand_n)],
+            completion_delta=completion.delta, incomparable=incomparable,
         )
         for name, direction, _prec in _NUMERIC_METRICS
     }
-    return TaskComparison(
-        task_id="overall",
-        baseline_repeats=base_n,
-        candidate_repeats=cand_n,
-        completion=completion,
-        metrics=metrics,
-    )
+    return TaskComparison("overall", base_n, cand_n, completion, metrics)
 
 
 def compare_reports(baseline: EvalRunReport, candidate: EvalRunReport) -> ComparisonReport:
     """Compare two evaluation reports per matched task and overall across repeat totals."""
 
     base_by_task, cand_by_task = _group_attempts(baseline), _group_attempts(candidate)
-    ordered_base = list(base_by_task.keys())
-    matched_tasks = [tid for tid in ordered_base if tid in cand_by_task]
-    only_in_baseline = [tid for tid in ordered_base if tid not in cand_by_task]
-    only_in_candidate = [tid for tid in cand_by_task if tid not in base_by_task]
-
-    warnings = _collect_warnings(
-        baseline, candidate, matched_tasks, only_in_baseline, only_in_candidate, base_by_task, cand_by_task
-    )
-    task_rows = [_compare_task_group(tid, base_by_task[tid], cand_by_task[tid]) for tid in matched_tasks]
-    overall = _compare_overall(matched_tasks, base_by_task, cand_by_task)
-    base_repeats = overall.baseline_repeats if overall is not None else 0
-    cand_repeats = overall.candidate_repeats if overall is not None else 0
-
+    ordered_base = list(base_by_task)
+    matched = [tid for tid in ordered_base if tid in cand_by_task]
+    only_base = [tid for tid in ordered_base if tid not in cand_by_task]
+    only_cand = [tid for tid in cand_by_task if tid not in base_by_task]
+    warnings = _collect_warnings(baseline, candidate, matched, only_base, only_cand, base_by_task, cand_by_task)
+    rows = [_compare_task_group(tid, base_by_task[tid], cand_by_task[tid]) for tid in matched]
+    overall = _compare_overall(matched, base_by_task, cand_by_task)
+    note = _build_chance_note(len(matched), overall.baseline_repeats if overall else 0, overall.candidate_repeats if overall else 0)
     return ComparisonReport(
-        baseline_commit=baseline.git_commit,
-        candidate_commit=candidate.git_commit,
-        baseline_dirty=baseline.git_dirty,
-        candidate_dirty=candidate.git_dirty,
-        matched_tasks=matched_tasks,
-        only_in_baseline=only_in_baseline,
-        only_in_candidate=only_in_candidate,
-        warnings=warnings,
-        chance_note=_build_chance_note(len(matched_tasks), base_repeats, cand_repeats),
-        overall=overall,
-        tasks=task_rows,
+        baseline.git_commit, candidate.git_commit, baseline.git_dirty, candidate.git_dirty,
+        matched, only_base, only_cand, warnings, note, overall, rows,
     )
 
 
@@ -460,8 +344,7 @@ def _format_row_lines(label: str, row: TaskComparison) -> list[str]:
         m = row.metrics[name]
         lines.append(
             f"  {name}: {m.baseline_mean:.{prec}f} -> {m.candidate_mean:.{prec}f} "
-            f"(delta {m.delta:+.{prec}f}, spread {m.baseline_spread:.{prec}f}, "
-            f"completion {comp.counts_label}) -> {m.verdict}"
+            f"(delta {m.delta:+.{prec}f}, spread {m.baseline_spread:.{prec}f}, completion {comp.counts_label}) -> {m.verdict}"
         )
     return lines
 
@@ -475,14 +358,10 @@ def format_comparison_text(report: ComparisonReport) -> str:
         f"Matched tasks: {len(report.matched_tasks)}",
     ]
     if report.warnings:
-        lines.append("Warnings:")
-        lines.extend(f"  - {warning}" for warning in report.warnings)
+        lines.extend(["Warnings:", *(f"  - {w}" for w in report.warnings)])
     lines.append(f"Note: {report.chance_note}")
-
     if report.overall is not None:
-        lines.append("")
-        lines.extend(_format_row_lines("Overall (matched repeat totals)", report.overall))
+        lines.extend(["", *_format_row_lines("Overall (matched repeat totals)", report.overall)])
     for task_row in report.tasks:
-        lines.append("")
-        lines.extend(_format_row_lines(f"Task: {task_row.task_id}", task_row))
+        lines.extend(["", *_format_row_lines(f"Task: {task_row.task_id}", task_row)])
     return "\n".join(lines) + "\n"
