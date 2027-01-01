@@ -437,6 +437,7 @@ def team_operations(
             retention_days=config.agent.blob_retention_days,
             clock=clock,
             logger=_LOGGER,
+            converted_documents_dir=config.layout.converted_documents_dir,
         )
     shared_cedar_lock = threading.Lock()
     shared_cedar_holder: list[Optional[CedarAccessClient]] = [None]

@@ -1192,3 +1192,48 @@ def test_remove_converted_document_cache_removes_digest_without_following_links(
     for bad in ("", "../outside", "z" * 64, "a" * 63):
         with pytest.raises(ValueError, match="Invalid SHA-256 hex digest"):
             remove_converted_document_cache(cache_root, bad)
+
+
+def test_converted_document_cache_retention_uses_fixed_max_age_including_zero_days(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """Converted document caches expire after 7 days even when output_retention_days is 90 or 0."""
+
+    from old_file_cleanup import CONVERTED_DOCUMENTS_MAX_AGE_DAYS
+
+    old_8d = NOW - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 1) * SECONDS_PER_DAY
+    recent_2d = NOW - 2 * SECONDS_PER_DAY
+    mid_4d = NOW - 4 * SECONDS_PER_DAY
+
+    expired_cache = _file(layout.converted_documents_dir / ("a" * 64) / "v1.md", "old markdown", mtime=old_8d)
+    recent_cache = _file(layout.converted_documents_dir / ("b" * 64) / "v1.md", "fresh markdown", mtime=recent_2d)
+    mid_cache = _file(layout.converted_documents_dir / ("c" * 64) / "v1.md", "mid markdown", mtime=mid_4d)
+    outside = layout.root / "outside_secret.txt"
+    outside.write_text("keep", encoding="utf-8")
+    os.symlink(outside, layout.converted_documents_dir / "link_outside.md")
+
+    # With 90-day retention, converted documents older than 7 days are still removed.
+    res_90 = remove_old_outputs(layout, retention_days=90, conversation_records=store, now=NOW)
+    assert not expired_cache.exists() and not expired_cache.parent.exists()
+    assert recent_cache.is_file()
+    assert mid_cache.is_file()
+    assert outside.read_text(encoding="utf-8") == "keep"
+    conv_counts = _kind(res_90, OutputKind.CONVERTED_DOCUMENTS)
+    assert conv_counts.items_removed == 1
+    assert conv_counts.files_removed == 1
+    assert conv_counts.skipped >= 1
+
+    # With retention_days=3 (< 7), 4-day-old cache expires while 2-day-old stays.
+    res_3 = remove_old_outputs(layout, retention_days=3, conversation_records=store, now=NOW)
+    assert not mid_cache.exists() and not mid_cache.parent.exists()
+    assert recent_cache.is_file()
+    assert _kind(res_3, OutputKind.CONVERTED_DOCUMENTS).items_removed == 1
+
+    # With retention_days=0, other kinds are kept, but converted caches older than 7 days still expire.
+    kept_tool_result = _tool_result(layout, "task_keep", EXPIRED)
+    old_when_zero = _file(layout.converted_documents_dir / ("d" * 64) / "v1.md", "stale", mtime=old_8d)
+    res_0 = remove_old_outputs(layout, retention_days=0, conversation_records=store, now=NOW)
+    assert kept_tool_result.exists()
+    assert res_0.kinds == []
+    assert not old_when_zero.exists() and not old_when_zero.parent.exists()
+    assert recent_cache.is_file()

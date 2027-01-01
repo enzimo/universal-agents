@@ -108,6 +108,7 @@ from storage.scratch_retention import person_area_folders
 from custom_messages.research_names import is_result_folder_name
 from default_values import TOOL_POLICY_DEFAULTS
 from old_file_cleanup import (
+    CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
     FOLDER_FLAGS,
     SECONDS_PER_DAY,
     SKIPPED_NOT_FILE_OR_FOLDER,
@@ -154,6 +155,7 @@ class OutputKind(StrEnum):
     CONVERSATION_ARTIFACTS = "conversation_artifacts"
     RESEARCH_RESULTS = "research_results"
     EXECUTION_RUNS = "execution_runs"
+    CONVERTED_DOCUMENTS = "converted_documents"
 
 
 # What the maintenance run's instructions call each kind, and its items.
@@ -162,6 +164,7 @@ _KIND_WORDS: dict[OutputKind, tuple[str, str]] = {
     OutputKind.CONVERSATION_ARTIFACTS: ("long tool output saved from conversations", "records"),
     OutputKind.RESEARCH_RESULTS: ("research results", "results"),
     OutputKind.EXECUTION_RUNS: ("execution run and build folders", "folders"),
+    OutputKind.CONVERTED_DOCUMENTS: ("converted document caches", "files"),
 }
 
 
@@ -505,14 +508,43 @@ def remove_old_outputs(
     """
 
     result = OutputRetentionResult(retention_days=retention_days, dry_run=dry_run)
+    moment = datetime.now(timezone.utc).timestamp() if now is None else now
     if not result.enabled:
+        # Disposable converted-document caches always expire after a short fixed maximum age
+        # (even when tool_policy.output_retention_days is 0), covering local files read by path too.
+        cache_counts = OutputsRemoved(kind=OutputKind.CONVERTED_DOCUMENTS, dry_run=dry_run)
+        try:
+            _remove_old_converted_documents(
+                layout.converted_documents_dir,
+                retention_cutoff(CONVERTED_DOCUMENTS_MAX_AGE_DAYS, moment),
+                cache_counts,
+            )
+        except Exception:
+            cache_counts.failed = True
+            logger.exception(
+                "Converted document cache cleanup failed while output retention is disabled. "
+                "event=output_retention_failed kind=%s",
+                OutputKind.CONVERTED_DOCUMENTS,
+            )
+        if cache_counts.files_removed or cache_counts.folders_removed or cache_counts.failures:
+            logger.info(
+                "Expired converted document caches were pruned (fixed %s-day maximum age). "
+                "event=output_retention_converted_documents_pruned files_removed=%s bytes_removed=%s "
+                "folders_removed=%s skipped=%s failed=%s",
+                CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
+                cache_counts.files_removed,
+                cache_counts.bytes_removed,
+                cache_counts.folders_removed,
+                cache_counts.skipped,
+                cache_counts.failed or cache_counts.failures > 0,
+            )
         logger.info(
             "Saved tool output cleanup is turned off. event=output_retention_disabled retention_days=%s",
             retention_days,
         )
         return result
-    moment = datetime.now(timezone.utc).timestamp() if now is None else now
     cutoff = retention_cutoff(retention_days, moment)
+    converted_cutoff = retention_cutoff(min(retention_days, CONVERTED_DOCUMENTS_MAX_AGE_DAYS), moment)
     counts_by_kind = {kind: OutputsRemoved(kind=kind, dry_run=dry_run) for kind in OutputKind}
     artifact_repo_failed = False
     failed_purge_paths: set[str] = set()
@@ -587,6 +619,10 @@ def remove_old_outputs(
         ),
         (OutputKind.RESEARCH_RESULTS, lambda counts: _remove_old_research_results(layout.workspaces_dir, cutoff, moment, counts)),
         (OutputKind.EXECUTION_RUNS, lambda counts: _remove_old_execution_runs(layout.workspaces_dir, cutoff, moment, counts)),
+        (
+            OutputKind.CONVERTED_DOCUMENTS,
+            lambda counts: _remove_old_converted_documents(layout.converted_documents_dir, converted_cutoff, counts),
+        ),
     ]
     for kind, step in steps:
         counts = counts_by_kind[kind]
@@ -1171,6 +1207,23 @@ def _remove_old_artifact_records(
             remove_listed_file(root_dir, Path(path), counts, skip_path=skip_path)
         if len(paths) < RECORD_BATCH:
             return
+
+
+def _remove_old_converted_documents(
+    converted_dir: Path, cutoff: float, counts: OutputsRemoved
+) -> None:
+    """Delete cached converted Markdown files older than ``cutoff`` without following links."""
+
+    try:
+        root = safe_open.open_root(converted_dir)
+    except UnsafePath as exc:
+        note_open_failure(counts, converted_dir, exc)
+        return
+    try:
+        remove_old_files(root, converted_dir, cutoff, counts)
+    finally:
+        os.close(root)
+    counts.items_removed = counts.files_removed
 
 
 # -- execution run and build folders ----------------------------------------------------

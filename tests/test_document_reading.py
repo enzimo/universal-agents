@@ -25,6 +25,7 @@ from custom_tools.code_sandbox import (
 )
 from custom_tools.document_conversion import (
     REASON_ANYDOC_UNAVAILABLE,
+    REASON_CONVERSION_BUSY,
     REASON_CONVERSION_CANCELLED,
     REASON_CONVERSION_FAILED,
     REASON_CONVERSION_TIMEOUT,
@@ -32,7 +33,9 @@ from custom_tools.document_conversion import (
     REASON_OUTPUT_TOO_LARGE,
     REASON_PDF_NO_TEXT,
     REASON_SANDBOX_UNAVAILABLE,
+    REASON_SOURCE_CHECK_FAILED,
     REASON_SOURCE_DELETED,
+    REASON_TEMP_STORAGE_UNAVAILABLE,
     anydoc_binary_hash,
     convert_document_to_markdown,
 )
@@ -697,8 +700,10 @@ args = sys.argv[1:]
 in_path = args[0]
 out_path = args[args.index("--output") + 1]
 
-# 1. Must not see host secret env vars.
+# 1. Must not see host secret env vars, and must receive allocator/thread bounds.
 assert "OPENAI_API_KEY" not in os.environ, "secret env leaked"
+assert os.environ.get("MALLOC_ARENA_MAX") == "1", f"expected MALLOC_ARENA_MAX=1, got {{os.environ.get('MALLOC_ARENA_MAX')!r}}"
+assert os.environ.get("RAYON_NUM_THREADS") == "2", f"expected RAYON_NUM_THREADS=2, got {{os.environ.get('RAYON_NUM_THREADS')!r}}"
 
 # 2. Must not read secret file outside input dir (even though settings_env listed tmp_path).
 try:
@@ -1151,3 +1156,504 @@ with open(out_path, "w", encoding="utf-8") as f:
     assert len(results) == 1
     assert results[0].ok is False
     assert results[0].reason == REASON_CONVERSION_CANCELLED
+
+
+def test_conversion_failure_classification_covers_anydoc_limits_sandbox_exit_temp_error_liveness_error_and_misnamed_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every conversion failure mode returns the right reason and next step without raising."""
+
+    _require_strict_sandbox()
+    cache_dir = tmp_path / "cache"
+    settings_env = {ENV_CODE_SANDBOX_MODE: "required"}
+
+    # (1) anydoc's own safety limits (max_xml_nodes / max_xml_depth) -> document_too_complex.
+    for limit_name in ("max_xml_nodes", "max_xml_depth"):
+        limit_bin = _write_fake_anydoc(
+            tmp_path / f"limit_{limit_name}.py",
+            f"""
+import sys
+sys.stderr.write("anydoc: resource limit exceeded ({limit_name}): exceeded configured limit\\n")
+sys.exit(1)
+""",
+        )
+        res = convert_document_to_markdown(
+            f"limit-{limit_name}".encode(),
+            staging_extension=".docx",
+            cache_dir=cache_dir,
+            anydoc_binary=limit_bin,
+            settings_env=settings_env,
+        )
+        assert res.ok is False
+        assert res.reason == REASON_DOCUMENT_TOO_COMPLEX
+        assert "damaged" not in res.next_step.lower()
+        assert res.next_step
+
+    # (2) Sandbox launcher exit 126 with 'code sandbox: ' stderr -> sandbox_unavailable.
+    launcher_fail_bin = _write_fake_anydoc(
+        tmp_path / "launcher_fail.py",
+        """
+import sys
+sys.stderr.write("code sandbox: could not apply the Landlock ruleset (errno 13)\\n")
+sys.exit(126)
+""",
+    )
+    launcher_res = convert_document_to_markdown(
+        b"launcher-126",
+        staging_extension=".docx",
+        cache_dir=cache_dir,
+        anydoc_binary=launcher_fail_bin,
+        settings_env=settings_env,
+    )
+    assert launcher_res.ok is False
+    assert launcher_res.reason == REASON_SANDBOX_UNAVAILABLE
+    assert "damaged" not in launcher_res.next_step.lower()
+    assert launcher_res.next_step
+
+    # (3) Unwritable temporary folder returns structured temp_storage_unavailable without raising.
+    ok_bin = _write_fake_anydoc(
+        tmp_path / "ok_anydoc.py",
+        """
+import sys
+out_path = sys.argv[sys.argv.index("--output") + 1]
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write("# OK\\n")
+""",
+    )
+    ro_tmp = tmp_path / "ro_tmp"
+    ro_tmp.mkdir(mode=0o500)
+    try:
+        monkeypatch.setattr("custom_tools.document_conversion.tempfile.gettempdir", lambda: str(ro_tmp))
+        temp_res = convert_document_to_markdown(
+            b"unwritable-temp",
+            staging_extension=".docx",
+            cache_dir=cache_dir,
+            anydoc_binary=ok_bin,
+            settings_env=settings_env,
+        )
+    finally:
+        ro_tmp.chmod(0o700)
+    assert temp_res.ok is False
+    assert temp_res.reason == REASON_TEMP_STORAGE_UNAVAILABLE
+    assert "damaged" not in temp_res.next_step.lower()
+    assert temp_res.next_step
+    monkeypatch.undo()
+
+    # (4) Raising verify_source_live still evicts cache, but returns source_check_failed (not source_deleted).
+    def _boom() -> bool:
+        raise TimeoutError("NATS request timed out")
+
+    live_err = convert_document_to_markdown(
+        b"liveness-timeout",
+        staging_extension=".docx",
+        cache_dir=cache_dir,
+        anydoc_binary=ok_bin,
+        settings_env=settings_env,
+        verify_source_live=_boom,
+    )
+    assert live_err.ok is False
+    assert live_err.reason == REASON_SOURCE_CHECK_FAILED
+    assert "deleted" not in live_err.error.lower()
+    assert "again" in live_err.next_step.lower()
+    assert not (cache_dir / live_err.content_sha256).exists()
+
+    # (5) Content-detected image-only PDF named .doc (is_pdf=False) still gets pdf_no_extractable_text.
+    misnamed_pdf_bin = _write_fake_anydoc(
+        tmp_path / "misnamed_pdf.py",
+        """
+import sys
+sys.stderr.write("anydoc: unsupported input: PDF has no extractable text (ImageOnly, 3 pages): OCR is required\\n")
+sys.exit(1)
+""",
+    )
+    misnamed_res = convert_document_to_markdown(
+        b"%PDF-1.4 image-only named doc",
+        staging_extension=".doc",
+        is_pdf=False,
+        cache_dir=cache_dir,
+        anydoc_binary=misnamed_pdf_bin,
+        settings_env=settings_env,
+    )
+    assert misnamed_res.ok is False
+    assert misnamed_res.reason == REASON_PDF_NO_TEXT
+    assert "OCR" in misnamed_res.error
+
+
+def test_conversion_slot_wait_does_not_steal_conversion_timeout_and_reports_busy(
+    tmp_path: Path,
+) -> None:
+    """Waiting for a slot uses its own timer; the document gets its full timeout once started."""
+
+    _require_strict_sandbox()
+    settings_env = {ENV_CODE_SANDBOX_MODE: "required"}
+    medium_bin = _write_fake_anydoc(
+        tmp_path / "medium_anydoc.py",
+        """
+import sys, time
+time.sleep(0.45)
+out_path = sys.argv[sys.argv.index("--output") + 1]
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write("# Converted after wait\\n")
+""",
+    )
+
+    sem = threading.BoundedSemaphore(1)
+    assert sem.acquire(blocking=False)
+
+    def _release_late() -> None:
+        time.sleep(0.5)
+        sem.release()
+
+    releaser = threading.Thread(target=_release_late, daemon=True)
+    releaser.start()
+    # Wait is 0.5s + conversion is 0.45s = 0.95s > timeout_seconds (0.8s).
+    # Must succeed because the 0.8s conversion limit starts only after acquiring the slot.
+    res = convert_document_to_markdown(
+        b"queued-then-converted",
+        staging_extension=".docx",
+        anydoc_binary=medium_bin,
+        settings_env=settings_env,
+        timeout_seconds=0.8,
+        slot_wait_timeout_seconds=2.0,
+        semaphore=sem,
+    )
+    releaser.join(timeout=2.0)
+    assert res.ok is True, res
+    assert "Converted after wait" in res.markdown
+
+    # When the slot never frees within slot_wait_timeout_seconds, report conversion_busy.
+    assert sem.acquire(blocking=False)
+    try:
+        busy = convert_document_to_markdown(
+            b"never-gets-slot",
+            staging_extension=".docx",
+            anydoc_binary=medium_bin,
+            settings_env=settings_env,
+            timeout_seconds=5.0,
+            slot_wait_timeout_seconds=0.15,
+            semaphore=sem,
+        )
+    finally:
+        sem.release()
+    assert busy.ok is False
+    assert busy.reason == REASON_CONVERSION_BUSY
+    assert "again shortly" in busy.next_step.lower()
+
+
+# --- End-to-end inspect_user_attachment integration ------------------------------------------------
+
+
+def _make_tool_test_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attachments: list[Any],
+    blob_payloads: dict[str, bytes],
+    *,
+    person: str = "alice",
+    task_id: str = "task_doc_1",
+    parent_task_id: str | None = None,
+) -> tuple[Any, Any]:
+    from types import SimpleNamespace
+    from custom_agents.agent_runtime_state import AgentStoreRegistry, AgentTurnExecutionState
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_transport.protocol1.blob_errors import BlobDeleted
+    from storage.config import resolve_storage_settings
+    from tests.broker_access_support import signed_task_token
+    from tests.change_approval_support import use_signed_contexts
+    from tests.task_work_support import set_agent_ref
+    from ua_kernel.instance_layout import InstanceLayout
+
+    use_signed_contexts(monkeypatch)
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+
+    class _LiveMemoryBlobStore:
+        def __init__(self, initial: dict[str, bytes]) -> None:
+            self.payloads = dict(initial)
+
+        async def get(self, ref: dict[str, Any], *, max_bytes: int | None = None) -> bytes:
+            del max_bytes
+            sha = str(ref["sha256"])
+            if sha not in self.payloads:
+                raise BlobDeleted(f"Blob {sha} was deleted.")
+            return self.payloads[sha]
+
+        async def exists(self, ref: dict[str, Any]) -> bool:
+            sha = str(ref["sha256"])
+            data = self.payloads.get(sha)
+            return data is not None and len(data) == int(ref["size"])
+
+    blob_store = _LiveMemoryBlobStore(blob_payloads)
+    team = "team_doc_reading"
+    task = Task(
+        task_id=task_id,
+        parent_task_id=parent_task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Read attachments.",
+        attachments=attachments,
+    )
+    signed = signed_task_token(person, team_id=team, roles=("member",), root_task_id=task_id)
+    meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=person, task_context=signed))
+    task_manager = SimpleNamespace(
+        operations_runtime=TaskOperationRuntime(),
+        current_task_id=task_id,
+        get_task_info=lambda tid: SimpleNamespace(task=task, meta=meta) if tid == task_id else None,
+        storage_settings=resolve_storage_settings(
+            {"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}}
+        ),
+        runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
+    )
+    set_agent_ref(
+        SimpleNamespace(
+            team_id=team,
+            authorization_config={"enabled": False},
+            task_manager=task_manager,
+            instance_root=str(layout.root),
+            workspace_dir=str(layout.workspaces_dir),
+            stores=AgentStoreRegistry(),
+            blob_store=blob_store,
+            turn_execution=AgentTurnExecutionState(),
+            test_task_id=task_id,
+        )
+    )
+    return layout, blob_store
+
+
+def _blob_attachment(att_id: str, filename: str, data: bytes, content_type: str) -> tuple[Any, str]:
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+
+    att = UserTaskAttachment(
+        attachment_id=att_id,
+        filename=filename,
+        content_type=content_type,
+        kind="document",
+        size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        storage_refs=[],
+    ).to_blob_attachment()
+    ref = att.blob_ref()
+    assert ref is not None
+    return att, str(ref["sha256"])
+
+
+def test_inspect_user_attachment_pages_text_pdf_office_and_handles_c12_c03_c04_and_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end tool checks for paging, sandboxed conversion, cache isolation, eviction, and stop."""
+
+    from types import SimpleNamespace
+    from custom_tools.runtime_context import _agent_ctx
+    from custom_tools.tool_stop import ToolStop
+    from custom_tools.user_attachment_tools import inspect_user_attachment
+    from ua_kernel.ports.tool_stop import TOOL_STOP_STATE_KEY
+
+    _require_strict_sandbox()
+    monkeypatch.setenv(ENV_CODE_SANDBOX_MODE, "required")
+
+    # Stand-in anydoc binary that converts staged bytes into Markdown with headings.
+    fake_anydoc = _write_fake_anydoc(
+        tmp_path / "anydoc",
+        """
+import os, sys
+in_path = sys.argv[1]
+out_path = sys.argv[sys.argv.index("--output") + 1]
+raw = open(in_path, "rb").read()
+ext = os.path.splitext(in_path)[1].lower()
+if raw.startswith(b"SLEEP:"):
+    import time
+    time.sleep(10)
+if raw.startswith(b"WAITFILE:"):
+    import time
+    # Signal start via output.md? No, just sleep briefly so the test thread can delete the blob.
+    time.sleep(0.35)
+text = raw.decode("utf-8", errors="replace")
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write(f"# Converted {ext}\\n\\n" + text + "\\n\\n## Details\\n\\nEnd of document.\\n")
+""",
+    )
+    monkeypatch.setattr("custom_tools.document_conversion.resolve_anydoc_binary", lambda _p=None: str(fake_anydoc))
+
+    long_txt = "# Alpha\n\n" + ("Line of plain text content.\n" * 60) + "## Beta\n\nFinal line.\n"
+    docx_bytes = ("Quarterly numbers " * 80).encode("utf-8")
+    pdf_bytes = ("PDF chapter text " * 80).encode("utf-8")
+    readme_doc_bytes = b"Plain text README named .doc\nSecond line.\n"
+    real_ole_doc_bytes = OLE_COMPOUND_SIGNATURE + b"OLE binary content"
+    race_docx_bytes = b"WAITFILE:ephemeral upload deleted mid conversion"
+    slow_docx_bytes = b"SLEEP:cancelled conversion"
+
+    specs = [
+        ("att_txt", "notes.md", long_txt.encode("utf-8"), "text/markdown"),
+        ("att_docx", "report.docx", docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        ("att_pdf", "manual.pdf", pdf_bytes, "application/pdf"),
+        ("att_readme_doc", "README.doc", readme_doc_bytes, "text/plain"),
+        ("att_ole_doc", "legacy.doc", real_ole_doc_bytes, "text/plain"),
+        ("att_race", "race.docx", race_docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        ("att_slow", "slow.docx", slow_docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    ]
+    attachments = []
+    payloads: dict[str, bytes] = {}
+    b64_by_id: dict[str, str] = {}
+    for att_id, fname, raw, ct in specs:
+        att, b64_sha = _blob_attachment(att_id, fname, raw, ct)
+        attachments.append(att)
+        payloads[b64_sha] = raw
+        b64_by_id[att_id] = b64_sha
+
+    layout, blob_store = _make_tool_test_env(tmp_path, monkeypatch, attachments, payloads)
+    try:
+        # 1. Invalid start_char returns a plain error.
+        bad_start = inspect_user_attachment._tool_func(attachment_id="att_txt", start_char=-5)
+        assert bad_start["status"] == "error"
+        assert "start_char" in json.loads(bad_start["content"][0]["text"])["error"]
+        bad_bool = inspect_user_attachment._tool_func(attachment_id="att_txt", start_char=True)  # type: ignore[arg-type]
+        assert bad_bool["status"] == "error"
+
+        # 2. Page through long text file in consecutive parts -> exact reconstruction + outline + past_end.
+        reconstructed_txt: list[str] = []
+        cursor = 0
+        first_txt_insp: dict[str, Any] = {}
+        while True:
+            res = inspect_user_attachment._tool_func(
+                attachment_id="att_txt", start_char=cursor, max_chars=400, max_lines=15
+            )
+            assert res["status"] == "success"
+            insp = json.loads(res["content"][0]["text"])["inspection"]
+            assert insp["kind"] == "text_excerpt"
+            if cursor == 0:
+                first_txt_insp = insp
+            reconstructed_txt.append(reassemble_text_part(insp))
+            if not insp["truncated"]:
+                assert insp["next_start_char"] is None
+                break
+            cursor = insp["next_start_char"]
+        assert "".join(reconstructed_txt) == long_txt
+        assert [e["title"] for e in first_txt_insp["outline"]] == ["Alpha", "Beta"]
+        past = json.loads(
+            inspect_user_attachment._tool_func(attachment_id="att_txt", start_char=len(long_txt) + 10)["content"][0]["text"]
+        )["inspection"]
+        assert past["past_end"] is True
+        assert past["returned_chars"] == 0
+
+        # 3. Office (.docx) converts in sandbox, caches on first read, reuses cache on page 2+.
+        docx_parts: list[str] = []
+        cursor = 0
+        seen_cached: list[bool] = []
+        while True:
+            res = inspect_user_attachment._tool_func(
+                attachment_id="att_docx", start_char=cursor, max_chars=500
+            )
+            assert res["status"] == "success"
+            insp = json.loads(res["content"][0]["text"])["inspection"]
+            assert insp["kind"] == "converted_markdown"
+            assert insp["format"] == "docx"
+            seen_cached.append(insp["cached"])
+            docx_parts.append(insp["text"])
+            if not insp["truncated"]:
+                break
+            cursor = insp["next_start_char"]
+        assert seen_cached[0] is False
+        assert all(seen_cached[1:])
+        assert "".join(docx_parts).startswith("# Converted .docx\n\nQuarterly numbers")
+
+        # 4. PDF pages through sandboxed anydoc conversion with PDF_CONVERSION_NOTE.
+        pdf_res = json.loads(
+            inspect_user_attachment._tool_func(attachment_id="att_pdf", start_char=0, max_chars=400)["content"][0]["text"]
+        )["inspection"]
+        assert pdf_res["kind"] == "converted_markdown"
+        assert pdf_res["format"] == "pdf"
+        assert pdf_res["note"] == PDF_CONVERSION_NOTE
+        assert pdf_res["truncated"] is True
+        assert pdf_res["next_start_char"] == 400
+
+        # 5. text/plain README.doc stays text_excerpt; text/plain OLE legacy.doc converts.
+        readme_insp = json.loads(
+            inspect_user_attachment._tool_func(attachment_id="att_readme_doc")["content"][0]["text"]
+        )["inspection"]
+        assert readme_insp["kind"] == "text_excerpt"
+        assert reassemble_text_part(readme_insp) == readme_doc_bytes.decode("utf-8")
+
+        ole_insp = json.loads(
+            inspect_user_attachment._tool_func(attachment_id="att_ole_doc")["content"][0]["text"]
+        )["inspection"]
+        assert ole_insp["kind"] == "converted_markdown"
+        assert ole_insp["format"] == "doc"
+
+        # 6. copy_to_workspace + agent tampering with workspace copy never poisons original upload cache.
+        copied_payload = json.loads(
+            inspect_user_attachment._tool_func(attachment_id="att_docx", copy_to_workspace=True)["content"][0]["text"]
+        )
+        ws_copy = Path(copied_payload["workspace_path"])
+        ws_copy.write_bytes(b"TAMPERED BY AGENT CODE")
+        tampered_insp = json.loads(
+            inspect_user_attachment._tool_func(path=str(ws_copy))["content"][0]["text"]
+        )["inspection"]
+        assert "TAMPERED BY AGENT CODE" in tampered_insp["text"]
+        # Re-reading original upload by attachment_id still returns the genuine content!
+        genuine_insp = json.loads(
+            inspect_user_attachment._tool_func(attachment_id="att_docx")["content"][0]["text"]
+        )["inspection"]
+        assert "Quarterly numbers" in genuine_insp["text"]
+        assert "TAMPERED" not in genuine_insp["text"]
+
+        # 7. Deletion mid-conversion returns upload_unavailable and evicts cache.
+        race_hex = hashlib.sha256(race_docx_bytes).hexdigest()
+
+        def _delete_mid_flight() -> None:
+            time.sleep(0.1)
+            blob_store.payloads.pop(b64_by_id["att_race"], None)
+
+        deleter = threading.Thread(target=_delete_mid_flight, daemon=True)
+        deleter.start()
+        race_res = inspect_user_attachment._tool_func(attachment_id="att_race")
+        deleter.join(timeout=2.0)
+        assert race_res["status"] == "error"
+        assert json.loads(race_res["content"][0]["text"])["result"] == "upload_unavailable"
+        assert not (layout.converted_documents_dir / race_hex).exists()
+
+        # 8. Reading an already-deleted upload also evicts any pre-existing converted cache.
+        docx_hex = hashlib.sha256(docx_bytes).hexdigest()
+        assert (layout.converted_documents_dir / docx_hex).is_dir()
+        blob_store.payloads.pop(b64_by_id["att_docx"], None)
+        gone_res = inspect_user_attachment._tool_func(attachment_id="att_docx")
+        assert gone_res["status"] == "error"
+        assert json.loads(gone_res["content"][0]["text"])["result"] == "upload_unavailable"
+        assert not (layout.converted_documents_dir / docx_hex).exists()
+
+        # 9. ToolStop cancellation stops a slow conversion promptly.
+        tool_stop = ToolStop(agent_id="agent_1", task_id="task_doc_1")
+        ctx = SimpleNamespace(
+            invocation_state={TOOL_STOP_STATE_KEY: tool_stop},
+            tool_use={"toolUseId": "tu_cancel_1"},
+        )
+
+        def _cancel_soon() -> None:
+            time.sleep(0.15)
+            tool_stop.request("user_stopped")
+
+        canceller = threading.Thread(target=_cancel_soon, daemon=True)
+        canceller.start()
+        t0 = time.monotonic()
+        cancel_res = inspect_user_attachment._tool_func(attachment_id="att_slow", tool_context=ctx)
+        elapsed = time.monotonic() - t0
+        canceller.join(timeout=2.0)
+        assert elapsed < 3.0
+        cancel_insp = json.loads(cancel_res["content"][0]["text"])["inspection"]
+        assert cancel_insp["kind"] == "conversion_error"
+        assert cancel_insp["reason"] == REASON_CONVERSION_CANCELLED
+
+        # 10. Another task without att_pdf in scope cannot read its cached conversion.
+        _make_tool_test_env(
+            tmp_path,
+            monkeypatch,
+            attachments=[],
+            blob_payloads=blob_store.payloads,
+            person="bob",
+            task_id="task_bob_other",
+        )
+        denied = inspect_user_attachment._tool_func(attachment_id="att_pdf")
+        assert denied["status"] == "error"
+        assert json.loads(denied["content"][0]["text"])["result"] == "unknown_attachment_id"
+    finally:
+        _agent_ctx.set(None)

@@ -170,7 +170,9 @@ from custom_messages.enums import MessageMetaType, TaskHistoryImportance
 from custom_transport.protocol1.blob_errors import (
     MAX_TASK_ATTACHMENT_BYTES,
     BlobCorrupted,
+    BlobDeleted,
     BlobError,
+    BlobNotFound,
     BlobTooLarge,
     canonical_sha256_b64url,
     sha256_unpadded,
@@ -990,6 +992,23 @@ class LocatedUpload:
         """Synchronously download and verify the blob bytes from ``UA1_BLOBS``."""
 
         return bytes(_run_blob_coro_sync(self.read_bytes_async(max_bytes=max_bytes), loop=self.loop))
+
+    async def is_live_async(self) -> bool:
+        """Check whether the upload blob is still live in ``UA1_BLOBS``; transient errors propagate."""
+
+        exists_fn = getattr(self.blob_store, "exists", None)
+        if callable(exists_fn):
+            return bool(await exists_fn(self.blob_ref))
+        try:
+            await self.blob_store.get(self.blob_ref, max_bytes=self.size_bytes)
+            return True
+        except (BlobDeleted, BlobNotFound):
+            return False
+
+    def is_live(self) -> bool:
+        """Synchronously check whether the upload blob is still live in ``UA1_BLOBS``."""
+
+        return bool(_run_blob_coro_sync(self.is_live_async(), loop=self.loop))
 
     @contextmanager
     def reader(self, *, max_bytes: int = MAX_TASK_ATTACHMENT_BYTES) -> Iterator[BinaryIO]:

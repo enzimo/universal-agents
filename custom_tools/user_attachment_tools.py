@@ -11,43 +11,55 @@ bytes, so a link swapped in afterwards changes nothing.
 
 from __future__ import annotations
 
-import io
-import shutil
+import logging
 import mimetypes
+import shutil
 import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from strands import tool
+from strands.types.tools import ToolContext
 
+from custom_agents.conversation_attachments import (
+    UPLOAD_FILE_MISSING,
+    UPLOAD_GONE_MESSAGE,
+)
 from custom_tools import file_access
+from custom_tools.document_conversion import (
+    REASON_SOURCE_DELETED,
+    convert_document_to_markdown,
+)
+from custom_tools.document_reading import (
+    TEXT_CONTENT_TYPES,
+    classify_document,
+    page_markdown,
+    page_text,
+    validate_start_char,
+)
+from custom_tools.runtime_context import get_agent_ref
 from custom_tools.task_uploads import (
+    RESULT_UPLOAD_UNAVAILABLE,
     TaskUpload,
     described,
     open_task_upload,
     read_failed,
     tool_result,
 )
+from custom_tools.tool_stop import tracked_tool_call
 from custom_tools.workspace_scope import current_workspace_scope
-from custom_transport.protocol1.blob_errors import BlobError
-from ua_kernel.instance_layout import PERSON_UPLOADS_DIRNAME
+from custom_transport.protocol1.blob_errors import BlobDeleted, BlobError, BlobNotFound
+from old_file_cleanup import remove_converted_document_cache
+from runtime_settings.runtime_paths import resolve_runtime_instance_root
+from ua_kernel.instance_layout import PERSON_UPLOADS_DIRNAME, InstanceLayout
 
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_CHARS = 6000
 HARD_MAX_CHARS = 12000
 DEFAULT_MAX_LINES = 80
 HARD_MAX_LINES = 200
-TEXT_CONTENT_TYPES = {
-    "application/json",
-    "application/xml",
-    "text/csv",
-    "text/html",
-    "text/markdown",
-    "text/plain",
-    "text/xml",
-}
-TEXT_SUFFIXES = {".csv", ".html", ".json", ".md", ".txt", ".xml", ".yaml", ".yml"}
 # Inspection reads the whole file once; larger files return metadata only.
 MAX_INSPECTED_BYTES = 64 * 1024 * 1024
 
@@ -88,72 +100,41 @@ def _kind_for_content_type(content_type: str) -> str:
     return "other"
 
 
-def _is_text_like(*, content_type: str, path: Path) -> bool:
-    normalized = str(content_type or "").split(";", 1)[0].strip().lower()
-    return normalized.startswith("text/") or normalized in TEXT_CONTENT_TYPES or path.suffix.lower() in TEXT_SUFFIXES
+def _converted_documents_dir() -> Optional[Path]:
+    """Instance-private cache folder for converted documents, or None when no instance root is configured."""
+
+    agent = get_agent_ref()
+    if agent is None:
+        return None
+    root = resolve_runtime_instance_root(
+        instance_root=getattr(agent, "instance_root", None),
+        bootstrap_config=dict(getattr(agent, "bootstrap_config", {}) or {}),
+        instance_config_path=getattr(agent, "instance_config_path", None),
+        workspace_dir=getattr(agent, "workspace_dir", None),
+    )
+    if not root:
+        return None
+    return InstanceLayout.at(root).converted_documents_dir
 
 
-def _bounded_text(data: bytes, *, max_chars: int, max_lines: int) -> Dict[str, Any]:
-    lines: list[dict[str, Any]] = []
-    chars = 0
-    truncated = False
-    text = data.decode("utf-8", errors="replace")
-    for line_number, line in enumerate(text.splitlines(keepends=True), start=1):
-        if len(lines) >= max_lines or chars >= max_chars:
-            truncated = True
-            break
-        remaining = max_chars - chars
-        chunk = line[:remaining]
-        lines.append({"line": line_number, "text": chunk.rstrip("\n")})
-        chars += len(chunk)
-        if len(chunk) < len(line):
-            truncated = True
-            break
-    return {
-        "line_count_returned": len(lines),
-        "max_lines": max_lines,
-        "max_chars": max_chars,
-        "truncated": truncated,
-        "lines": lines,
-    }
-
-
-def _pdf_excerpt(data: bytes, *, max_chars: int) -> Dict[str, Any]:
+def _evict_upload_cache_quietly(source: _Source) -> None:
+    if source.upload is None or source.copy is not None:
+        return
+    cache_dir = _converted_documents_dir()
+    if cache_dir is None:
+        return
+    sha = str(source.upload.attachment.sha256 or "").strip().lower()
+    if not sha:
+        return
     try:
-        import pypdf  # type: ignore[import-not-found]
-    except Exception:
-        return {
-            "parser": "unsupported",
-            "message": "PDF text extraction requires pypdf, which is not available in this runtime.",
-        }
-    try:
-        reader = pypdf.PdfReader(io.BytesIO(data))
-        chunks: list[str] = []
-        chars = 0
-        pages_returned = 0
-        for page in reader.pages:
-            text = page.extract_text() or ""
-            if not text:
-                pages_returned += 1
-                continue
-            remaining = max_chars - chars
-            if remaining <= 0:
-                break
-            chunks.append(text[:remaining])
-            chars += min(len(text), remaining)
-            pages_returned += 1
-            if len(text) > remaining:
-                break
-        return {
-            "parser": "pypdf",
-            "page_count": len(reader.pages),
-            "pages_returned": pages_returned,
-            "max_chars": max_chars,
-            "truncated": chars >= max_chars,
-            "text": "\n".join(chunks),
-        }
-    except Exception as exc:
-        return {"parser": "pypdf", "error": str(exc)}
+        remove_converted_document_cache(cache_dir, sha)
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Could not evict converted-document cache after missing upload read. "
+            "event=attachment_converted_cache_evict_failed attachment_id=%s error=%s",
+            source.upload.attachment.attachment_id,
+            exc,
+        )
 
 
 def _copy_into_task_folder(upload: TaskUpload) -> Path:
@@ -168,48 +149,49 @@ def _copy_into_task_folder(upload: TaskUpload) -> Path:
     return location.path
 
 
-@tool
+@tool(context=True)
 def inspect_user_attachment(
     attachment_id: str = "",
     path: str = "",
+    start_char: int = 0,
     max_chars: int = DEFAULT_MAX_CHARS,
     max_lines: int = DEFAULT_MAX_LINES,
     copy_to_workspace: bool = False,
+    tool_context: ToolContext | None = None,
 ) -> Dict[str, Any]:
     """
-    Inspect a file the person sent, or a file in this task's folders, without returning raw binary bytes.
+    Inspect a file the person sent, or a file in this task's folders, in parts without returning raw bytes.
 
     Name a file the person sent by its `attachment_id`. Ids are listed in the
-    prompt (this request's files and the files sent earlier in this
-    conversation), in a guidance or answer that came with files, and per turn
-    by get_conversation_context_slice. A task delegated to you can open only
-    the files its delegation gave it. Use `path` only for a file in this
-    task's folders.
+    prompt (this request's files and earlier files in this conversation), in
+    guidance or answers that came with files, and by
+    get_conversation_context_slice. A delegated task can open only the files
+    its delegation gave it. Use `path` only for a file in this task's folders.
 
-    Text-like documents return bounded line excerpts. Images, audio, video,
-    Office files, and other binary files return metadata only.
+    Text, PDF, Office, OpenDocument, RTF, and EPUB files return bounded text
+    or Markdown parts with `start_char`, `end_char`, `total_chars`, and
+    `next_start_char` (pass `next_start_char` as `start_char` to read the next
+    part). Long truncated documents include a short heading `outline` with
+    `start_char` offsets on the first part. Office and PDF conversion runs
+    inside the code sandbox; scanned image-only PDFs are not OCRed. Images,
+    audio, video, and other binary files return metadata only.
 
-    When a file cannot be opened, `result` says why: `unknown_attachment_id`
-    (this task may not use that id; `available_attachments` lists the files
-    it may use), `upload_unavailable` (the file was deleted or cannot be read
-    here; ask the person to send it again), or `remote_copy_required` (no copy
-    of it is on this host; `next_step` says what to do: a specialist reports it
-    in its result and the team lead opens the file itself; the team lead tells
-    the person it cannot be opened here). Never paste bytes or base64 into task
-    messages instead.
-
-    Uploads are stored where shell and Python cannot reach them. Set
-    `copy_to_workspace=true` with an `attachment_id` to copy the file into this
-    task's own folder (uploads/ inside it); `workspace_path` in the result is the
-    copy to process with shell or Python.
+    When a file cannot be opened, `result` says why: `unknown_attachment_id`,
+    `upload_unavailable`, or `remote_copy_required` (see `next_step`). Set
+    `copy_to_workspace=true` with an `attachment_id` to copy the file into
+    `uploads/` in this task's folder (`workspace_path` in the result) for
+    shell or Python processing.
     """
+    try:
+        offset = validate_start_char(start_char)
+    except ValueError as exc:
+        return tool_result("error", {"error": str(exc)})
     requested_chars = _safe_int(max_chars, default=DEFAULT_MAX_CHARS, minimum=1, maximum=HARD_MAX_CHARS)
     requested_lines = _safe_int(max_lines, default=DEFAULT_MAX_LINES, minimum=1, maximum=HARD_MAX_LINES)
     resolved_attachment_id = attachment_id
     if attachment_id and attachment_id.strip():
         from custom_agents.label_intent import LabelIntentError, resolve_target_reference
         from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
-        from custom_tools.runtime_context import get_agent_ref
 
         agent = get_agent_ref()
         if agent is not None:
@@ -239,14 +221,36 @@ def inspect_user_attachment(
         try:
             copied = _copy_into_task_folder(source.upload)
         except (OSError, file_access.PathPolicyError, BlobError) as exc:
+            if isinstance(exc, (BlobDeleted, BlobNotFound)):
+                _evict_upload_cache_quietly(source)
             return _read_failed(source, exc)
         payload["workspace_path"] = str(copied)
         # Inspect the copy: the same bytes, still readable if the upload is deleted meanwhile.
         source = replace(source, copy=copied)
     try:
-        payload["inspection"] = _inspection(source, content_type, max_chars=requested_chars, max_lines=requested_lines)
+        inspection = _inspection(
+            source,
+            content_type,
+            start_char=offset,
+            max_chars=requested_chars,
+            max_lines=requested_lines,
+            tool_context=tool_context,
+        )
     except (OSError, file_access.PathPolicyError, BlobError) as exc:
+        if isinstance(exc, (BlobDeleted, BlobNotFound)):
+            _evict_upload_cache_quietly(source)
         return _read_failed(source, exc)
+    if inspection.get("kind") == "conversion_error" and inspection.get("reason") == REASON_SOURCE_DELETED:
+        return tool_result(
+            "error",
+            {
+                "error": UPLOAD_GONE_MESSAGE,
+                "result": RESULT_UPLOAD_UNAVAILABLE,
+                "reason": UPLOAD_FILE_MISSING,
+                "attachment": source.summary(),
+            },
+        )
+    payload["inspection"] = inspection
     return tool_result("success", payload)
 
 
@@ -316,12 +320,52 @@ def _read_failed(source: _Source, exc: Exception) -> Dict[str, Any]:
     return tool_result("error", read_failed(source.upload.attachment, exc))
 
 
-def _inspection(source: _Source, content_type: str, *, max_chars: int, max_lines: int) -> Dict[str, Any]:
-    """A bounded text or PDF excerpt, read once; metadata only for anything else."""
+def _convert_with_optional_stop(
+    data: bytes,
+    *,
+    staging_extension: str,
+    is_pdf: bool,
+    cache_dir: Optional[Path],
+    verify_source_live: Any,
+    tool_context: ToolContext | None,
+) -> Any:
+    if tool_context is not None:
+        with tracked_tool_call(tool_context, "inspect_user_attachment") as tool_stop:
+            return convert_document_to_markdown(
+                data,
+                staging_extension=staging_extension,
+                is_pdf=is_pdf,
+                cache_dir=cache_dir,
+                cancel_event=tool_stop.event if tool_stop is not None else None,
+                on_spawn=(
+                    tool_stop.process_group_recorder("inspect_user_attachment")
+                    if tool_stop is not None
+                    else None
+                ),
+                verify_source_live=verify_source_live,
+            )
+    return convert_document_to_markdown(
+        data,
+        staging_extension=staging_extension,
+        is_pdf=is_pdf,
+        cache_dir=cache_dir,
+        verify_source_live=verify_source_live,
+    )
 
-    text_like = _is_text_like(content_type=content_type, path=source.path)
-    pdf = source.path.suffix.lower() == ".pdf" or content_type == "application/pdf"
-    if not (text_like or pdf):
+
+def _inspection(
+    source: _Source,
+    content_type: str,
+    *,
+    start_char: int = 0,
+    max_chars: int,
+    max_lines: int,
+    tool_context: ToolContext | None = None,
+) -> Dict[str, Any]:
+    """A bounded text or converted Markdown part, read once; metadata only for anything else."""
+
+    prelim = classify_document(filename=source.path.name, content_type=content_type)
+    if prelim.mode == "metadata_only":
         return {
             "kind": "metadata_only",
             "message": "Binary attachment metadata returned. Raw bytes and base64 are intentionally omitted.",
@@ -332,6 +376,49 @@ def _inspection(source: _Source, content_type: str, *, max_chars: int, max_lines
             "message": f"The file is larger than {MAX_INSPECTED_BYTES} bytes, so only its metadata is returned.",
         }
     data = source.read(max_bytes=MAX_INSPECTED_BYTES)
-    if text_like:
-        return {"kind": "text_excerpt", **_bounded_text(data, max_chars=max_chars, max_lines=max_lines)}
-    return {"kind": "pdf_text", **_pdf_excerpt(data, max_chars=max_chars)}
+    # Re-classify with the leading bytes so plain-text files with legacy OLE suffixes
+    # (such as README.doc or gettext .pot) stay plain text while real OLE binaries convert.
+    classification = classify_document(
+        filename=source.path.name,
+        content_type=content_type,
+        header=data[:8],
+    )
+    if classification.mode == "text":
+        return {
+            "kind": "text_excerpt",
+            **page_text(
+                data,
+                start_char=start_char,
+                max_chars=max_chars,
+                max_lines=max_lines,
+                content_type=content_type,
+                suffix=source.path.suffix,
+            ),
+        }
+
+    verify_live = (
+        source.upload.located.is_live
+        if source.upload is not None and source.copy is None
+        else None
+    )
+    conversion = _convert_with_optional_stop(
+        data,
+        staging_extension=classification.staging_extension,
+        is_pdf=classification.is_pdf,
+        cache_dir=_converted_documents_dir(),
+        verify_source_live=verify_live,
+        tool_context=tool_context,
+    )
+    if not conversion.ok:
+        return conversion.to_error_inspection()
+    return {
+        "kind": "converted_markdown",
+        "format": classification.format_name,
+        "cached": conversion.cached,
+        **page_markdown(
+            conversion.markdown,
+            start_char=start_char,
+            max_chars=max_chars,
+            is_pdf=classification.is_pdf,
+        ),
+    }

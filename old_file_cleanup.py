@@ -41,6 +41,8 @@ from ua_kernel.safe_open import UnsafePath
 logger = logging.getLogger(__name__)
 
 SECONDS_PER_DAY = 24 * 60 * 60
+# Fixed maximum age (days) for disposable converted-document Markdown caches.
+CONVERTED_DOCUMENTS_MAX_AGE_DAYS = 7
 # Deeper folders are left alone (and logged); the cleaned trees are shallow.
 MAX_DEPTH = 32
 FOLDER_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -489,6 +491,7 @@ def _remove_subfolder(
 
 
 __all__ = [
+    "CONVERTED_DOCUMENTS_MAX_AGE_DAYS",
     "FOLDER_FLAGS",
     "MAX_DEPTH",
     "SECONDS_PER_DAY",

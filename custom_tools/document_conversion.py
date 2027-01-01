@@ -34,7 +34,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from custom_tools.code_sandbox import (
     CODE_SANDBOX_KIND_LANDLOCK,
@@ -44,9 +44,13 @@ from custom_tools.code_sandbox import (
     prepare_sandboxed_command,
     sandbox_link_refusal_path,
 )
+from custom_tools.code_sandbox_exec import SANDBOX_FAILURE_EXIT_CODE
 from custom_tools.document_reading import CONVERTIBLE_SUFFIX_TO_FORMAT
 from custom_tools.shell_execution import CancelSignal, ProcessRequest, run_process
-from old_file_cleanup import remove_converted_document_cache
+from old_file_cleanup import (
+    CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
+    remove_converted_document_cache,
+)
 from runtime_settings.code_sandbox_contract import CodeSandboxUnavailable
 from ua_kernel import safe_open
 from ua_kernel.safe_open import (
@@ -64,7 +68,7 @@ MAX_CONVERSION_MEMORY_BYTES = 512 * 1024 * 1024
 MAX_CONCURRENT_CONVERSIONS = 2
 MAX_STDERR_BYTES = 64 * 1024
 MAX_DIAGNOSTIC_CHARS = 500
-DEFAULT_CONVERTED_CACHE_MAX_AGE_DAYS = 7
+DEFAULT_CONVERTED_CACHE_MAX_AGE_DAYS = CONVERTED_DOCUMENTS_MAX_AGE_DAYS
 DEFAULT_CONVERTED_CACHE_MAX_AGE_SECONDS = (
     DEFAULT_CONVERTED_CACHE_MAX_AGE_DAYS * 24 * 60 * 60
 )
@@ -72,12 +76,15 @@ DEFAULT_CONVERTED_CACHE_MAX_AGE_SECONDS = (
 REASON_ANYDOC_UNAVAILABLE = "anydoc_unavailable"
 REASON_SANDBOX_UNAVAILABLE = "sandbox_unavailable"
 REASON_CONVERSION_TIMEOUT = "conversion_timeout"
+REASON_CONVERSION_BUSY = "conversion_busy"
 REASON_CONVERSION_CANCELLED = "conversion_cancelled"
 REASON_OUTPUT_TOO_LARGE = "output_too_large"
 REASON_DOCUMENT_TOO_COMPLEX = "document_too_complex"
 REASON_PDF_NO_TEXT = "pdf_no_extractable_text"
 REASON_CONVERSION_FAILED = "conversion_failed"
+REASON_TEMP_STORAGE_UNAVAILABLE = "temp_storage_unavailable"
 REASON_SOURCE_DELETED = "source_deleted"
+REASON_SOURCE_CHECK_FAILED = "source_check_failed"
 
 _DEFAULT_CONVERTER_PATH = "/usr/local/bin:/usr/bin:/bin"
 _SANDBOX_SETTINGS_KEYS = (
@@ -93,12 +100,16 @@ _OOM_STDERR_MARKERS = (
     "bad_alloc",
     "enomem",
 )
+_RESOURCE_LIMIT_STDERR_MARKERS = (
+    "resource limit exceeded",
+)
 _FSIZE_STDERR_MARKERS = (
     "file too large",
     "os error 27",
     "efbig",
 )
 _PDF_NO_TEXT_MARKER = "no extractable text"
+_SANDBOX_LAUNCHER_PREFIX = "code sandbox: "
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 _BINARY_HASH_LOCK = threading.Lock()
@@ -324,26 +335,51 @@ def _evict_cache_quietly(cache_dir: Path, content_sha256: str) -> None:
         )
 
 
-def _check_source_live(verify_source_live: Callable[[], bool], content_sha256: str) -> bool:
+def _check_source_live(
+    verify_source_live: Callable[[], bool], content_sha256: str
+) -> Literal["live", "deleted", "error"]:
     try:
-        return bool(verify_source_live())
+        return "live" if bool(verify_source_live()) else "deleted"
     except Exception as exc:
         logger.warning(
-            "Post-conversion source liveness check failed; treating source as deleted. "
+            "Post-conversion source liveness check failed; evicting cache and refusing result. "
             "event=document_conversion_liveness_check_failed sha256=%s error=%s",
             content_sha256[:12],
             exc,
         )
-        return False
+        return "error"
+
+
+def _source_liveness_failure(
+    state: Literal["deleted", "error"],
+    *,
+    content_sha256: str,
+    version_hash: str,
+) -> ConversionResult:
+    if state == "deleted":
+        return _failure(
+            REASON_SOURCE_DELETED,
+            "The uploaded file was deleted while it was being converted.",
+            "Ask the person to send the file again if it is still needed.",
+            content_sha256=content_sha256,
+            version_hash=version_hash,
+        )
+    return _failure(
+        REASON_SOURCE_CHECK_FAILED,
+        "Could not verify that the uploaded file is still available after conversion.",
+        "Try inspecting the file again shortly; if the problem continues, tell the person.",
+        content_sha256=content_sha256,
+        version_hash=version_hash,
+    )
 
 
 def _acquire_slot(
     semaphore: threading.BoundedSemaphore,
     *,
-    deadline: float,
-    timeout_seconds: float,
+    wait_timeout_seconds: float,
     cancel_event: CancelSignal | None,
 ) -> ConversionResult | None:
+    deadline = time.monotonic() + wait_timeout_seconds
     while True:
         if cancel_event is not None and cancel_event.is_set():
             return _failure(
@@ -354,12 +390,22 @@ def _acquire_slot(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return _failure(
-                REASON_CONVERSION_TIMEOUT,
-                f"Document conversion timed out after {timeout_seconds:g} seconds while waiting for a conversion slot.",
-                "Tell the person the document took too long to convert, or retry shortly.",
+                REASON_CONVERSION_BUSY,
+                (
+                    f"Document conversion could not start within {wait_timeout_seconds:g} seconds "
+                    "because other conversions are running."
+                ),
+                "Try inspecting the document again shortly.",
             )
         if semaphore.acquire(timeout=min(0.05, remaining)):
             return None
+
+
+def _has_sandbox_launcher_error(stderr: str) -> bool:
+    for line in (stderr or "").splitlines():
+        if line.strip().lower().startswith(_SANDBOX_LAUNCHER_PREFIX):
+            return True
+    return False
 
 
 def _classify_process_failure(
@@ -367,7 +413,6 @@ def _classify_process_failure(
     exit_code: int,
     termination_reason: str,
     stderr: str,
-    is_pdf: bool,
     timeout_seconds: float,
     max_output_bytes: int,
     redact_paths: tuple[str, ...],
@@ -394,6 +439,20 @@ def _classify_process_failure(
             version_hash=version_hash,
         )
 
+    if exit_code == SANDBOX_FAILURE_EXIT_CODE and _has_sandbox_launcher_error(stderr):
+        detail = _sanitize_diagnostic(stderr, redact_paths=redact_paths)
+        return _failure(
+            REASON_SANDBOX_UNAVAILABLE,
+            "The document conversion sandbox could not be started on this host.",
+            (
+                "Use copy_to_workspace=true and the convert-documents-to-markdown skill if you "
+                "have shell access, or tell the person this host cannot convert the file safely."
+            ),
+            content_sha256=content_sha256,
+            version_hash=version_hash,
+            detail=detail,
+        )
+
     lowered = (stderr or "").lower()
     if exit_code == 128 + signal.SIGXFSZ or any(
         marker in lowered for marker in _FSIZE_STDERR_MARKERS
@@ -412,10 +471,14 @@ def _classify_process_failure(
     if (
         exit_code in (128 + signal.SIGABRT, 128 + signal.SIGKILL)
         or any(marker in lowered for marker in _OOM_STDERR_MARKERS)
+        or any(marker in lowered for marker in _RESOURCE_LIMIT_STDERR_MARKERS)
     ):
         return _failure(
             REASON_DOCUMENT_TOO_COMPLEX,
-            "The document exceeded the converter's memory limit and could not be converted safely.",
+            (
+                "The document exceeded the converter's complexity or memory limit "
+                "and could not be converted safely."
+            ),
             (
                 "Tell the person the document is too large or complex to convert automatically, "
                 "or ask for a smaller or simpler version."
@@ -424,7 +487,8 @@ def _classify_process_failure(
             version_hash=version_hash,
         )
 
-    if is_pdf and _PDF_NO_TEXT_MARKER in lowered:
+    # anydoc detects PDF format from content regardless of the staged filename extension.
+    if _PDF_NO_TEXT_MARKER in lowered:
         return _failure(
             REASON_PDF_NO_TEXT,
             (
@@ -459,6 +523,7 @@ def convert_document_to_markdown(
     anydoc_binary: str | Path | None = None,
     settings_env: Mapping[str, str] | None = None,
     timeout_seconds: float = DEFAULT_CONVERSION_TIMEOUT_SECONDS,
+    slot_wait_timeout_seconds: float | None = None,
     max_output_bytes: int = MAX_CONVERTED_MARKDOWN_BYTES,
     max_memory_bytes: int = MAX_CONVERSION_MEMORY_BYTES,
     max_cache_age_seconds: float | None = DEFAULT_CONVERTED_CACHE_MAX_AGE_SECONDS,
@@ -483,8 +548,18 @@ def convert_document_to_markdown(
         raise ValueError("max_memory_bytes must be a positive integer.")
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be greater than zero.")
+    wait_timeout = timeout_seconds if slot_wait_timeout_seconds is None else slot_wait_timeout_seconds
+    if wait_timeout <= 0:
+        raise ValueError("slot_wait_timeout_seconds must be greater than zero.")
 
     content_sha256 = hashlib.sha256(data).hexdigest()
+    if cancel_event is not None and cancel_event.is_set():
+        return _failure(
+            REASON_CONVERSION_CANCELLED,
+            "Document conversion was stopped because the task was cancelled.",
+            "Stop work for this cancelled task.",
+            content_sha256=content_sha256,
+        )
 
     resolved_bin = resolve_anydoc_binary(anydoc_binary)
     if resolved_bin is None:
@@ -540,11 +615,9 @@ def convert_document_to_markdown(
             )
 
     active_semaphore = _CONVERSION_SEMAPHORE if semaphore is None else semaphore
-    deadline = time.monotonic() + timeout_seconds
     slot_error = _acquire_slot(
         active_semaphore,
-        deadline=deadline,
-        timeout_seconds=timeout_seconds,
+        wait_timeout_seconds=wait_timeout,
         cancel_event=cancel_event,
     )
     if slot_error is not None:
@@ -567,17 +640,15 @@ def convert_document_to_markdown(
                 max_cache_age_seconds=max_cache_age_seconds,
             )
             if cached_text is not None:
-                if verify_source_live is not None and not _check_source_live(
-                    verify_source_live, content_sha256
-                ):
-                    _evict_cache_quietly(cache_dir, content_sha256)
-                    return _failure(
-                        REASON_SOURCE_DELETED,
-                        "The uploaded file was deleted while it was being converted.",
-                        "Ask the person to send the file again if it is still needed.",
-                        content_sha256=content_sha256,
-                        version_hash=version_hash,
-                    )
+                if verify_source_live is not None:
+                    live_state = _check_source_live(verify_source_live, content_sha256)
+                    if live_state != "live":
+                        _evict_cache_quietly(cache_dir, content_sha256)
+                        return _source_liveness_failure(
+                            live_state,
+                            content_sha256=content_sha256,
+                            version_hash=version_hash,
+                        )
                 return ConversionResult(
                     ok=True,
                     markdown=cached_text,
@@ -586,6 +657,7 @@ def convert_document_to_markdown(
                     version_hash=version_hash,
                 )
 
+        # Start the document's own conversion time limit after the slot is acquired.
         return _run_sandboxed_conversion(
             data=data,
             ext=ext,
@@ -595,7 +667,6 @@ def convert_document_to_markdown(
             content_sha256=content_sha256,
             version_hash=version_hash,
             cache_dir=cache_dir,
-            deadline=deadline,
             timeout_seconds=timeout_seconds,
             max_output_bytes=max_output_bytes,
             max_memory_bytes=max_memory_bytes,
@@ -617,7 +688,6 @@ def _run_sandboxed_conversion(
     content_sha256: str,
     version_hash: str,
     cache_dir: Path | None,
-    deadline: float,
     timeout_seconds: float,
     max_output_bytes: int,
     max_memory_bytes: int,
@@ -625,24 +695,50 @@ def _run_sandboxed_conversion(
     on_spawn: Callable[[int], None] | None,
     verify_source_live: Callable[[], bool] | None,
 ) -> ConversionResult:
-    base_tmp = os.path.realpath(tempfile.gettempdir())
-    work_root = Path(tempfile.mkdtemp(prefix="ua-anydoc-", dir=base_tmp))
+    work_root: Path | None = None
     try:
-        in_dir = work_root / "in"
-        out_dir = work_root / "out"
-        os.mkdir(in_dir, 0o700)
-        os.mkdir(out_dir, 0o700)
-        input_name = f"document{ext}"
-        safe_open.write_bytes(in_dir, (input_name,), data)
-        input_file = in_dir / input_name
-        os.chmod(input_file, 0o400)
-        output_file = out_dir / "output.md"
+        try:
+            base_tmp = os.path.realpath(tempfile.gettempdir())
+            work_root = Path(tempfile.mkdtemp(prefix="ua-anydoc-", dir=base_tmp))
+            in_dir = work_root / "in"
+            out_dir = work_root / "out"
+            os.mkdir(in_dir, 0o700)
+            os.mkdir(out_dir, 0o700)
+            input_name = f"document{ext}"
+            safe_open.write_bytes(in_dir, (input_name,), data)
+            input_file = in_dir / input_name
+            os.chmod(input_file, 0o400)
+            output_file = out_dir / "output.md"
+        except (OSError, UnsafePath) as exc:
+            logger.warning(
+                "Could not prepare temporary storage for document conversion. "
+                "event=document_conversion_temp_setup_failed sha256=%s error=%s",
+                content_sha256[:12],
+                exc,
+            )
+            return _failure(
+                REASON_TEMP_STORAGE_UNAVAILABLE,
+                "This host could not prepare temporary storage to convert the document.",
+                (
+                    "Try inspecting the file again shortly, or tell the person this host "
+                    "had a temporary storage error while converting the file."
+                ),
+                content_sha256=content_sha256,
+                version_hash=version_hash,
+            )
 
         extra_read_roots = () if _under_system_read_paths(resolved_bin) else (resolved_bin,)
+        # Limit glibc to a single malloc arena and cap rayon's worker thread pool:
+        # anydoc's PDF parser spawns one rayon worker per core, and glibc reserves
+        # a large virtual address-space arena (plus thread stack) per thread, which
+        # counts against RLIMIT_AS even when resident memory is small and would
+        # otherwise reject ordinary long PDFs on multi-core hosts.
         child_env = {
             "PATH": _DEFAULT_CONVERTER_PATH,
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
+            "MALLOC_ARENA_MAX": "1",
+            "RAYON_NUM_THREADS": "2",
         }
         try:
             command = prepare_sandboxed_command(
@@ -683,13 +779,12 @@ def _run_sandboxed_conversion(
                 version_hash=version_hash,
             )
 
-        remaining = max(0.1, deadline - time.monotonic())
         process_result = run_process(
             ProcessRequest(
                 argv=command.argv,
                 cwd=str(out_dir),
                 env=command.env,
-                timeout_seconds=remaining,
+                timeout_seconds=timeout_seconds,
                 max_output_bytes=MAX_STDERR_BYTES,
             ),
             cancel_event=cancel_event,
@@ -711,7 +806,6 @@ def _run_sandboxed_conversion(
                 exit_code=process_result.exit_code,
                 termination_reason=process_result.termination_reason,
                 stderr=process_result.stderr,
-                is_pdf=is_pdf,
                 timeout_seconds=timeout_seconds,
                 max_output_bytes=max_output_bytes,
                 redact_paths=redact_paths,
@@ -764,18 +858,16 @@ def _run_sandboxed_conversion(
 
         if cache_dir is not None:
             _write_cached_markdown(cache_dir, content_sha256, version_hash, markdown)
-        if verify_source_live is not None and not _check_source_live(
-            verify_source_live, content_sha256
-        ):
-            if cache_dir is not None:
-                _evict_cache_quietly(cache_dir, content_sha256)
-            return _failure(
-                REASON_SOURCE_DELETED,
-                "The uploaded file was deleted while it was being converted.",
-                "Ask the person to send the file again if it is still needed.",
-                content_sha256=content_sha256,
-                version_hash=version_hash,
-            )
+        if verify_source_live is not None:
+            live_state = _check_source_live(verify_source_live, content_sha256)
+            if live_state != "live":
+                if cache_dir is not None:
+                    _evict_cache_quietly(cache_dir, content_sha256)
+                return _source_liveness_failure(
+                    live_state,
+                    content_sha256=content_sha256,
+                    version_hash=version_hash,
+                )
 
         return ConversionResult(
             ok=True,
@@ -785,7 +877,8 @@ def _run_sandboxed_conversion(
             version_hash=version_hash,
         )
     finally:
-        shutil.rmtree(work_root, ignore_errors=True)
+        if work_root is not None:
+            shutil.rmtree(work_root, ignore_errors=True)
 
 
 __all__ = [
@@ -799,6 +892,7 @@ __all__ = [
     "MAX_DIAGNOSTIC_CHARS",
     "MAX_STDERR_BYTES",
     "REASON_ANYDOC_UNAVAILABLE",
+    "REASON_CONVERSION_BUSY",
     "REASON_CONVERSION_CANCELLED",
     "REASON_CONVERSION_FAILED",
     "REASON_CONVERSION_TIMEOUT",
@@ -806,7 +900,9 @@ __all__ = [
     "REASON_OUTPUT_TOO_LARGE",
     "REASON_PDF_NO_TEXT",
     "REASON_SANDBOX_UNAVAILABLE",
+    "REASON_SOURCE_CHECK_FAILED",
     "REASON_SOURCE_DELETED",
+    "REASON_TEMP_STORAGE_UNAVAILABLE",
     "anydoc_binary_hash",
     "conversion_version_hash",
     "convert_document_to_markdown",

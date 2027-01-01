@@ -482,6 +482,71 @@ async def test_cr3_serialized_register_vs_delete_and_put_and_register(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_blob_service_evicts_converted_document_cache_on_delete_and_maintain(
+    tmp_path: Path,
+) -> None:
+    """BlobService evicts converted-document caches on deletion, expiry, and tombstone sweeps."""
+
+    from custom_transport.protocol1.work_blobs import sha256_hex_from_b64url
+
+    js = FakeJetStream()
+    clock = _Clock()
+    storage = _storage(tmp_path)
+    repo = BlobIndexRepository(storage)
+    access = AccessRepository(storage)
+    access.record_person(_person(ALICE_ID, ALICE_REF))
+    access.record_person(_person(BOB_ID, BOB_REF))
+    people = PeopleDirectory(access, TEAM)
+    converted_dir = tmp_path / "converted_documents"
+    service = BlobService(
+        repository=repo,
+        people=people,
+        js=js,
+        team_id=TEAM,
+        retention_days=7,
+        clock=clock,
+        converted_documents_dir=converted_dir,
+    )
+
+    alice_ref = await service.put_and_register(
+        b"alice-doc-bytes", BlobOwner(request_id="req_a1", person_ref=ALICE_REF), media_type="application/pdf"
+    )
+    bob_ref = await service.put_and_register(
+        b"bob-doc-bytes", BlobOwner(request_id="req_b1", person_ref=BOB_REF), media_type="application/pdf"
+    )
+    alice_hex = sha256_hex_from_b64url(alice_ref["sha256"])
+    bob_hex = sha256_hex_from_b64url(bob_ref["sha256"])
+
+    # Populate cached Markdown for both blobs.
+    for digest_hex in (alice_hex, bob_hex):
+        cache_file = converted_dir / digest_hex / "v1.md"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text("# Cached\n", encoding="utf-8")
+
+    # 1. Deleting Alice evicts Alice's converted cache while keeping Bob's live cache.
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.REMOVED))
+    del_res = await service.delete_person(ALICE_REF)
+    assert del_res.outcome == "ok" and del_res.blobs_deleted == 1
+    assert not (converted_dir / alice_hex).exists()
+    assert (converted_dir / bob_hex / "v1.md").is_file()
+
+    # 2. Simulate an agent crashing after writing a cache entry for Alice's already-deleted blob;
+    #    BlobService.maintain() sweeps tombstoned blobs' caches without touching Bob's live cache.
+    stray = converted_dir / alice_hex / "v1.md"
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_text("# Stray after crash\n", encoding="utf-8")
+    await service.maintain()
+    assert not (converted_dir / alice_hex).exists()
+    assert (converted_dir / bob_hex / "v1.md").is_file()
+
+    # 3. Expiring Bob's blob evicts Bob's converted cache as well.
+    clock.advance(days=8)
+    _owners, expired_deleted = await service.expire_blobs()
+    assert expired_deleted == 1
+    assert not (converted_dir / bob_hex).exists()
+
+
+@pytest.mark.asyncio
 async def test_delete_person_authorization_shared_blobs_and_idempotent_retry(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     access = AccessRepository(storage)
