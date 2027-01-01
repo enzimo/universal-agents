@@ -140,7 +140,7 @@ CONSUMER_MYPY_ERROR_BASELINE: dict[str, int] = {
     "custom_agents/task_steering_runtime.py": 1,
     "custom_agents/team_config_helpers.py": 3,
     "custom_agents/tool_calling.py": 1,
-    "custom_agents/tool_result_offloader.py": 6,
+    "custom_agents/tool_result_offloader.py": 2,
     "custom_agents/turn_action_outbox_runtime.py": 21,
     "custom_agents/worker_interruption_escalation.py": 2,
     "custom_agents/worker_steering_hold.py": 2,

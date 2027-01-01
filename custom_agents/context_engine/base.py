@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol
@@ -114,6 +115,7 @@ class ContextAssemblyRequest:
     one_shot_flag: bool = False
     parent_interaction_class: Optional[str] = None
     ambiguity_route_result: Any = None
+    direct_media_blocks: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass

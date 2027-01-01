@@ -2789,6 +2789,7 @@ class LLMTurnExecutor:
         turn.turn_decision_model = self._turn_decision_structured_output_model()
         turn.turn_decision_tool_name = turn.turn_decision_model.__name__
         await self.effects.refresh_shared_work_count(turn.msg_meta, turn.active_task_id)
+        direct_image_blocks, _ = await self._direct_images_for_attempt(turn)
         turn.context_request = ContextAssemblyRequest(
             incoming_content=turn.prompt_content,
             incoming_header=turn.msg_header,
@@ -2801,6 +2802,7 @@ class LLMTurnExecutor:
             provider_prompt_suffix=_turn_decision_initial_guidance(
                 turn.turn_decision_tool_name
             ),
+            direct_media_blocks=tuple(direct_image_blocks),
         )
         # Conditional pre-turn System 1 ambiguity router runs ONCE off the storage lane
         # before context assembly so overflow recovery reuses the verified route without re-calling.

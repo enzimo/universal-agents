@@ -307,16 +307,6 @@ class TaskAwareWorkspaceStorage:
             text = json.dumps(block.get("json"), indent=2, sort_keys=True, ensure_ascii=False, default=str)
             data = (text + "\n").encode("utf-8", errors="replace")
             return data, "application/json", ".json", len(text)
-        if isinstance(block, dict) and "image" in block:
-            image = block.get("image") if isinstance(block.get("image"), dict) else {}
-            image_format = str(image.get("format") or "unknown").lower()
-            data = _bytes_from_source(image.get("source"))
-            return data, f"image/{image_format}", f".{_safe_slug(image_format, fallback='bin')}", 0
-        if isinstance(block, dict) and "document" in block:
-            document = block.get("document") if isinstance(block.get("document"), dict) else {}
-            document_format = str(document.get("format") or "unknown").lower()
-            data = _bytes_from_source(document.get("source"))
-            return data, f"application/{document_format}", f".{_safe_slug(document_format, fallback='bin')}", 0
         text = _safe_json_dumps(block)
         data = (text + "\n").encode("utf-8", errors="replace")
         return data, "application/json", ".json", len(text)
@@ -900,17 +890,3 @@ def _split_media_blocks(result: Any) -> tuple[Any, list[Any]]:
     if not non_media_blocks:
         return None, media_blocks
     return {**result, "content": non_media_blocks}, media_blocks
-
-
-def _bytes_from_source(source: Any) -> bytes:
-    if isinstance(source, dict):
-        data = source.get("bytes")
-    else:
-        data = source
-    if isinstance(data, bytes):
-        return data
-    if isinstance(data, bytearray):
-        return bytes(data)
-    if data is None:
-        return b""
-    return str(data).encode("utf-8", errors="replace")

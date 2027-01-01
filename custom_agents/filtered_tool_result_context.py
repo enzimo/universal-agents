@@ -15,6 +15,7 @@ from strands.agent.conversation_manager.conversation_manager import Conversation
 from strands.hooks import AfterModelCallEvent, BeforeInvocationEvent, BeforeModelCallEvent, HookRegistry
 from strands.types.exceptions import ContextWindowOverflowException
 
+from custom_agents.context_images import ImageReplacementSummary, replace_old_context_images
 from custom_agents.context_recovery import (
     claim_context_recovery_attempt,
     invocation_request_state,
@@ -44,6 +45,7 @@ DEFAULT_INNER_LOOP_CONTEXT_CONFIG: Dict[str, Any] = {
     "preserve_recent_messages": 8,
     "preserve_head_tokens": 300,
     "preserve_tail_tokens": 200,
+    "max_images_per_request": 4,
     "projected_token_pressure": {
         "enabled": True,
         "threshold_ratio": 0.85,
@@ -165,7 +167,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         if not self.enabled or not isinstance(messages, list) or not messages:
             self._raise_context_overflow(e, "Active transcript has no reducible messages.")
 
-        tokens_before = self._message_token_count(messages)
+        tokens_before = self._message_token_count(messages, agent=agent)
         fingerprint_before = self._message_fingerprint(messages)
         changed_blocks = self._manage_messages(
             agent,
@@ -176,7 +178,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         )
         if changed_blocks > 0:
             self._coding_clarity_next_trigger_tokens = None
-        tokens_after = self._message_token_count(messages)
+        tokens_after = self._message_token_count(messages, agent=agent)
         fingerprint_after = self._message_fingerprint(messages)
         projected_before, projected_after, fixed_overhead = self._projected_totals(
             invocation_state,
@@ -224,8 +226,17 @@ class FilteredToolResultConversationManager(ConversationManager):
         self._active_invocation_state.set(event.invocation_state)
         if not self.enabled:
             return
-        self._record_projected_accounting(event)
-        pressure_metadata = self._projected_pressure_metadata(event)
+        image_summary = self._maybe_replace_old_images(event.agent, force_to_limit=False)
+        raw_projected = self._positive_int(getattr(event, "projected_input_tokens", None))
+        adjusted_projected = raw_projected
+        if raw_projected is not None and image_summary.replaced_count > 0:
+            messages = getattr(event.agent, "messages", None)
+            remaining_tokens = self._message_token_count(messages, agent=event.agent) if isinstance(messages, list) else 0
+            # Keep adjusted projection conservative: never below the fresh estimate of remaining messages.
+            adjusted_projected = max(remaining_tokens, raw_projected - image_summary.estimated_tokens_freed)
+
+        self._record_projected_accounting(event, projected_input_tokens=adjusted_projected)
+        pressure_metadata = self._projected_pressure_metadata(event, projected_input_tokens=adjusted_projected)
         if pressure_metadata is not None:
             self._manage_messages(
                 event.agent,
@@ -277,6 +288,10 @@ class FilteredToolResultConversationManager(ConversationManager):
         if not isinstance(messages, list) or not messages:
             return 0
 
+        replaced_images = 0
+        if force_aggressive:
+            replaced_images = self._maybe_replace_old_images(agent, force_to_limit=True).replaced_count
+
         all_blocks = self._collect_tool_text_blocks(messages)
         current_tool_result_ids = {block.tool_use_id for block in all_blocks if block.tool_use_id}
         unseen_tool_result_ids = current_tool_result_ids - self._seen_tool_result_ids
@@ -284,7 +299,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         max_total = self._positive_int(self.config.get("max_total_tokens")) or 225000
         warning_ratio = self._bounded_ratio(self.config.get("warning_ratio"), default=0.75)
         aggressive_ratio = self._bounded_ratio(self.config.get("aggressive_ratio"), default=0.90)
-        total_tokens = self._message_token_count(messages)
+        total_tokens = self._message_token_count(messages, agent=agent)
         self._emit_pressure_notices(
             messages,
             invocation_state=invocation_state,
@@ -296,7 +311,7 @@ class FilteredToolResultConversationManager(ConversationManager):
             force_aggressive=force_aggressive,
             projected_pressure_metadata=projected_pressure_metadata,
         )
-        return self._reduce_for_pressure(
+        return replaced_images + self._reduce_for_pressure(
             agent,
             messages,
             total_tokens=total_tokens,
@@ -497,7 +512,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         if reduced_count <= 0:
             return 0
 
-        tokens_after = self._message_token_count(messages)
+        tokens_after = self._message_token_count(messages, agent=agent)
         hysteresis_band = max(min_batch_reduction, (trigger_tokens - target_tokens) // 2)
         next_trigger = max(trigger_tokens, tokens_after + hysteresis_band)
         self._coding_clarity_next_trigger_tokens = next_trigger
@@ -538,17 +553,20 @@ class FilteredToolResultConversationManager(ConversationManager):
             reduced_count,
         )
 
-    def _record_projected_accounting(self, event: BeforeModelCallEvent) -> None:
-        projected_input_tokens = self._positive_int(getattr(event, "projected_input_tokens", None))
+    def _record_projected_accounting(
+        self, event: BeforeModelCallEvent, *, projected_input_tokens: Optional[int] = None
+    ) -> None:
+        resolved = projected_input_tokens if projected_input_tokens is not None else self._positive_int(
+            getattr(event, "projected_input_tokens", None)
+        )
         messages = getattr(getattr(event, "agent", None), "messages", None)
-        if projected_input_tokens is None or not isinstance(messages, list):
+        if resolved is None or not isinstance(messages, list):
             return
-        message_tokens = self._message_token_count(messages)
-        request_state = invocation_request_state(event.invocation_state)
-        request_state[self._PROJECTED_ACCOUNTING_KEY] = {
-            "projected_input_tokens": projected_input_tokens,
+        message_tokens = self._message_token_count(messages, agent=event.agent)
+        invocation_request_state(event.invocation_state)[self._PROJECTED_ACCOUNTING_KEY] = {
+            "projected_input_tokens": resolved,
             "message_tokens": message_tokens,
-            "fixed_overhead_tokens": max(0, projected_input_tokens - message_tokens),
+            "fixed_overhead_tokens": max(0, resolved - message_tokens),
         }
 
     def _projected_totals(
@@ -628,7 +646,7 @@ class FilteredToolResultConversationManager(ConversationManager):
 
         reduced_count = 0
         for block in blocks:
-            if self._message_token_count(messages) <= target_tokens:
+            if self._message_token_count(messages, agent=agent) <= target_tokens:
                 return reduced_count
             text = block.text
             verified_metadata = self._verified_replacement_metadata(
@@ -674,14 +692,18 @@ class FilteredToolResultConversationManager(ConversationManager):
             reduced_count += 1
         return reduced_count
 
-    def _projected_pressure_metadata(self, event: BeforeModelCallEvent) -> Optional[Dict[str, Any]]:
+    def _projected_pressure_metadata(
+        self, event: BeforeModelCallEvent, *, projected_input_tokens: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
         if not self._projected_pressure_enabled():
             return None
-        projected_input_tokens = getattr(event, "projected_input_tokens", None)
-        if projected_input_tokens is None:
+        raw_projected = (
+            projected_input_tokens if projected_input_tokens is not None else getattr(event, "projected_input_tokens", None)
+        )
+        if raw_projected is None:
             return None
         try:
-            projected_tokens = int(projected_input_tokens)
+            projected_tokens = int(raw_projected)
         except (TypeError, ValueError):
             return None
         if projected_tokens <= 0:
@@ -710,7 +732,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         messages = getattr(getattr(event, "agent", None), "messages", None)
         if not isinstance(messages, list) or not messages:
             return None
-        current_message_tokens = self._message_token_count(messages)
+        current_message_tokens = self._message_token_count(messages, agent=event.agent)
         forced_target_message_tokens = max(0, current_message_tokens - required_reduction)
         return {
             "projected_input_tokens": projected_tokens,
@@ -999,11 +1021,38 @@ class FilteredToolResultConversationManager(ConversationManager):
     def _is_system_message(message: Any) -> bool:
         return isinstance(message, dict) and str(message.get("role") or "").lower() == "system"
 
-    def _message_token_count(self, messages: list[dict[str, Any]]) -> int:
-        return count_message_tokens(self.model, messages)
+    def _maybe_replace_old_images(self, agent: Any, *, force_to_limit: bool) -> ImageReplacementSummary:
+        raw_limit = self.config.get("max_images_per_request")
+        max_images = None if raw_limit in (None, False, 0) else self._positive_int(raw_limit)
+        summary = replace_old_context_images(
+            getattr(agent, "messages", None),
+            max_images=max_images,
+            model=self._active_model(agent),
+            force_to_limit=force_to_limit,
+        )
+        if summary.replaced_count > 0:
+            self.logger.info(
+                "event=context_images_replaced task_id=%s replaced_count=%s kept_count=%s "
+                "total_before=%s limit=%s batch_size=%s estimated_tokens_freed=%s bytes_freed=%s",
+                self.storage.identity_for(agent).get("task_id"),
+                summary.replaced_count,
+                summary.kept_count,
+                summary.total_before,
+                summary.limit,
+                summary.batch_size,
+                summary.estimated_tokens_freed,
+                summary.bytes_freed,
+            )
+        return summary
 
-    def estimate_tokens(self, text: str) -> int:
-        return count_text_tokens(self.model, text)
+    def _active_model(self, agent: Any = None) -> Any:
+        return getattr(agent, "model", None) or self.model
+
+    def _message_token_count(self, messages: list[dict[str, Any]], agent: Any = None) -> int:
+        return count_message_tokens(self._active_model(agent), messages)
+
+    def estimate_tokens(self, text: str, agent: Any = None) -> int:
+        return count_text_tokens(self._active_model(agent), text)
 
     @staticmethod
     def _positive_int(value: Any) -> Optional[int]:

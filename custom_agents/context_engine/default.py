@@ -118,7 +118,8 @@ from custom_agents.verified_sender import (
     render_verified_sender_line,
     resolve_verified_sender,
 )
-from custom_agents.token_estimation import count_text_tokens
+from custom_agents.context_images import estimate_messages_media_tokens
+from custom_agents.token_estimation import count_message_tokens, count_text_tokens, estimate_tokens
 from ua_kernel.ports.agent_tools_runtime import WorkspaceArtifactStorageHandle
 from custom_agents.workspace_prompt_context import build_workspace_turn_context
 from ua_kernel.instance_layout import InstanceLayout, workspace_scope
@@ -621,6 +622,7 @@ class DefaultContextEngine:
         current_request_context = ""
         degraded_sections = set(request.degraded_sections or ())
 
+        direct_media_tokens = self._estimate_direct_media_tokens(request.direct_media_blocks)
         # Layer 1: account for the agent-static system prompt even though it is passed separately.
         if self.system_prompt:
             sections.append(
@@ -1078,7 +1080,7 @@ class DefaultContextEngine:
                         current_request_context,
                         provider_prompt_suffix,
                     ],
-                    extra_reserved_tokens=post_history_reserve,
+                    extra_reserved_tokens=post_history_reserve + direct_media_tokens,
                 )
                 projected = self.history_projector.project(
                     store=self.conversation_store,
@@ -1359,6 +1361,18 @@ class DefaultContextEngine:
                     source="ContextAssemblyRequest.provider_prompt_suffix",
                 )
             )
+        if direct_media_tokens > 0:
+            sections.append(
+                ContextSection(
+                    name="direct_media_attachments",
+                    text="",
+                    priority=85,
+                    pinned=True,
+                    source="ContextAssemblyRequest.direct_media_blocks",
+                    char_count=0,
+                    estimated_tokens=direct_media_tokens,
+                )
+            )
 
         stable_prompt = self._build_prompt(stable_parts)
         dynamic_prompt = self._build_prompt(
@@ -1374,6 +1388,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=dynamic_prompt,
+            direct_media_tokens=direct_media_tokens,
         )
 
         # Build the optional Layer-4 Active Working Brief using only the headroom remaining below
@@ -1601,6 +1616,7 @@ class DefaultContextEngine:
                 history_tokens=history_tokens,
                 current_user_block=current_user_block,
                 dynamic_prompt=warning_dynamic_prompt,
+                direct_media_tokens=direct_media_tokens,
             )
             if hard_limit is None or warning_estimated_tokens <= hard_limit:
                 self._append_prompt_section(
@@ -2499,6 +2515,21 @@ class DefaultContextEngine:
             return None
         return epoch if isinstance(epoch, dict) else None
 
+    def _estimate_direct_media_tokens(self, blocks: Sequence[Mapping[str, Any]]) -> int:
+        if not blocks:
+            return 0
+        messages = [{"role": "user", "content": list(blocks)}]
+        if callable(getattr(self.model, "count_tokens", None)):
+            return count_message_tokens(self.model, messages)
+        text_tokens = sum(
+            estimate_tokens(b["text"]) for b in blocks if isinstance(b, Mapping) and isinstance(b.get("text"), str)
+        )
+        return text_tokens + estimate_messages_media_tokens(messages)
+
+    @staticmethod
+    def _direct_media_section_tokens(sections: Sequence[ContextSection]) -> int:
+        return sum(s.estimated_tokens for s in sections if s.name == "direct_media_attachments")
+
     def _estimate_layered_tokens(
         self,
         *,
@@ -2506,6 +2537,7 @@ class DefaultContextEngine:
         history_tokens: int,
         current_user_block: str,
         dynamic_prompt: str,
+        direct_media_tokens: int = 0,
     ) -> int:
         total = self.estimate_tokens(self.system_prompt) if self.system_prompt else 0
         if stable_prompt:
@@ -2515,6 +2547,7 @@ class DefaultContextEngine:
             total += self.estimate_tokens(current_user_block)
         if dynamic_prompt:
             total += self.estimate_tokens(dynamic_prompt)
+        total += max(0, int(direct_media_tokens or 0))
         return total
 
     def _build_prompt(
@@ -2710,6 +2743,7 @@ class DefaultContextEngine:
                     history_tokens=history_tokens,
                     current_user_block=current_user_block,
                     dynamic_prompt=candidate_dynamic_prompt,
+                    direct_media_tokens=self._direct_media_section_tokens(sections),
                 )
                 effective_brief_ceiling = hard_limit
                 if (
@@ -2850,6 +2884,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -2951,6 +2986,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -3052,6 +3088,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -3215,6 +3252,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -3336,6 +3374,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -3370,6 +3409,7 @@ class DefaultContextEngine:
                 history_tokens=history_tokens,
                 current_user_block=current_user_block,
                 dynamic_prompt=notice_prompt,
+                direct_media_tokens=self._direct_media_section_tokens(sections),
             )
             if hard_limit is not None and notice_est > hard_limit:
                 self.logger.warning(
