@@ -13,6 +13,7 @@ from storage.task_runtime_state import (
 )
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
+    bubble_partial_subtask_history,
     build_task_history_entry,
     mark_terminal_tracking_effect,
 )
@@ -90,6 +91,7 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistorySource,
     TaskHistoryType,
+    is_subtask_terminal_state,
 )
 from custom_messages.records.objectives import (
     ObjectiveRecord,
@@ -2412,6 +2414,8 @@ class TaskManager(
                         related_task_id=updated_subtask_info.task.task_id,
                         agent_name=updated_subtask_info.meta.to_agent_name,
                     )
+                elif updated_subtask_info.state == ProgressState.PARTIAL:
+                    bubble_partial_subtask_history(self, parent_task_id, updated_subtask_info)
                 elif updated_subtask_info.state == ProgressState.FAILED and getattr(
                     updated_subtask_info.task, "errors", None
                 ):
@@ -2470,7 +2474,7 @@ class TaskManager(
             return [
                 subtask
                 for subtask in subtasks
-                if not self.is_terminal_state(subtask.state)
+                if not is_subtask_terminal_state(subtask.state)
             ]
 
         pending: List[TaskInfo] = []
@@ -2478,7 +2482,7 @@ class TaskManager(
             pending.extend(
                 subtask
                 for subtask in subtasks
-                if not self.is_terminal_state(subtask.state)
+                if not is_subtask_terminal_state(subtask.state)
             )
         return pending
 
@@ -2606,9 +2610,12 @@ class TaskManager(
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:
             return False
-        if self.is_terminal_state(new_state) and not self.is_terminal_state(
-            previous_state
-        ):
+        is_terminal_fn = (
+            is_subtask_terminal_state
+            if task_id in self.task_state.subtask_to_parent_map
+            else self.is_terminal_state
+        )
+        if is_terminal_fn(new_state) and not is_terminal_fn(previous_state):
             self.lifecycle_callbacks.run_terminal_callbacks(
                 task_id, new_state, timestamp, logger=self.logger
             )

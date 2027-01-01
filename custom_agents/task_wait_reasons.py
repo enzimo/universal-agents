@@ -140,6 +140,8 @@ from storage.tool_setup_run_repository import UnreadableToolSetupRunError
 TERMINAL_STATES = frozenset(
     {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.ABANDONED}
 )
+# Delegated subtask records also finish in PARTIAL when a worker returns a partial result.
+SUBTASK_TERMINAL_STATES = TERMINAL_STATES | frozenset({ProgressState.PARTIAL})
 IDLE_STATES = frozenset(set(ProgressState) - TERMINAL_STATES - RUNNING_STATES)
 
 # Saved statuses these rules read (TaskRuntimeLeaseRecord, RecoverablePauseRecord,
@@ -266,6 +268,10 @@ class SavedWork:
             record = tasks.get(task_id)
             return record is not None and record.state not in TERMINAL_STATES
 
+        def is_open_subtask(task_id: str) -> bool:
+            record = tasks.get(task_id)
+            return record is not None and record.state not in SUBTASK_TERMINAL_STATES
+
         latest: dict[str, tuple[datetime, str]] = {}
         for batch in snapshot.turn_action_batches.values():
             if batch.peer_reply:
@@ -281,7 +287,7 @@ class SavedWork:
             tasks=tasks,
             queued=frozenset(snapshot.task_queue),
             parents_with_open_delegations=frozenset(
-                parent for child, parent in snapshot.subtask_to_parent_map.items() if is_open(child)
+                parent for child, parent in snapshot.subtask_to_parent_map.items() if is_open_subtask(child)
             ),
             tasks_with_pending_pause=frozenset(
                 pause.task_id for pause in snapshot.recoverable_pause_records.values() if pause.status == PENDING_PAUSE

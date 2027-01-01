@@ -308,7 +308,9 @@ class AgentBridgeInboundWorkHandler:
             local_cancelled = await run_task_manager_op(
                 agent.task_manager, agent.task_manager.is_execution_cancelled, decoded.task_id
             )
-            if local_info is None or local_cancelled or agent.task_manager.is_terminal_state(local_info.state):
+            from custom_messages.enums import is_subtask_terminal_state
+
+            if local_info is None or local_cancelled or is_subtask_terminal_state(local_info.state):
                 return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         envelope = decoded.envelope
         if sender_is_ts and verified_holder and verified_holder != "team_services":

@@ -3227,9 +3227,9 @@ async def _handle_task_response(
         # A worker still reporting progress on work whose request ended is told
         # to stop; a final result needs no reply.
         latest = sub_task_response.task_state[-1][0] if sub_task_response.task_state else None
-        if latest is not None and await self.task_manager.operations_runtime.run(
-            self.task_manager.is_terminal_state, latest
-        ):
+        from custom_messages.enums import is_subtask_terminal_state
+
+        if latest is not None and is_subtask_terminal_state(latest):
             stopped = False
         else:
             stopped = await stop_report_for_ended_parent(
@@ -3258,12 +3258,9 @@ async def _handle_task_response(
         partial(task_response_matches_holder, self), subtask_info, sub_task_response, msg_header.from_agent_id
     ):
         return
-    if subtask_info.state in {
-        ProgressState.COMPLETED,
-        ProgressState.FAILED,
-        ProgressState.CANCELLED,
-        ProgressState.ABANDONED,
-    }:
+    from custom_messages.enums import is_subtask_terminal_state
+
+    if is_subtask_terminal_state(subtask_info.state):
         self.logger.warning(
             "[%s] event=duplicate_subtask_response_ignored subtask_id=%s parent_task_id=%s "
             "state=%s message_id=%s idempotency_key=%s",
@@ -3335,24 +3332,18 @@ async def _handle_task_response(
         ProgressState.IN_PROGRESS,
         ProgressState.WAITING,
         ProgressState.PAUSED,
-        ProgressState.PARTIAL,
         ProgressState.RETRYING,
         ProgressState.UNDEFINED,
     }
 
     def _commit_subtask_response_atomically() -> tuple[str, Any]:
         current = self.task_manager.get_task_info(subtask_id)
-        if current is None or current.state in {
-            ProgressState.COMPLETED,
-            ProgressState.FAILED,
-            ProgressState.CANCELLED,
-            ProgressState.ABANDONED,
-        }:
+        if current is None or is_subtask_terminal_state(current.state):
             return ("already_terminal", None)
         if self.task_manager.is_execution_cancelled(subtask_id):
             return ("cancelled", None)
 
-        will_terminalize = self.task_manager.is_terminal_state(next_state)
+        will_terminalize = is_subtask_terminal_state(next_state)
         if will_terminalize and current.state not in allowed_from_states:
             return ("transition_rejected", None)
 
@@ -3456,7 +3447,12 @@ async def _handle_task_response(
         parent_task_id,
         subtask_info.task.task_id,
     )
-    if next_state in (ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED):
+    if next_state in (
+        ProgressState.COMPLETED,
+        ProgressState.PARTIAL,
+        ProgressState.FAILED,
+        ProgressState.CANCELLED,
+    ):
         await _record_lead_worker_outcome_structural_tags(
             self,
             parent_task_id=parent_task_id,

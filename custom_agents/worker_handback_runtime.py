@@ -1077,8 +1077,16 @@ def _settled_status(task_manager: Any, task_id: str) -> str | None:
     if task_manager.is_execution_cancelled(task_id):
         return HANDBACK_STATUS_CLOSED_CANCELLED
     info = task_manager.get_task_info(task_id)
-    if info is not None and task_manager.is_terminal_state(info.state):
-        return HANDBACK_STATUS_CLOSED_FINISHED
+    if info is not None:
+        from custom_messages.enums import is_subtask_terminal_state
+
+        is_done = (
+            is_subtask_terminal_state(info.state)
+            if task_manager.get_parent_task_id(task_id) is not None
+            else task_manager.is_terminal_state(info.state)
+        )
+        if is_done:
+            return HANDBACK_STATUS_CLOSED_FINISHED
     return None
 
 
@@ -1305,11 +1313,13 @@ def _requeue_lead_subtask(agent: Any, from_worker_agent_id: str, task_id: str) -
     not turn that claim back into "queued", which lost its stops (2026-10-17).
     """
 
+    from custom_messages.enums import is_subtask_terminal_state
+
     task_manager = agent.task_manager
     if task_manager.get_parent_task_id(task_id) is None:
         return False
     info = task_manager.get_task_info(task_id)
-    if info is None or task_manager.is_terminal_state(info.state):
+    if info is None or is_subtask_terminal_state(info.state):
         return False
     from custom_agents.delegated_work_runtime import delegated_tasks
 
@@ -1654,12 +1664,14 @@ async def handle_protocol1_confirmation_timeout_handback(
     from custom_messages.records.task_results import TaskResultUpdate
     from storage.delegated_task_repository import DELEGATED_FAILED
 
+    from custom_messages.enums import is_subtask_terminal_state
+
     task_manager = agent.task_manager
     parent_task_id = await run_tm_op(task_manager, task_manager.get_parent_task_id, task_id)
     if not parent_task_id:
         return "ignored"
     info = await run_tm_op(task_manager, task_manager.get_task_info, task_id)
-    if info is None or task_manager.is_terminal_state(info.state):
+    if info is None or is_subtask_terminal_state(info.state):
         return "ignored"
 
     if already_requeued:
@@ -1698,7 +1710,7 @@ async def handle_protocol1_confirmation_timeout_handback(
 
         def _fail_subtask() -> None:
             current = task_manager.get_task_info(task_id)
-            if current is None or task_manager.is_terminal_state(current.state):
+            if current is None or is_subtask_terminal_state(current.state):
                 return
             existing_errors = list(getattr(getattr(current, "task", None), "errors", None) or [])
             task_manager.update_task_result(

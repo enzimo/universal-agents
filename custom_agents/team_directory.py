@@ -312,8 +312,10 @@ async def _failure_step_failed(agent: Any, task_id: str, parent_task_id: Optiona
     subtask_failed, parent_state = False, None
     if parent_task_id:
         try:
+            from custom_messages.enums import is_subtask_terminal_state
+
             subtask = await run(task_manager.get_task_info, task_id)
-            subtask_failed = subtask is not None and bool(await run(task_manager.is_terminal_state, subtask.state))
+            subtask_failed = subtask is not None and is_subtask_terminal_state(subtask.state)
             parent = await run(task_manager.get_task_info, parent_task_id)
             parent_state = parent.state if parent is not None else None
         except Exception:

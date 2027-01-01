@@ -52,13 +52,15 @@ class AgentBridgeSetupAndEscalationHandler:
         )
 
     def open_blocking_escalation_subtask(self, task_id: str, question_id: str) -> Any:
+        from custom_messages.enums import is_subtask_terminal_state
+
         agent = self._ctx.agent
         sub_info = agent.task_manager.get_task_info(question_id)
         if (
             sub_info is not None
             and sub_info.task.parent_task_id == task_id
             and getattr(sub_info.meta, "manager_escalation", None) is not None
-            and not agent.task_manager.is_terminal_state(sub_info.state)
+            and not is_subtask_terminal_state(sub_info.state)
         ):
             return sub_info
         return None

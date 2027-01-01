@@ -754,13 +754,10 @@ async def _fail_subtask_and_reconcile_parent(
     from_runtime_mailbox: bool = False,
     runtime_event_id: Optional[str] = None,
 ) -> None:
+    from custom_messages.enums import is_subtask_terminal_state
+
     now_ts = datetime.now(timezone.utc).isoformat()
-    if subtask_info.state in {
-        ProgressState.COMPLETED,
-        ProgressState.FAILED,
-        ProgressState.CANCELLED,
-        ProgressState.ABANDONED,
-    }:
+    if is_subtask_terminal_state(subtask_info.state):
         return
 
     if not from_runtime_mailbox and await self.task_manager.operations_runtime.run(
@@ -781,7 +778,6 @@ async def _fail_subtask_and_reconcile_parent(
             ProgressState.IN_PROGRESS,
             ProgressState.WAITING,
             ProgressState.PAUSED,
-            ProgressState.PARTIAL,
             ProgressState.RETRYING,
             ProgressState.UNDEFINED,
         },

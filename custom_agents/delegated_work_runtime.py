@@ -76,13 +76,13 @@ _OPEN_SUBTASK_STATES = frozenset({
     ProgressState.IN_PROGRESS,
     ProgressState.WAITING,
     ProgressState.PAUSED,
-    ProgressState.PARTIAL,
     ProgressState.RETRYING,
     ProgressState.UNDEFINED,
     ProgressState.NOT_STARTED,
 })
 _TERMINAL_TO_STATUS = {
     ProgressState.COMPLETED: DELEGATED_FINISHED,
+    ProgressState.PARTIAL: DELEGATED_FINISHED,
     ProgressState.FAILED: DELEGATED_FAILED,
     ProgressState.CANCELLED: DELEGATED_CANCELLED,
     ProgressState.ABANDONED: DELEGATED_CANCELLED,
@@ -604,7 +604,9 @@ async def handle_delegated_task_claimed(
             msg_header=msg_header,
         )
         return
-    if manager.is_terminal_state(subtask.state) or await run(
+    from custom_messages.enums import is_subtask_terminal_state
+
+    if is_subtask_terminal_state(subtask.state) or await run(
         manager.is_execution_cancelled, claim.task_id
     ):
         await send_worker_stop(
@@ -759,8 +761,10 @@ async def fail_after_worker_losses(
 
     manager = agent.task_manager
     run = manager.operations_runtime.run
+    from custom_messages.enums import is_subtask_terminal_state
+
     subtask = await run(manager.get_task_info, subtask_id)
-    if subtask is None or manager.is_terminal_state(subtask.state):
+    if subtask is None or is_subtask_terminal_state(subtask.state):
         return
     limit = max_retries_after_worker_loss(agent)
     message = (
