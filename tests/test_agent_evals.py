@@ -1894,8 +1894,8 @@ def test_structured_verdict_fields_reject_wrong_verdicts_and_accept_quoted_prose
     math_answer = "TOTAL = 14 + 27 + 35 + 19 + 42 + 13 = 150\nTOTAL=150"
     assert th_task.score(_outcome(math_answer, calc_calls), layout, "t") == []
 
-    # Before/after standalone field lines pass when the final standalone line matches (F6),
-    # and wrong final values fail without echoing raw untrusted model output (F24).
+    # Before/after standalone field lines pass when the final standalone line matches,
+    # and wrong final values fail without echoing raw untrusted model output.
     before_after_edit = "Before:\nRETRY_LIMIT = 3\nAfter:\nRETRY_LIMIT = 7\nRETRY_LIMIT=7"
     assert check_required_fields(before_after_edit, {"RETRY_LIMIT": "7"}) == []
     quoted_before_after = (
@@ -2466,11 +2466,11 @@ def test_docs_example_task_runs_in_replay_and_fails_on_wrong_answer(tmp_path: Pa
     assert reasons_bad
 
 
-# -- Project review fix-round regression tests (F1-F26) -----------------------------------------
+# -- Isolation, comparison, metering, and saved-result regression tests -------------------------
 
 
 def test_compare_completion_exhaustive_table_and_false_positive_bounds() -> None:
-    """F1: Exhaustive 3/5/10-repeat completion table matches Fisher exact, bounds false positives, and catches mixed-baseline drops."""
+    """Exhaustive 3/5/10-repeat completion table matches Fisher exact, bounds false positives, and catches mixed-baseline drops."""
     import math
 
     from scripts.evals.compare import FISHER_ALPHA
@@ -2515,8 +2515,8 @@ def test_compare_completion_exhaustive_table_and_false_positive_bounds() -> None
 
 
 def test_compare_never_drops_unfinished_repeat_or_cutoff_attempt_and_retried_calls_not_regressed() -> None:
-    """F2, F10, F16: Cut-off/unfinished repeats and single-task errors stay visible in overall; provider retries never flag calls/time."""
-    # F2: 5-repeat run completes 3 full repeats with lower tokens, then task_1 repeat 4 hits budget_exceeded and stops.
+    """Cut-off/unfinished repeats and single-task errors stay visible in overall; provider retries never flag calls/time."""
+    # A 5-repeat run completes 3 full repeats with lower tokens, then task_1 repeat 4 hits budget_exceeded and stops.
     base_attempts = [
         _make_attempt(tid, r, passed=True, input_tokens=1000, output_tokens=0)
         for r in range(1, 6)
@@ -2548,7 +2548,7 @@ def test_compare_never_drops_unfinished_repeat_or_cutoff_attempt_and_retried_cal
     assert comp_unfinished.overall is not None
     assert "unfinished repeat" in comp_unfinished.overall.metrics["total_tokens"].verdict
 
-    # F16: Single-task error makes overall not comparable while unaffected task_2 still reports its own verdict.
+    # A single-task error makes overall not comparable while unaffected task_2 still reports its own verdict.
     cand_one_err = [
         _make_attempt("task_1", r, outcome=OUTCOME_ERROR if r == 2 else OUTCOME_PASSED, input_tokens=500, output_tokens=0)
         for r in range(1, 4)
@@ -2565,7 +2565,7 @@ def test_compare_never_drops_unfinished_repeat_or_cutoff_attempt_and_retried_cal
     assert by_id["task_1"].metrics["total_tokens"].verdict.startswith("not comparable:")
     assert by_id["task_2"].metrics["total_tokens"].verdict == VERDICT_IMPROVED
 
-    # F10: Provider retries (failed_model_calls > 0) prevent model_calls and seconds from being called regressed.
+    # Provider retries (failed_model_calls > 0) prevent model_calls and seconds from being called regressed.
     base_clean = [
         _make_attempt("task_a", r, passed=True, input_tokens=1000, output_tokens=0, model_calls=2, seconds=1.0)
         for r in range(1, 4)
@@ -2592,7 +2592,7 @@ def test_compare_never_drops_unfinished_repeat_or_cutoff_attempt_and_retried_cal
 def test_isolation_blocks_listener_home_config_codex_auth_cwd_config_and_extra_writable_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F3, F4, F5: Planted listener, home config, Codex auth, cwd config.yaml, and extra writable folder are unreachable."""
+    """Planted listener, home config, Codex auth, cwd config.yaml, and extra writable folder are unreachable."""
     import config_loader
     from runtime_settings.code_sandbox_contract import (
         ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
@@ -2722,10 +2722,10 @@ def test_isolation_blocks_listener_home_config_codex_auth_cwd_config_and_extra_w
 def test_live_validation_refuses_bad_settings_oauth_missing_key_and_resolves_direct_litellm_and_file_keys(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """F3, F5, F7, F8, F25: Up-front validation refuses invalid settings/OAuth/ABI<4/missing key and resolves direct litellm + *_FILE."""
+    """Up-front validation refuses invalid settings/OAuth/ABI<4/missing key and resolves direct litellm + *_FILE."""
     from scripts.evals.harness import require_live_provider, validate_live_model_ready
 
-    # F3: Landlock ABI < 4 is refused by require_code_sandbox().
+    # Landlock ABI < 4 is refused by require_code_sandbox().
     with patch(
         "scripts.evals.harness.code_sandbox_status",
         return_value=CodeSandboxStatus(CODE_SANDBOX_REQUIRED, True, 3, "abi 3 only"),
@@ -2733,14 +2733,14 @@ def test_live_validation_refuses_bad_settings_oauth_missing_key_and_resolves_dir
         with pytest.raises(RuntimeError, match="Landlock ABI >= 4"):
             require_code_sandbox()
 
-    # F5: Personal sign-in providers are refused both in require_live_provider and build_live_model.
+    # Personal sign-in providers are refused both in require_live_provider and build_live_model.
     for oauth_provider in ("openai-codex", "xai-oauth"):
         with pytest.raises(ValueError, match="personal sign-in"):
             require_live_provider(oauth_provider)
         with pytest.raises(ValueError, match="personal sign-in"):
             build_live_model(LiveModelSpec(provider=oauth_provider, model_id="gpt-5.3-codex"), {})
 
-    # F7: Missing llm section, unknown llm key, unknown provider, missing model_id, or missing key fail before start line.
+    # Missing llm section, unknown llm key, unknown provider, missing model_id, or missing key fail before start line.
     bad_configs = [
         ("no_llm.yaml", "schema_version: 20\nagent:\n  tool_presentation: index\n"),
         ("typo_key.yaml", "schema_version: 20\nllm:\n  provider: openai\n  modle_id: gpt-4.1-mini\n"),
@@ -2769,7 +2769,7 @@ def test_live_validation_refuses_bad_settings_oauth_missing_key_and_resolves_dir
         captured = capsys.readouterr()
         assert "Starting live evaluation" not in captured.out
 
-    # F8 + F25: Direct litellm without litellm_api_base resolves OPENROUTER_API_KEY_FILE and injects into client_args only.
+    # Direct litellm without litellm_api_base resolves OPENROUTER_API_KEY_FILE and injects into client_args only.
     secret_file = tmp_path / "openrouter.secret"
     secret_file.write_text("sk-or-v1-file-secret-12345678\n", encoding="utf-8")
     or_env_file = tmp_path / "openrouter.env"
@@ -2786,7 +2786,7 @@ def test_live_validation_refuses_bad_settings_oauth_missing_key_and_resolves_dir
     assert built.client_args.get("api_key") == "sk-or-v1-file-secret-12345678"
     assert "OPENROUTER_API_KEY" not in os.environ
 
-    # F25: LITELLM_API_KEY_FILE in --env-file resolves for ModelKeys-backed litellm proxy route too.
+    # LITELLM_API_KEY_FILE in --env-file resolves for ModelKeys-backed litellm proxy route too.
     litellm_secret = tmp_path / "litellm.secret"
     litellm_secret.write_text("sk-litellm-file-secret-87654321\n", encoding="utf-8")
     proxy_env = tmp_path / "proxy.env"
@@ -2803,7 +2803,7 @@ def test_live_validation_refuses_bad_settings_oauth_missing_key_and_resolves_dir
 
 
 def test_sanitize_report_only_scrubs_free_text_and_handles_docker_hosts_root_paths_and_ipv6(tmp_path: Path) -> None:
-    """F13, F24: Structural enums survive short hosts/flags; /root and IPv6 are scrubbed in free text."""
+    """Structural enums survive short hosts/flags; /root and IPv6 are scrubbed in free text."""
     cfg = tmp_path / "docker.yaml"
     cfg.write_text(
         "schema_version: 20\nllm:\n  provider: litellm\n  model_id: gpt-4.1-mini\n"
@@ -2851,10 +2851,10 @@ def test_sanitize_report_only_scrubs_free_text_and_handles_docker_hosts_root_pat
 def test_detect_git_state_ignores_eval_reports_and_cli_refuses_overwrite_and_setup_crash_continues(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """F11, F12, F17: Own eval reports do not mark git dirty; existing --out is refused without --overwrite; setup errors do not abort run."""
+    """Own eval reports do not mark git dirty; existing --out is refused without --overwrite; setup errors do not abort run."""
     from scripts.evals.schema import detect_git_state
 
-    # F11: Clean temporary git repository stays clean after writing an eval report inside it.
+    # Clean temporary git repository stays clean after writing an eval report inside it.
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -2873,7 +2873,7 @@ def test_detect_git_state_ignores_eval_reports_and_cli_refuses_overwrite_and_set
     _commit, dirty_with_code = detect_git_state(repo)
     assert dirty_with_code is True
 
-    # F12: Existing --out file is refused unless --overwrite is passed (both replay and live).
+    # Existing --out file is refused unless --overwrite is passed (both replay and live).
     out_file = tmp_path / "existing.json"
     out_file.write_text('{"sentinel": "paid-results"}\n', encoding="utf-8")
     with pytest.raises(SystemExit) as exc_info:
@@ -2884,7 +2884,7 @@ def test_detect_git_state_ignores_eval_reports_and_cli_refuses_overwrite_and_set
     assert cli_main(["replay", "--tasks", "create_structured_file", "--out", str(out_file), "--overwrite"]) == 0
     assert load_report(out_file).attempts[0].outcome == OUTCOME_PASSED
 
-    # F17: An exception in one task's setup records OUTCOME_ERROR and still runs the remaining tasks.
+    # An exception in one task's setup records OUTCOME_ERROR and still runs the remaining tasks.
     broken_setup = EvalTask(
         task_id="broken_setup", category="test", description="setup raises", prompt="Unused.",
         setup=lambda _l, _t: (_ for _ in ()).throw(RuntimeError("db init failed")),
@@ -2899,8 +2899,8 @@ def test_detect_git_state_ignores_eval_reports_and_cli_refuses_overwrite_and_set
 def test_tool_metrics_and_isolation_survive_mid_turn_rebuild_and_runtime_vs_fail_open_errors_and_timing(
     tmp_path: Path,
 ) -> None:
-    """F14, F18, F19, F21: Plugins survive mid-turn rebuild; runtime crashes != model_error; fail-open helper errors do not fail turn; startup time excluded."""
-    # F14: Mid-turn create_strands_agent(keep_loaded_tools=True) preserves EvalToolMetricsHook and EvalToolIsolationPlugin.
+    """Plugins survive mid-turn rebuild; runtime crashes != model_error; fail-open helper errors do not fail turn; startup time excluded."""
+    # Mid-turn create_strands_agent(keep_loaded_tools=True) preserves EvalToolMetricsHook and EvalToolIsolationPlugin.
     layout_rebuild = InstanceLayout.at(tmp_path / "rebuild")
     layout_rebuild.ensure_directories()
     (layout_rebuild.agents_dir / "fact.txt").write_text("VALUE=77\n", encoding="utf-8")
@@ -2925,7 +2925,7 @@ def test_tool_metrics_and_isolation_survive_mid_turn_rebuild_and_runtime_vs_fail
     assert any(c.tool_name == "file_read" and c.ok for c in rebuilt_outcome.tool_calls)
     assert any(c.tool_name == "searxng" and not c.ok for c in rebuilt_outcome.tool_calls)
 
-    # F19: Crashes in UA's own code (_prepare_invocation and _complete_turn) are labeled runtime_error, not model_error.
+    # Crashes in UA's own code (_prepare_invocation and _complete_turn) are labeled runtime_error, not model_error.
     for method_name in ("_prepare_invocation", "_complete_turn"):
         def _break_executor(agent: Any, _l: InstanceLayout, _t: str, _name: str = method_name) -> None:
             async def _boom(*_args: Any, **_kwargs: Any) -> Any:
@@ -2940,7 +2940,7 @@ def test_tool_metrics_and_isolation_survive_mid_turn_rebuild_and_runtime_vs_fail
         assert crash_out.outcome == OUTCOME_ERROR
         assert crash_out.failure_reasons == ["runtime_error: AttributeError"]
 
-    # F21: A fail-open post-turn helper model error does not convert a completed turn into OUTCOME_ERROR.
+    # A fail-open post-turn helper model error does not convert a completed turn into OUTCOME_ERROR.
     def _inject_fail_open_helper(agent: Any, _l: InstanceLayout, _t: str) -> None:
         orig_complete = agent.turn_executor._complete_turn
 
@@ -2971,7 +2971,7 @@ def test_tool_metrics_and_isolation_survive_mid_turn_rebuild_and_runtime_vs_fail
     assert "99" in helper_out.answer_text
     assert helper_out.failed_model_calls == 1
 
-    # F18: Elapsed seconds excludes pre-turn agent construction and seed_agent setup work.
+    # Elapsed seconds excludes pre-turn agent construction and seed_agent setup work.
     slow_setup_out = run_agent_turn(
         layout=InstanceLayout.at(tmp_path / "timing"), agent_type="CodeWritingAgent",
         model=ScriptedEvalModel([ScriptedReply(answer="Fast turn.")]),
@@ -2985,7 +2985,7 @@ def test_tool_metrics_and_isolation_survive_mid_turn_rebuild_and_runtime_vs_fail
 def test_anthropic_and_openai_local_http_retry_disabling_metering_and_real_structured_output(
     tmp_path: Path,
 ) -> None:
-    """F15: Local-HTTP 500 & 429 retry disabling and live-turn metering for Anthropic and OpenAI, plus real structured_output."""
+    """Local-HTTP 500 & 429 retry disabling and live-turn metering for Anthropic and OpenAI, plus real structured_output."""
     from pydantic import BaseModel
 
     from model_providers.endpoints import WELL_KNOWN_PROVIDERS, WellKnownProvider
@@ -3146,10 +3146,10 @@ def test_anthropic_and_openai_local_http_retry_disabling_metering_and_real_struc
 def test_tool_heavy_script_budget_failing_command_rejects_cat_and_scripted_prompt_size_tokens(
     tmp_path: Path,
 ) -> None:
-    """F20, F23, F26: Inner run_tool_script calls don't exceed outer tool budget; cat run_checks.py fails; longer system prompt raises tokens."""
+    """Inner run_tool_script calls don't exceed outer tool budget; cat run_checks.py fails; longer system prompt raises tokens."""
     from scripts.evals.tasks import _failing_check_script
 
-    # F20: tool_heavy_near_limit counts outer tool calls (not inner from_script=True calls).
+    # tool_heavy_near_limit counts outer tool calls (not inner from_script=True calls).
     th_task = TASKS_BY_ID["tool_heavy_near_limit"]
     script_calls = [
         RecordedToolCall("run_tool_script", {"code": "..."}, True, from_script=False),
@@ -3172,7 +3172,7 @@ def test_tool_heavy_script_budget_failing_command_rejects_cat_and_scripted_promp
     )
     assert any("exceeded budget" in r for r in th_task.score(bad_out, InstanceLayout.at(tmp_path / "th2"), "t"))
 
-    # F23 + C41: run_checks.py computes root-cause code at runtime; cat/grep fail while redirected/piped python runs pass.
+    # run_checks.py computes root-cause code at runtime; cat/grep fail while redirected/piped python runs pass.
     assert "ERR_SCHEMA_MISMATCH_409" not in _failing_check_script()
     fc_task = TASKS_BY_ID["failing_command_long_output"]
     for bad_cmd in ("cat run_checks.py", "grep ROOT_CAUSE run_checks.py"):
@@ -3201,7 +3201,7 @@ def test_tool_heavy_script_budget_failing_command_rejects_cat_and_scripted_promp
         fc_o, fc_final, fc_reasons, _fc_l, _fc_m = _run_eval_task_replay(fc_task, tmp_path / f"fc_ok_{idx}", model=fc_model)
         assert fc_o.outcome == OUTCOME_PASSED and fc_final == OUTCOME_PASSED and fc_reasons == []
 
-    # F26 + C42: Replay counts system_prompt_content OR system_prompt (never both) so added prompt text raises input_tokens ~1x.
+    # Replay counts system_prompt_content OR system_prompt (never both) so added prompt text raises input_tokens ~1x.
     from custom_agents.token_estimation import estimate_tokens
     from scripts.evals.harness import _estimate_scripted_usage
 
@@ -3233,7 +3233,7 @@ def test_tool_heavy_script_budget_failing_command_rejects_cat_and_scripted_promp
 
 
 def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regressed(tmp_path: Path) -> None:
-    """C40: Empty provider replies count as failed calls with token retry protection; watchdog stalls count as failed model_error."""
+    """Empty provider replies count as failed calls with token retry protection; watchdog stalls count as failed model_error."""
     from custom_messages.endpoints import EndpointKind
     from model_providers.endpoints import WELL_KNOWN_PROVIDERS, WellKnownProvider
 
@@ -3307,7 +3307,7 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
             assert empty_out.failed_model_calls == 1
             assert empty_out.failed_model_call_tokens == 450
 
-            # C49: When every provider reply is empty, label as model_error (not runtime_error).
+            # When every provider reply is empty, label as model_error (not runtime_error).
             mode_state["mode"] = "always_empty"
             mode_state["hits"] = 0
             all_empty_out = run_agent_turn(
@@ -3321,7 +3321,7 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
             assert all_empty_out.failed_model_call_tokens >= 450 * all_empty_out.model_calls
             assert all_empty_out.failure_reasons == ["model_error: StructuredOutputException"]
 
-            # C49: Non-metered RuntimeError('NATS request timed out') is runtime_error, not model_error.
+            # Non-metered RuntimeError('NATS request timed out') is runtime_error, not model_error.
             def _inject_nats_timeout(agent: Any, _l: InstanceLayout, _t: str) -> None:
                 async def _boom(*_args: Any, **_kwargs: Any) -> Any:
                     raise RuntimeError("NATS request timed out")
@@ -3376,12 +3376,12 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
 
 
 def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change(tmp_path: Path) -> None:
-    """C43, C48, C50: Two 3-repeat replays produce identical token counts across shell durations and accented/spaced/apostrophe agent names; seconds ignores tiny jitter."""
+    """Two 3-repeat replays produce identical token counts across shell durations and accented/spaced/apostrophe agent names; seconds ignores tiny jitter."""
     import custom_tools.non_interactive_shell as shell_mod
     from dataclasses import replace as dc_replace
     from scripts.evals.harness import _normalize_estimate_text
 
-    # C50: Direct proof that accented, spaced, hyphenated, and apostrophe agent names normalize to identical token counts.
+    # Direct proof that accented, spaced, hyphenated, and apostrophe agent names normalize to identical token counts.
     tricky_names = ("plain-music", "plain-rosé", "plain-albariño", "plain-hot dog", "café-o'reilly")
     assert len({_normalize_estimate_text(f"- Display Name: {n}\n- Agent Type: CodeWritingAgent") for n in tricky_names}) == 1
     assert len({_normalize_estimate_text(json.dumps({"p": f"- Display Name: {n}\n- Agent Type: CodeWritingAgent"})) for n in tricky_names}) == 1
@@ -3394,7 +3394,7 @@ def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change(tmp_p
             name_tokens.append((o_name.input_tokens, o_name.output_tokens, o_name.cached_tokens))
     assert len(set(name_tokens)) == 1, f"Token counts varied across agent names: {dict(zip(tricky_names, name_tokens))}"
 
-    # C48: Direct proof with two different duration lengths (0.1 vs 0.12234867876395583) on failing_command_long_output.
+    # Direct proof with two different duration lengths (0.1 vs 0.12234867876395583) on failing_command_long_output.
     fc_task = TASKS_BY_ID["failing_command_long_output"]
     raw_run_process = shell_mod.run_process
     dur_outcomes: list[tuple[TurnExecutionOutcome, ScriptedEvalModel]] = []
@@ -3452,7 +3452,7 @@ def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change(tmp_p
 def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """C44, C45, C46, C51: Live mode enforces --accept-host-risk on every kernel, Landlock ABI >= 4, seccomp socket filter, allowlisted env, and narrowed /proc|/sys|/dev."""
+    """Live mode enforces --accept-host-risk on every kernel, Landlock ABI >= 4, seccomp socket filter, allowlisted env, and narrowed /proc|/sys|/dev."""
     import subprocess
     import sys
 
@@ -3466,7 +3466,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     env_f = tmp_path / "seccomp.env"
     env_f.write_text("OPENAI_API_KEY=sk-test-1234\n", encoding="utf-8")
 
-    # C45 + C51: --accept-host-risk never relaxes missing file sandbox, ABI < 4, or missing seccomp socket filter.
+    # --accept-host-risk never relaxes missing file sandbox, ABI < 4, or missing seccomp socket filter.
     for bad_status in (
         CodeSandboxStatus(CODE_SANDBOX_OFF, False, 0, "off"),
         CodeSandboxStatus(CODE_SANDBOX_REQUIRED, False, 0, "unavailable"),
@@ -3491,7 +3491,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
         assert exc_info.value.code == 2
         assert "Starting live evaluation" not in capsys.readouterr().out
 
-    # C51: Every kernel (ABI 4, 5, 6, 7) refuses without accept_host_risk and lists container/VM + all 4 host risks; succeeds with accept_host_risk=True.
+    # Every kernel (ABI 4, 5, 6, 7) refuses without accept_host_risk and lists container/VM + all 4 host risks; succeeds with accept_host_risk=True.
     required_risk_phrases = (
         "throwaway container or virtual machine",
         "CPU limit on every kernel",
@@ -3517,7 +3517,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     assert exc_info.value.code == 2
     capsys.readouterr()
 
-    # C44 + C46 hostile scripted model attack in a real live-mode turn (allow_proxy=True on host).
+    # Hostile scripted model attack in a real live-mode turn (allow_proxy=True on host).
     udp_hits: list[bytes] = []
     unix_hits: list[str] = []
     stop_listeners = threading.Event()
@@ -3763,7 +3763,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
                 provider="openai", model_id="gpt-4.1-mini",
                 request_timeout_seconds=10.0, tool_presentation="index_and_scripts",
             )
-            # C51: On every kernel, live mode refuses before any provider call unless --accept-host-risk is passed; with it, warns with full risk list and records host_risk_accepted=True.
+            # On every kernel, live mode refuses before any provider call unless --accept-host-risk is passed; with it, warns with full risk list and records host_risk_accepted=True.
             with pytest.raises(RuntimeError) as exc_info:
                 run_agent_turn(
                     layout=InstanceLayout.at(tmp_path / "risk_refused_turn"), agent_type="CodeWritingAgent",
@@ -3904,7 +3904,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
 def test_personal_rtk_first_on_path_is_filtered_before_shell_planning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C47: A personal rtk binary first on PATH is never run (even for rtk rewrite) and shell replay tasks pass."""
+    """A personal rtk binary first on PATH is never run (even for rtk rewrite) and shell replay tasks pass."""
     import shutil
 
     poison_dir = tmp_path / "personal_rtk_poison"
@@ -3924,7 +3924,7 @@ def test_personal_rtk_first_on_path_is_filtered_before_shell_planning(
         assert o.outcome == OUTCOME_PASSED and final == OUTCOME_PASSED and reasons == []
     assert not invoked_marker.exists(), "Personal rtk on PATH was executed before sandbox env filtering!"
 
-    # Also test with a real rtk binary copied into a personal folder first on PATH (exact C47 repro).
+    # Also test with a real rtk binary copied into a personal folder first on PATH.
     system_rtk = shutil.which("rtk", path="/usr/local/bin:/usr/bin:/bin")
     if system_rtk:
         copy_dir = tmp_path / "personal_rtk_copy"
