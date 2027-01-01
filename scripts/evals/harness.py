@@ -56,7 +56,13 @@ from ua_kernel.provider_errors import (
     ModelKeyError, ModelStreamTimeoutError, ProviderConnectivityError, ProviderTimeoutError, iter_exception_chain,
 )
 
-SIGNAL_SCOPE_LANDLOCK_ABI = 6
+HOST_RISK_SUMMARY = (
+    "Prefer a throwaway container or virtual machine first. Even with the sandbox active, a command can still: "
+    "(1) stop other programs of the same user, by signals below Landlock ABI 6 and by lowering their CPU limit on every kernel; "
+    "(2) read and change System V shared memory, message queues, and semaphores of the same user; "
+    "(3) lower other programs' resource limits and priority; "
+    "(4) change permissions and dates of the user's other files, but not read or change their contents."
+)
 _EVAL_SANDBOX_DEVICE_PATHS = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom")
 _SUPPORTED_LIVE_PROVIDERS = frozenset({"anthropic", "litellm", "openai", "xai"})
 _PERSONAL_SIGNIN_PROVIDERS = frozenset({OPENAI_CODEX_PROVIDER, XAI_OAUTH_PROVIDER})
@@ -96,7 +102,7 @@ _SANDBOX_COMMAND_ALLOWED_ENV_VARS = frozenset({
 })
 _ESTIMATE_NORMALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"/tmp/ua-eval-[A-Za-z0-9_-]+"), "/eval-instance"),
-    (re.compile(r"Display Name:\s*[A-Za-z0-9_-]+"), "Display Name: eval-agent-0000"),
+    (re.compile(r'Display Name:[^\r\n"]+?(?=\r|\n|\\n|\\"|\"|$)'), "Display Name: eval-agent-0000"),
     (re.compile(r"\bagent_id_[0-9a-f]{12}\b"), "agent_id_000000000000"),
     (re.compile(r"\b\d{8}T\d{6}Z_eval_tu_\d+_\d+_[a-z0-9_]+_[0-9a-f]{16}\b"), "20260101T000000Z_eval_tu_0_0_tool_0000000000000000"),
     (re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b"), "2026-01-01T00:00:00.000000+00:00"),
@@ -754,25 +760,18 @@ def load_live_model_spec(config_path: str | Path, *, env_file: str | Path | None
     return spec, env_values
 
 
-def require_code_sandbox(env: Mapping[str, str] | None = None, *, allow_signal_gap: bool = False) -> bool:
-    """Refuse live runs unless Landlock (ABI >= 6, or >= 4 with ``allow_signal_gap``) and seccomp socket filter are active.
-
-    Returns ``True`` when running on ABI < 6 with ``allow_signal_gap=True``, ``False`` otherwise.
-    """
+def require_code_sandbox(env: Mapping[str, str] | None = None, *, accept_host_risk: bool = False) -> None:
+    """Refuse live runs unless Landlock (ABI >= 4), seccomp socket filter, and ``accept_host_risk`` are active."""
     status = code_sandbox_status(env)
     if status.mode == CODE_SANDBOX_OFF or not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
         raise RuntimeError(f"Live evaluations require an active code sandbox (Landlock ABI >= {NETWORK_LANDLOCK_ABI}, got mode={status.mode}, available={status.available}, abi={status.landlock_abi}): {status.detail}")
     if not socket_block_available():
         raise RuntimeError("Live evaluations require the seccomp socket filter (block_sockets) to block UDP and Unix sockets, but it is unavailable on this host.")
-    if status.landlock_abi < SIGNAL_SCOPE_LANDLOCK_ABI:
-        if not allow_signal_gap:
-            raise RuntimeError(
-                f"Live evaluations require Landlock ABI >= {SIGNAL_SCOPE_LANDLOCK_ABI} (Linux 6.12+) because below it a command "
-                f"could stop other programs of the same user (got ABI {status.landlock_abi}). "
-                "Run inside a throwaway container or virtual machine, or pass --allow-signal-gap to accept this gap."
-            )
-        return True
-    return False
+    if not accept_host_risk:
+        raise RuntimeError(
+            f"Live evaluations require --accept-host-risk on every kernel (detected Landlock ABI {status.landlock_abi}). "
+            f"{HOST_RISK_SUMMARY} Pass --accept-host-risk to accept this risk."
+        )
 
 
 def _disable_model_retries(model: Any) -> None:
@@ -997,7 +996,7 @@ def run_agent_turn(
     tool_presentation: str = DEFAULT_TOOL_PRESENTATION, max_tool_calls: int | None = None,
     supports_image_input: bool = True, seed_agent: Callable[[Any, InstanceLayout, str], Any] | None = None,
     recover_agent: Callable[[Any, InstanceLayout, str], Any] | None = None, attachments: Sequence[Any] = (),
-    is_anthropic_usage: bool | None = None, allow_signal_gap: bool = False,
+    is_anthropic_usage: bool | None = None, accept_host_risk: bool = False,
 ) -> TurnExecutionOutcome:
     """Run one real UA turn inside ``isolated_eval_environment``."""
 
@@ -1101,5 +1100,5 @@ def run_agent_turn(
     is_live = model is None and live_spec is not None
     with isolated_eval_environment(layout, allow_proxy=is_live):
         if is_live:
-            require_code_sandbox(allow_signal_gap=allow_signal_gap)
+            require_code_sandbox(accept_host_risk=accept_host_risk)
         return asyncio.run(_run())

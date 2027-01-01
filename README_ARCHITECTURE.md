@@ -9710,11 +9710,12 @@ runs in the fast test suite (`tests/test_agent_evals.py`) with scripted replies,
 fixed replay shell durations before output measurement, and normalized
 request-derived token estimates; opt-in live runs validate settings, provider,
 API keys (including `*_FILE`), and non-existing `--out` up front, refuse
-personal sign-in and unbounded-retry providers, require Landlock ABI >= 6
-(Linux 6.12+, or ABI >= 4 with the CLI-only `--allow-signal-gap` flag, which
-warns before starting and records `signal_gap_accepted` in the report without
-relaxing any other check) and the seccomp socket filter, and save results
-atomically after every attempt;
+personal sign-in and unbounded-retry providers, require Landlock ABI >= 4, the
+seccomp socket filter, and the CLI-only `--accept-host-risk` flag on every
+kernel (which warns before starting about remaining same-user host risks,
+recommending a throwaway container or VM first, and records
+`host_risk_accepted` in the report without relaxing any other check), and save
+results atomically after every attempt;
 `compare` compares two versioned JSON reports using Fisher exact for per-task
 completion, baseline spread + non-overlap (plus a documented minimum change
 for `seconds`) for overall completion and figures, and marks errored, cut-off,

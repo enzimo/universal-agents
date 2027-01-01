@@ -40,15 +40,17 @@ Replay estimates input and output tokens from the real assembled request
 (`system_prompt_content` when given, otherwise `system_prompt`, never both,
 plus tool definitions, messages, and reply payload) using UA's `estimate_tokens`,
 fixing shell `duration_seconds` to `0.0` before output measurement/offloading
-and replacing throwaway paths, generated agent IDs, and timestamps with fixed
-text so two replays of the same commit produce identical token counts while
-prompt or tool-list size changes show up accurately. Replay does not need
-`--allow-signal-gap` because its commands are fixed.
+and replacing throwaway paths, generated agent display names and IDs, and
+timestamps with fixed text so two replays of the same commit produce identical
+token counts while prompt or tool-list size changes show up accurately. Replay
+does not need `--accept-host-risk` because its commands are fixed.
 
 ### 2. Live (opt-in against a configured model)
 
-Live mode is never run by the default test profiles or CI. You must pass an
-explicit Universal Agents config file and an output path:
+Live mode is never run by the default test profiles or CI. Prefer running live
+evaluations inside a throwaway container or virtual machine first. You must
+pass an explicit Universal Agents config file, `--accept-host-risk`, and an
+output path:
 
 ```bash
 .venv/bin/python scripts/agent_evals.py live \
@@ -56,6 +58,7 @@ explicit Universal Agents config file and an output path:
   --env-file /path/to/provider.env \
   --repeats 3 \
   --max-model-calls 220 \
+  --accept-host-risk \
   --out /tmp/eval-live.json
 ```
 
@@ -93,11 +96,11 @@ Safety guards in live mode:
   are disabled; in both replay and live modes, the harness narrows the sandbox
   by dropping `/proc` and `/sys` and allowing only `/dev/null`, `/dev/zero`,
   `/dev/full`, `/dev/random`, and `/dev/urandom` (blocking `/proc/<pid>/cmdline`
-  and `/dev/shm` reads and writes); live mode requires Landlock ABI >= 6
-  (Linux 6.12+, covering filesystem, TCP blocking, and signal scoping so a
-  command cannot stop other programs of the same user) **and** the seccomp
-  socket filter (`block_sockets=True`, blocking TCP, UDP, and Unix sockets),
-  refusing before any provider call if any check fails; every sandboxed command
+  and `/dev/shm` reads and writes); live mode requires Landlock ABI >= 4
+  (Linux 6.7+, covering filesystem and TCP blocking), the seccomp socket filter
+  (`block_sockets=True`, blocking TCP, UDP, and Unix sockets), **and** the
+  explicit command-line flag `--accept-host-risk` on every kernel, refusing
+  before any provider call if any check fails; every sandboxed command
   (`shell`, `python_env`, and `run_tool_script`) receives an environment built
   from a short allowlist with standard system `PATH` entries only — applied
   before `rtk` planning as well as at sandbox launch (keeping host proxy
@@ -108,18 +111,25 @@ Safety guards in live mode:
   directly to the built model (never exported to child shells); and only
   free-text fields (`failure_reasons` and `model_id`) are scrubbed before
   saving JSON.
-- **Running live mode on Linux kernels below 6.12 (Landlock ABI 4 or 5).** On
-  Landlock ABI 4 or 5, file, TCP, UDP, Unix-socket, `/proc`, `/sys`, and
-  `/dev/shm` restrictions all hold, but the kernel cannot stop a sandboxed
-  command from sending signals to other programs of the same user. Live mode
-  refuses to run by default on ABI < 6. Run live evaluations in a throwaway
-  container or virtual machine where no other programs of your user run; if you
-  explicitly accept that signal gap, pass the command-line flag
-  `--allow-signal-gap` (there is no environment variable or config-file setting
-  for it). Passing `--allow-signal-gap` prints a warning before the run starts
-  and records `"signal_gap_accepted": true` in the saved JSON report, while
-  still refusing if the file sandbox, Landlock ABI >= 4 network filter, or
-  seccomp socket filter is missing. Replay does not need `--allow-signal-gap`.
+- **Remaining host risks and `--accept-host-risk` (every kernel).** Run live
+  evaluations in a throwaway container or virtual machine first. Even with the
+  file sandbox, `/proc`/`/sys`/`/dev/shm` narrowing, Landlock TCP blocking, and
+  the seccomp socket filter active, a sandboxed command can still:
+  1. stop other programs of the same user, by signals below Landlock ABI 6 and
+     by lowering their CPU limit on every kernel;
+  2. read and change System V shared memory, message queues, and semaphores of
+     the same user;
+  3. lower other programs' resource limits and priority;
+  4. change permissions and dates of the user's other files, but not read or
+     change their contents.
+
+  Live mode refuses to run on every kernel unless you pass the command-line
+  flag `--accept-host-risk` (there is no environment variable or config-file
+  setting for it). Passing `--accept-host-risk` prints this warning before the
+  run starts and records `"host_risk_accepted": true` in the saved JSON report,
+  while still refusing if the file sandbox, Landlock ABI >= 4 network filter,
+  or seccomp socket filter is missing. Replay does not need
+  `--accept-host-risk`.
 
 ### 3. Compare two result files
 

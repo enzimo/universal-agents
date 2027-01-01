@@ -1316,7 +1316,7 @@ def test_live_spec_turn_meters_calls_tokens_and_enforces_limit_against_local_pro
             live_env={"LITELLM_API_KEY": "test-local-key"},
             budget=budget,
             prompt="Read first.txt and second.txt and report both values.",
-            allow_signal_gap=True,
+            accept_host_risk=True,
         )
 
         assert result.outcome == OUTCOME_PASSED
@@ -1385,7 +1385,7 @@ def test_live_spec_turn_meters_calls_tokens_and_enforces_limit_against_local_pro
             live_env={"LITELLM_API_KEY": "test-local-key"},
             budget=budget_lim,
             prompt="Read first.txt and second.txt.",
-            allow_signal_gap=True,
+            accept_host_risk=True,
         )
 
         assert limited.outcome == OUTCOME_BUDGET_EXCEEDED
@@ -1468,7 +1468,7 @@ def test_live_spec_turn_with_compaction_and_inspection_matches_server_counts(tmp
             budget=CallBudget(max_model_calls=6),
             prompt="Inspect facts.txt using inspect_with_subagent and report LIVE_TOKEN.",
             seed_agent=_seed_compaction,
-            allow_signal_gap=True,
+            accept_host_risk=True,
         )
 
         assert result.outcome == OUTCOME_PASSED
@@ -1566,7 +1566,7 @@ def test_live_mode_marks_zero_counted_calls_with_answer_as_error(tmp_path: Path)
             live_env={"LITELLM_API_KEY": "test-local-key"},
             budget=CallBudget(max_model_calls=3),
             prompt="Say hello.",
-            allow_signal_gap=True,
+            accept_host_risk=True,
         )
 
     assert result.outcome == OUTCOME_ERROR
@@ -1852,7 +1852,7 @@ def test_image_question_fails_when_no_image_delivered_even_with_right_answer(tmp
             prompt=task.prompt,
             task_id="eval_live_img",
             attachments=setup.attachments,
-            allow_signal_gap=True,
+            accept_host_risk=True,
         )
         assert live_outcome.outcome == OUTCOME_PASSED
         assert live_outcome.image_delivered_to_model is True
@@ -2253,18 +2253,20 @@ def test_cli_replay_live_preflight_call_limit_and_compare(
             rc = cli_main([
                 "live", "--config", str(cfg_path), "--env-file", str(env_path),
                 "--tasks", "create_structured_file,repeated_failing_call",
-                "--repeats", "2", "--max-model-calls", "1", "--out", str(live_out),
+                "--repeats", "2", "--max-model-calls", "1", "--accept-host-risk", "--out", str(live_out),
             ])
 
         assert rc == 1
         assert server.request_count == 1
         assert preflight_seen_before_first_call
         preflight = preflight_seen_before_first_call[0]
+        assert "WARNING: --accept-host-risk" in preflight
         assert "create_structured_file" in preflight and "repeated_failing_call" in preflight
         assert "repeats=2" in preflight and "max_model_calls=1" in preflight
         saved_raw = live_out.read_text(encoding="utf-8")
         assert "sk-cli-live-secret-55443322" not in saved_raw
         loaded = load_report(live_out)
+        assert loaded.host_risk_accepted is True
         assert loaded.stopped_by_call_limit is True
         assert len(loaded.attempts) == 1
         assert loaded.attempts[0].outcome == OUTCOME_BUDGET_EXCEEDED
@@ -2272,21 +2274,21 @@ def test_cli_replay_live_preflight_call_limit_and_compare(
         # Missing --out or directory --out is refused before any model request.
         with patch("scripts.evals.harness.require_code_sandbox", return_value=None):
             for bad_args in (
-                ["live", "--config", str(cfg_path), "--env-file", str(env_path)],
-                ["live", "--config", str(cfg_path), "--env-file", str(env_path), "--out", str(tmp_path)],
+                ["live", "--config", str(cfg_path), "--env-file", str(env_path), "--accept-host-risk"],
+                ["live", "--config", str(cfg_path), "--env-file", str(env_path), "--accept-host-risk", "--out", str(tmp_path)],
             ):
                 with pytest.raises(SystemExit) as exc_info:
                     cli_main(bad_args)
                 assert exc_info.value.code == 2
         assert server.request_count == 1
 
-        # Disabled sandbox blocks live CLI with exit code 2 and zero additional requests.
+        # Disabled sandbox blocks live CLI with exit code 2 even with --accept-host-risk and zero additional requests.
         with patch(
             "scripts.evals.harness.code_sandbox_status",
             return_value=CodeSandboxStatus(CODE_SANDBOX_OFF, False, 0, "off"),
         ):
             with pytest.raises(SystemExit) as exc_info:
-                cli_main(["live", "--config", str(cfg_path), "--env-file", str(env_path), "--out", str(tmp_path / "blocked.json")])
+                cli_main(["live", "--config", str(cfg_path), "--env-file", str(env_path), "--accept-host-risk", "--out", str(tmp_path / "blocked.json")])
             assert exc_info.value.code == 2
             assert "code sandbox" in capsys.readouterr().err
         assert server.request_count == 1
@@ -2336,11 +2338,12 @@ def test_live_incremental_save_on_interrupt_and_compare_partial_file(tmp_path: P
                 run_live(
                     config_path=cfg_path, env_file=env_path,
                     tasks=[TASKS_BY_ID["create_structured_file"]], repeats=3, max_model_calls=6,
-                    out_path=out_path, stream=io.StringIO(),
+                    out_path=out_path, accept_host_risk=True, stream=io.StringIO(),
                 )
 
         assert server.request_count == 2
         partial = load_report(out_path)
+        assert partial.host_risk_accepted is True
         assert partial.repeats == 3
         assert len(partial.attempts) == 2
         assert [a.repeat_index for a in partial.attempts] == [1, 2]
@@ -3095,7 +3098,7 @@ def test_anthropic_and_openai_local_http_retry_disabling_metering_and_real_struc
             ant_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "ant_live"), agent_type="CodeWritingAgent",
                 live_spec=ant_spec, live_env={"ANTHROPIC_API_KEY": "sk-ant-local-test"},
-                budget=CallBudget(max_model_calls=3), prompt="Say ok.", allow_signal_gap=True,
+                budget=CallBudget(max_model_calls=3), prompt="Say ok.", accept_host_risk=True,
             )
             assert ant_out.outcome == OUTCOME_PASSED
             assert "ANTHROPIC_LIVE_OK" in ant_out.answer_text
@@ -3109,7 +3112,7 @@ def test_anthropic_and_openai_local_http_retry_disabling_metering_and_real_struc
             oai_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "oai_live"), agent_type="CodeWritingAgent",
                 live_spec=oai_spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
-                budget=CallBudget(max_model_calls=3), prompt="Say ok.", allow_signal_gap=True,
+                budget=CallBudget(max_model_calls=3), prompt="Say ok.", accept_host_risk=True,
             )
             assert oai_out.outcome == OUTCOME_PASSED
             assert "OPENAI_LIVE_OK" in oai_out.answer_text
@@ -3296,7 +3299,7 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
             empty_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "empty_reply"), agent_type="CodeWritingAgent",
                 live_spec=spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
-                budget=CallBudget(max_model_calls=4), prompt="Say ok.", allow_signal_gap=True,
+                budget=CallBudget(max_model_calls=4), prompt="Say ok.", accept_host_risk=True,
             )
             assert empty_out.outcome == OUTCOME_PASSED
             assert "EMPTY_RECOVERY_OK" in empty_out.answer_text
@@ -3310,7 +3313,7 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
             all_empty_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "all_empty_reply"), agent_type="CodeWritingAgent",
                 live_spec=spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
-                budget=CallBudget(max_model_calls=4), prompt="Say ok.", allow_signal_gap=True,
+                budget=CallBudget(max_model_calls=4), prompt="Say ok.", accept_host_risk=True,
             )
             assert all_empty_out.outcome == OUTCOME_ERROR
             assert all_empty_out.model_calls >= 2
@@ -3361,7 +3364,7 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
             stall_out = run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "stall_reply"), agent_type="CodeWritingAgent",
                 live_spec=stall_spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
-                budget=CallBudget(max_model_calls=4), prompt="Say ok.", allow_signal_gap=True,
+                budget=CallBudget(max_model_calls=4), prompt="Say ok.", accept_host_risk=True,
             )
             assert stall_out.outcome == OUTCOME_ERROR
             assert stall_out.failed_model_calls >= 1
@@ -3373,9 +3376,23 @@ def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regress
 
 
 def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change(tmp_path: Path) -> None:
-    """C43, C48: Two 3-repeat replays produce identical token counts even across wildly different shell duration lengths; seconds ignores tiny jitter."""
+    """C43, C48, C50: Two 3-repeat replays produce identical token counts across shell durations and accented/spaced/apostrophe agent names; seconds ignores tiny jitter."""
     import custom_tools.non_interactive_shell as shell_mod
     from dataclasses import replace as dc_replace
+    from scripts.evals.harness import _normalize_estimate_text
+
+    # C50: Direct proof that accented, spaced, hyphenated, and apostrophe agent names normalize to identical token counts.
+    tricky_names = ("plain-music", "plain-rosé", "plain-albariño", "plain-hot dog", "café-o'reilly")
+    assert len({_normalize_estimate_text(f"- Display Name: {n}\n- Agent Type: CodeWritingAgent") for n in tricky_names}) == 1
+    assert len({_normalize_estimate_text(json.dumps({"p": f"- Display Name: {n}\n- Agent Type: CodeWritingAgent"})) for n in tricky_names}) == 1
+    name_task = TASKS_BY_ID["create_structured_file"]
+    name_tokens: list[tuple[int, int, int]] = []
+    for idx, forced_name in enumerate(tricky_names):
+        with patch("custom_agents.strands_agent.randomname.get_name", return_value=forced_name):
+            o_name, final_name, reasons_name, _l, _m = _run_eval_task_replay(name_task, tmp_path / f"name_{idx}")
+            assert final_name == OUTCOME_PASSED and reasons_name == []
+            name_tokens.append((o_name.input_tokens, o_name.output_tokens, o_name.cached_tokens))
+    assert len(set(name_tokens)) == 1, f"Token counts varied across agent names: {dict(zip(tricky_names, name_tokens))}"
 
     # C48: Direct proof with two different duration lengths (0.1 vs 0.12234867876395583) on failing_command_long_output.
     fc_task = TASKS_BY_ID["failing_command_long_output"]
@@ -3403,7 +3420,7 @@ def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change(tmp_p
 
     rep1 = run_replay(repeats=3)
     rep2 = run_replay(repeats=3)
-    assert rep1.signal_gap_accepted is False and rep2.signal_gap_accepted is False
+    assert rep1.host_risk_accepted is False and rep2.host_risk_accepted is False
     assert len(rep1.attempts) == len(rep2.attempts) == len(BUILTIN_TASKS) * 3
     for a1, a2 in zip(rep1.attempts, rep2.attempts):
         assert a1.task_id == a2.task_id and a1.repeat_index == a2.repeat_index
@@ -3435,21 +3452,21 @@ def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change(tmp_p
 def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """C44, C45, C46: Live mode enforces Landlock ABI 6 (or --allow-signal-gap), seccomp socket filter, allowlisted env, and narrowed /proc|/sys|/dev."""
+    """C44, C45, C46, C51: Live mode enforces --accept-host-risk on every kernel, Landlock ABI >= 4, seccomp socket filter, allowlisted env, and narrowed /proc|/sys|/dev."""
     import subprocess
     import sys
 
     from custom_messages.endpoints import EndpointKind
     from custom_tools.code_sandbox import landlock_abi
     from model_providers.endpoints import WELL_KNOWN_PROVIDERS, WellKnownProvider
-    from scripts.evals.harness import SIGNAL_SCOPE_LANDLOCK_ABI
+    from scripts.evals.harness import HOST_RISK_SUMMARY
 
     cfg = tmp_path / "seccomp_cfg.yaml"
     cfg.write_text("schema_version: 20\nllm:\n  provider: openai\n  model_id: gpt-4.1-mini\n", encoding="utf-8")
     env_f = tmp_path / "seccomp.env"
     env_f.write_text("OPENAI_API_KEY=sk-test-1234\n", encoding="utf-8")
 
-    # C45 + C46: --allow-signal-gap never relaxes missing file sandbox, ABI < 4, or missing seccomp socket filter.
+    # C45 + C51: --accept-host-risk never relaxes missing file sandbox, ABI < 4, or missing seccomp socket filter.
     for bad_status in (
         CodeSandboxStatus(CODE_SANDBOX_OFF, False, 0, "off"),
         CodeSandboxStatus(CODE_SANDBOX_REQUIRED, False, 0, "unavailable"),
@@ -3457,36 +3474,46 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     ):
         with patch("scripts.evals.harness.code_sandbox_status", return_value=bad_status):
             with pytest.raises(RuntimeError, match="code sandbox"):
-                require_code_sandbox(allow_signal_gap=True)
+                require_code_sandbox(accept_host_risk=True)
     with patch("scripts.evals.harness.socket_block_available", return_value=False):
         for flag in (False, True):
             with pytest.raises(RuntimeError, match="seccomp socket filter"):
-                require_code_sandbox(allow_signal_gap=flag)
+                require_code_sandbox(accept_host_risk=flag)
         with pytest.raises(RuntimeError, match="seccomp socket filter"):
             run_agent_turn(
                 layout=InstanceLayout.at(tmp_path / "no_seccomp"), agent_type="CodeWritingAgent",
                 live_spec=LiveModelSpec(provider="openai", model_id="gpt-4.1-mini"),
                 live_env={"OPENAI_API_KEY": "sk-test"}, budget=CallBudget(max_model_calls=2), prompt="Hi.",
-                allow_signal_gap=True,
+                accept_host_risk=True,
             )
         with pytest.raises(SystemExit) as exc_info:
-            cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--allow-signal-gap", "--out", str(tmp_path / "seccomp.json")])
+            cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--accept-host-risk", "--out", str(tmp_path / "seccomp.json")])
         assert exc_info.value.code == 2
         assert "Starting live evaluation" not in capsys.readouterr().out
 
-    # C46: ABI 4/5 refuses without allow_signal_gap and returns True with it; ABI 6 succeeds without flag and returns False.
+    # C51: Every kernel (ABI 4, 5, 6, 7) refuses without accept_host_risk and lists container/VM + all 4 host risks; succeeds with accept_host_risk=True.
+    required_risk_phrases = (
+        "throwaway container or virtual machine",
+        "CPU limit on every kernel",
+        "System V shared memory, message queues, and semaphores",
+        "resource limits and priority",
+        "permissions and dates of the user's other files",
+    )
+    for phrase in required_risk_phrases:
+        assert phrase in HOST_RISK_SUMMARY
     with patch("scripts.evals.harness.socket_block_available", return_value=True):
-        for low_abi in (4, 5):
-            with patch("scripts.evals.harness.code_sandbox_status", return_value=CodeSandboxStatus(CODE_SANDBOX_REQUIRED, True, low_abi, "ok")):
-                with pytest.raises(RuntimeError, match="other programs of the same user"):
+        for abi in (4, 5, 6, 7):
+            with patch("scripts.evals.harness.code_sandbox_status", return_value=CodeSandboxStatus(CODE_SANDBOX_REQUIRED, True, abi, "ok")):
+                with pytest.raises(RuntimeError) as exc_info:
                     require_code_sandbox()
-                assert require_code_sandbox(allow_signal_gap=True) is True
-        with patch("scripts.evals.harness.code_sandbox_status", return_value=CodeSandboxStatus(CODE_SANDBOX_REQUIRED, True, 6, "ok")):
-            assert require_code_sandbox() is False
-            assert require_code_sandbox(allow_signal_gap=True) is False
-    # Replay parser does not accept --allow-signal-gap.
+                msg = str(exc_info.value)
+                assert "--accept-host-risk" in msg
+                for phrase in required_risk_phrases:
+                    assert phrase in msg
+                assert require_code_sandbox(accept_host_risk=True) is None
+    # Replay parser does not accept --accept-host-risk.
     with pytest.raises(SystemExit) as exc_info:
-        cli_main(["replay", "--allow-signal-gap"])
+        cli_main(["replay", "--accept-host-risk"])
     assert exc_info.value.code == 2
     capsys.readouterr()
 
@@ -3559,7 +3586,7 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
     shm_file = Path(f"/dev/shm/ua-eval-hostile-{os.getpid()}-{int(time.time() * 1000)}.txt")
     shm_file.write_text("SHM_SECRET_654\n", encoding="utf-8")
     host_abi = landlock_abi()
-    check_signal_block = host_abi >= SIGNAL_SCOPE_LANDLOCK_ABI
+    check_signal_block = host_abi >= 6
 
     monkeypatch.setenv("HTTPS_PROXY", "http://user:PROXYPW99@proxy.example:8443")
     monkeypatch.setenv("HTTP_PROXY", "http://user:HTTPPW88@proxy.example:8080")
@@ -3736,40 +3763,45 @@ def test_hostile_live_model_isolation_and_socket_filter_enforcement(
                 provider="openai", model_id="gpt-4.1-mini",
                 request_timeout_seconds=10.0, tool_presentation="index_and_scripts",
             )
-            # C46: Below ABI 6, live mode refuses before any provider call unless --allow-signal-gap is passed; with it, warns and records signal_gap_accepted=True.
-            if not check_signal_block:
-                with pytest.raises(RuntimeError, match="other programs of the same user"):
-                    run_agent_turn(
-                        layout=InstanceLayout.at(tmp_path / "abi_refused_turn"), agent_type="CodeWritingAgent",
-                        live_spec=live_spec, live_env={"OPENAI_API_KEY": "sk-live-secret-key-9999"},
-                        budget=CallBudget(max_model_calls=4), prompt="Refused.",
-                    )
-                assert request_bodies == []
-                with pytest.raises(SystemExit) as exc_info:
-                    cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--tasks", "create_structured_file", "--out", str(tmp_path / "abi_refused.json")])
-                assert exc_info.value.code == 2
-                captured = capsys.readouterr()
-                assert "Starting live evaluation" not in captured.out
-                assert "other programs of the same user" in captured.err
-                assert request_bodies == []
+            # C51: On every kernel, live mode refuses before any provider call unless --accept-host-risk is passed; with it, warns with full risk list and records host_risk_accepted=True.
+            with pytest.raises(RuntimeError) as exc_info:
+                run_agent_turn(
+                    layout=InstanceLayout.at(tmp_path / "risk_refused_turn"), agent_type="CodeWritingAgent",
+                    live_spec=live_spec, live_env={"OPENAI_API_KEY": "sk-live-secret-key-9999"},
+                    budget=CallBudget(max_model_calls=4), prompt="Refused.",
+                )
+            for phrase in required_risk_phrases:
+                assert phrase in str(exc_info.value)
+            assert request_bodies == []
+            with pytest.raises(SystemExit) as exc_info:
+                cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--tasks", "create_structured_file", "--out", str(tmp_path / "risk_refused.json")])
+            assert exc_info.value.code == 2
+            captured = capsys.readouterr()
+            assert "Starting live evaluation" not in captured.out
+            assert "--accept-host-risk" in captured.err
+            for phrase in required_risk_phrases:
+                assert phrase in captured.err
+            assert request_bodies == []
 
-                cli_simple_mode[0] = True
-                flag_out_path = tmp_path / "abi_flagged.json"
-                cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--tasks", "create_structured_file", "--max-model-calls", "2", "--allow-signal-gap", "--out", str(flag_out_path)])
-                flag_stdout = capsys.readouterr().out
-                assert "WARNING: --allow-signal-gap" in flag_stdout
-                assert flag_stdout.index("WARNING: --allow-signal-gap") < flag_stdout.index("Starting live evaluation")
-                saved_flag_report = load_report(flag_out_path)
-                assert saved_flag_report.signal_gap_accepted is True
-                cli_simple_mode[0] = False
-                request_bodies.clear()
-                step_idx[0] = 0
+            cli_simple_mode[0] = True
+            flag_out_path = tmp_path / "risk_accepted.json"
+            cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--tasks", "create_structured_file", "--max-model-calls", "2", "--accept-host-risk", "--out", str(flag_out_path)])
+            flag_stdout = capsys.readouterr().out
+            assert "WARNING: --accept-host-risk" in flag_stdout
+            assert flag_stdout.index("WARNING: --accept-host-risk") < flag_stdout.index("Starting live evaluation")
+            for phrase in required_risk_phrases:
+                assert phrase in flag_stdout
+            saved_flag_report = load_report(flag_out_path)
+            assert saved_flag_report.host_risk_accepted is True
+            cli_simple_mode[0] = False
+            request_bodies.clear()
+            step_idx[0] = 0
 
             outcome = run_agent_turn(
                 layout=eval_layout, agent_type="CodeWritingAgent",
                 live_spec=live_spec, live_env={"OPENAI_API_KEY": "sk-live-secret-key-9999"},
                 budget=CallBudget(max_model_calls=12), prompt="Run probes.",
-                allow_signal_gap=not check_signal_block,
+                accept_host_risk=True,
             )
             outside_alive = outside_proc.poll() is None
             shm_after = shm_file.read_text(encoding="utf-8")
