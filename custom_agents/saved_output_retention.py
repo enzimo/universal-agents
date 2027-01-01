@@ -1,13 +1,15 @@
 """Trusted cleanup of saved tool outputs after the team's retention period.
 
-Agents' tools save four kinds of output while they work. Nothing deleted them,
+Agents' tools save four kinds of output while they work that share
+``tool_policy.output_retention_days`` (90 days by default; 0 keeps them), plus
+one disposable conversion cache with a fixed short limit. Nothing deleted them,
 so they grew without a bound. On each run of the internal-improvement
-maintenance schedule the manager deletes every item written more than
-``tool_policy.output_retention_days`` ago (90 days by default; 0 keeps them),
-before InternalImprovementAgent's review, and puts the counts and bytes per
-kind in that run's instructions (``custom_agents.internal_improvement_runtime``).
-One period covers all four (owner's decision 2026-10-27): they are all copies
-of what a tool returned, and a tool can be run again.
+maintenance schedule the manager deletes every item of the four saved-output
+kinds written more than ``tool_policy.output_retention_days`` ago, before
+InternalImprovementAgent's review, and puts the counts and bytes per kind in
+that run's instructions (``custom_agents.internal_improvement_runtime``). One
+period covers those four (owner's decision 2026-10-27): they are all copies of
+what a tool returned, and a tool can be run again.
 
 1. **Tool results** (``state/tool_results/<task>/<stamp>_<tool use>_<tool>_<hash>/``
    and ``state/tool_results/<task>/worker_response_<subtask>_<hash>/``):
@@ -44,17 +46,26 @@ of what a tool returned, and a tool can be run again.
    (``runtime_hosting.builds.BUILD_LOCK_FILENAME``), after checking its age
    again under the lock, and with the lock file deleted last; a build that
    waited on that lock starts over in a new folder.
+5. **Converted document caches** (``state/converted_documents/<sha256>/<version>.md``):
+   disposable Markdown cached when ``inspect_user_attachment`` converts a PDF
+   or Office/OpenDocument file inside the code sandbox. Cached entries are
+   evicted immediately when their uploaded blob is deleted and always expire
+   after at most ``CONVERTED_DOCUMENTS_MAX_AGE_DAYS`` (7 days, or
+   ``output_retention_days`` when shorter). Because this is a disposable cache
+   rather than a user-saved tool output, expired entries are always deleted
+   even when ``output_retention_days`` is 0 or during the 7-day grace period,
+   and are excluded from grace-period dry-run notices.
 
 A week's grace (owner's decision 2026-10-28): when retention first becomes
 active on an installation (the first run with a period above 0 after an
-upgrade, or after the period was 0), nothing is deleted for ``GRACE_DAYS``.
-Each run in that week is a dry run that counts what it would delete, through
-the same walks (``OldFilesRemoved.dry_run``); administrators get one Inbox
-notice (``grace_notice``) and the Status page shows the latest counts. The
-start is kept in the run record (``state/output_retention.json``), so a
-restart does not start the week again; a period of 0 forgets it.
-Shortening an active period is the administrators' explicit choice and
-applies at once.
+upgrade, or after the period was 0), none of the four saved-output kinds is
+deleted for ``GRACE_DAYS``. Each run in that week is a dry run that counts what
+it would delete, through the same walks (``OldFilesRemoved.dry_run``);
+administrators get one Inbox notice (``grace_notice``) and the Status page
+shows the latest counts. The start is kept in the run record
+(``state/output_retention.json``), so a restart does not start the week again;
+a period of 0 forgets it. Shortening an active period is the administrators'
+explicit choice and applies at once.
 
 Not deleted here: the content-addressed execution artifacts
 (``state/execution_artifacts``). One stored object can serve many owners'
@@ -488,6 +499,58 @@ def _sweep_artifact_repository(
     return failed_paths, purged_conv_paths
 
 
+def _prune_converted_documents(
+    layout: InstanceLayout,
+    *,
+    retention_days: int,
+    moment: float,
+) -> OutputsRemoved:
+    """Always delete expired converted-document caches (fixed max age; never dry-run)."""
+
+    cache_days = (
+        CONVERTED_DOCUMENTS_MAX_AGE_DAYS
+        if retention_days <= 0
+        else min(retention_days, CONVERTED_DOCUMENTS_MAX_AGE_DAYS)
+    )
+    counts = OutputsRemoved(kind=OutputKind.CONVERTED_DOCUMENTS, dry_run=False)
+    try:
+        _remove_old_converted_documents(
+            layout.converted_documents_dir,
+            retention_cutoff(cache_days, moment),
+            counts,
+        )
+    except Exception:
+        counts.failed = True
+        logger.exception(
+            "Converted document cache cleanup failed; other cleanup kinds still run and the next run tries "
+            "this one again. event=output_retention_failed kind=%s",
+            OutputKind.CONVERTED_DOCUMENTS,
+        )
+    counts.failed = counts.failed or counts.failures > 0
+    if counts.failures:
+        logger.warning(
+            "Saved output cleanup was incomplete. event=output_retention_failed kind=%s failures=%s",
+            OutputKind.CONVERTED_DOCUMENTS,
+            counts.failures,
+        )
+    logger.info(
+        "Old saved tool outputs were deleted. event=output_retention_pruned kind=%s retention_days=%s "
+        "items_removed=%s soft_deleted=%s files_removed=%s bytes_removed=%s folders_removed=%s "
+        "kept_in_use=%s skipped=%s failed=%s",
+        OutputKind.CONVERTED_DOCUMENTS,
+        cache_days,
+        counts.items_removed,
+        counts.soft_deleted_items,
+        counts.files_removed,
+        counts.bytes_removed,
+        counts.folders_removed,
+        counts.protected_kept,
+        counts.skipped,
+        counts.failed,
+    )
+    return counts
+
+
 def remove_old_outputs(
     layout: InstanceLayout,
     *,
@@ -498,54 +561,39 @@ def remove_old_outputs(
     now: float | None = None,
     dry_run: bool = False,
 ) -> OutputRetentionResult:
-    """Delete saved tool outputs written more than ``retention_days`` ago; 0 deletes nothing.
+    """Delete saved tool outputs written more than ``retention_days`` ago; 0 keeps saved outputs.
 
     Each kind is cleaned on its own: a failure in one is logged and reported,
-    and the others still run. With ``dry_run`` nothing is deleted and the
-    counts say what would have been (``OldFilesRemoved.dry_run``). When
-    ``artifact_repository`` is provided, reference-counted artifact sweeps run
-    first and live/soft-deleted/held artifacts are protected from age walks.
+    and the others still run. With ``dry_run`` none of the four saved-output
+    kinds is deleted and the counts say what would have been
+    (``OldFilesRemoved.dry_run``). Disposable converted-document caches
+    (``OutputKind.CONVERTED_DOCUMENTS``) are always pruned immediately after at
+    most ``CONVERTED_DOCUMENTS_MAX_AGE_DAYS`` (even when ``retention_days`` is
+    0 or during a grace-period dry run, where they are omitted from the dry-run
+    notice counts). When ``artifact_repository`` is provided, reference-counted
+    artifact sweeps run first and live/soft-deleted/held artifacts are
+    protected from age walks.
     """
 
     result = OutputRetentionResult(retention_days=retention_days, dry_run=dry_run)
     moment = datetime.now(timezone.utc).timestamp() if now is None else now
     if not result.enabled:
-        # Disposable converted-document caches always expire after a short fixed maximum age
-        # (even when tool_policy.output_retention_days is 0), covering local files read by path too.
-        cache_counts = OutputsRemoved(kind=OutputKind.CONVERTED_DOCUMENTS, dry_run=dry_run)
-        try:
-            _remove_old_converted_documents(
-                layout.converted_documents_dir,
-                retention_cutoff(CONVERTED_DOCUMENTS_MAX_AGE_DAYS, moment),
-                cache_counts,
-            )
-        except Exception:
-            cache_counts.failed = True
-            logger.exception(
-                "Converted document cache cleanup failed while output retention is disabled. "
-                "event=output_retention_failed kind=%s",
-                OutputKind.CONVERTED_DOCUMENTS,
-            )
-        if cache_counts.files_removed or cache_counts.folders_removed or cache_counts.failures:
-            logger.info(
-                "Expired converted document caches were pruned (fixed %s-day maximum age). "
-                "event=output_retention_converted_documents_pruned files_removed=%s bytes_removed=%s "
-                "folders_removed=%s skipped=%s failed=%s",
-                CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
-                cache_counts.files_removed,
-                cache_counts.bytes_removed,
-                cache_counts.folders_removed,
-                cache_counts.skipped,
-                cache_counts.failed or cache_counts.failures > 0,
-            )
+        _prune_converted_documents(layout, retention_days=retention_days, moment=moment)
         logger.info(
             "Saved tool output cleanup is turned off. event=output_retention_disabled retention_days=%s",
             retention_days,
         )
         return result
     cutoff = retention_cutoff(retention_days, moment)
-    converted_cutoff = retention_cutoff(min(retention_days, CONVERTED_DOCUMENTS_MAX_AGE_DAYS), moment)
-    counts_by_kind = {kind: OutputsRemoved(kind=kind, dry_run=dry_run) for kind in OutputKind}
+    counts_by_kind = {
+        kind: OutputsRemoved(kind=kind, dry_run=dry_run)
+        for kind in (
+            OutputKind.TOOL_RESULTS,
+            OutputKind.CONVERSATION_ARTIFACTS,
+            OutputKind.RESEARCH_RESULTS,
+            OutputKind.EXECUTION_RUNS,
+        )
+    }
     artifact_repo_failed = False
     failed_purge_paths: set[str] = set()
     purged_conv_paths: set[str] = set()
@@ -619,10 +667,6 @@ def remove_old_outputs(
         ),
         (OutputKind.RESEARCH_RESULTS, lambda counts: _remove_old_research_results(layout.workspaces_dir, cutoff, moment, counts)),
         (OutputKind.EXECUTION_RUNS, lambda counts: _remove_old_execution_runs(layout.workspaces_dir, cutoff, moment, counts)),
-        (
-            OutputKind.CONVERTED_DOCUMENTS,
-            lambda counts: _remove_old_converted_documents(layout.converted_documents_dir, converted_cutoff, counts),
-        ),
     ]
     for kind, step in steps:
         counts = counts_by_kind[kind]
@@ -663,6 +707,9 @@ def remove_old_outputs(
             counts.skipped,
             counts.failed,
         )
+    converted_counts = _prune_converted_documents(layout, retention_days=retention_days, moment=moment)
+    if not dry_run:
+        result.kinds.append(converted_counts)
     if not dry_run and result.soft_deleted_items > 0:
         grace_days = min(DEFAULT_SOFT_DELETE_GRACE_DAYS, retention_days)
         result.soft_delete_recoverable_until = moment + grace_days * SECONDS_PER_DAY

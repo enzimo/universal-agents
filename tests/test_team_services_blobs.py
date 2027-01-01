@@ -1522,3 +1522,55 @@ async def test_f16_f17_f18_prepare_cleans_departed_lock_rechecks_standing_and_re
     assert not repo.has_owners(TEAM, ref["sha256"])
     with pytest.raises(BlobDeleted):
         await get_blob(js, TEAM, ref["sha256"])
+
+
+@pytest.mark.asyncio
+async def test_team_operations_wires_converted_documents_dir_for_blob_deletion(
+    tmp_path: Path,
+) -> None:
+    """team_operations passes config.layout.converted_documents_dir to BlobService so blob deletion evicts cache."""
+
+    import hashlib
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from team_services.process import team_operations
+
+    cfg = GatewayInstanceConfig.create(
+        instance_name="blob_cache_wire",
+        instance_root=str(tmp_path / "instance"),
+        team_id=TEAM,
+        timezone="UTC",
+        display_name="Blob Cache Wire",
+        manager_agent_id="manager_1",
+        manager_storage_sqlite_path=str(tmp_path / "mgr.db"),
+        state_storage_sqlite_path=str(tmp_path / "gw.db"),
+        named_agent_type="TeamArchitect",
+    )
+    access = AccessRepository(cfg.manager_storage_settings)
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
+    js = FakeJetStream()
+    clock = _Clock()
+
+    families = team_operations(cfg, clock, js=js)
+    blob_family = next(f for f in families if "blobs.register" in f.handlers)
+    blob_ops = blob_family.handlers["blobs.register"].__self__  # type: ignore[attr-defined]
+    service: BlobService = blob_ops._service
+
+    payload = b"confidential-upload-bytes-for-cache-eviction"
+    sha_hex = hashlib.sha256(payload).hexdigest()
+    ref = await service.put_and_register(
+        payload,
+        BlobOwner(request_id="req_cache_evict", person_ref=ALICE_REF),
+        media_type="application/pdf",
+    )
+    assert ref["sha256"] == sha256_unpadded(payload)
+
+    cached_entry = cfg.layout.converted_documents_dir / sha_hex / "v1.md"
+    cached_entry.parent.mkdir(parents=True, exist_ok=True)
+    cached_entry.write_text("# Private converted document\n", encoding="utf-8")
+    assert cached_entry.is_file()
+
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
+    outcome = await service.delete_person(ALICE_REF)
+    assert outcome.outcome == "ok"
+    assert outcome.blobs_deleted == 1
+    assert not cached_entry.parent.exists()

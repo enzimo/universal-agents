@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from access_control.call_arg_rules.common import validate_start_char
 from custom_agents.token_estimation import estimate_tokens
 from custom_agents.tool_result_hygiene import classify_tool_result_text
 from custom_tools.code_sandbox import (
@@ -53,7 +54,6 @@ from custom_tools.document_reading import (
     page_markdown,
     page_text,
     reassemble_text_part,
-    validate_start_char,
 )
 from custom_tools.task_uploads import tool_result
 from default_values import AGENT_DEFAULTS
@@ -670,7 +670,7 @@ def test_outline_extraction_is_linear_on_crafted_fence_and_unclosed_html() -> No
     assert long_part["outline_scanned_chars"] == MAX_OUTLINE_SCAN_CHARS
 
 
-# --- Sandboxed conversion and cache (Checkpoint 3: A2, A3, A4, C02-C04, C07) ----------------------
+# --- Sandboxed conversion and cache ----------------------------------------------------------------
 
 
 def test_conversion_runs_inside_strict_sandbox_and_caches_by_content_and_binary(
@@ -771,7 +771,7 @@ with open(out_path, "w", encoding="utf-8") as out:
     assert len(spawned_pids) == 1
     assert second.markdown == first.markdown
 
-    # C03: Altered bytes compute their own SHA-256 and never collide with doc_bytes' cache.
+    # Altered bytes compute their own SHA-256 and never collide with doc_bytes' cache.
     altered_bytes = b"Forged workspace copy"
     altered = convert_document_to_markdown(
         altered_bytes,
@@ -796,7 +796,7 @@ with open(out_path, "w", encoding="utf-8") as out:
     assert original_again.cached is True
     assert original_again.markdown == first.markdown
 
-    # C07: Updating the converter binary changes its SHA-256 cache key even without a version bump.
+    # Updating the converter binary changes its SHA-256 cache key even without a version bump.
     old_hash = anydoc_binary_hash(fake_anydoc)
     _write_fake_anydoc(
         fake_anydoc,
@@ -1055,7 +1055,7 @@ with open(out_path, "w", encoding="utf-8") as f:
 """,
     )
 
-    # C04: Simulate upload deletion finishing before conversion writes cache.
+    # Simulate upload deletion finishing before conversion writes cache.
     res = convert_document_to_markdown(
         b"ephemeral-upload",
         staging_extension=".docx",
@@ -1438,7 +1438,7 @@ def _blob_attachment(att_id: str, filename: str, data: bytes, content_type: str)
     return att, str(ref["sha256"])
 
 
-def test_inspect_user_attachment_pages_text_pdf_office_and_handles_c12_c03_c04_and_stop(
+def test_inspect_user_attachment_pages_text_pdf_office_handles_eviction_and_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """End-to-end tool checks for paging, sandboxed conversion, cache isolation, eviction, and stop."""
@@ -1655,5 +1655,295 @@ with open(out_path, "w", encoding="utf-8") as f:
         denied = inspect_user_attachment._tool_func(attachment_id="att_pdf")
         assert denied["status"] == "error"
         assert json.loads(denied["content"][0]["text"])["result"] == "unknown_attachment_id"
+    finally:
+        _agent_ctx.set(None)
+
+
+# --- Real anydoc end-to-end tests ------------------------------------------------------------------
+
+UA_ANYDOC_BINARY_ENV = "UA_ANYDOC_BINARY"
+
+
+def _resolve_real_anydoc_for_test() -> tuple[str, bool]:
+    """Return ``(binary_path, from_env)`` for the real anydoc executable.
+
+    Fails immediately if ``UA_ANYDOC_BINARY`` is set to a missing or
+    non-executable path. Skips with a clear reason only when neither
+    ``UA_ANYDOC_BINARY`` nor ``PATH`` provides ``anydoc``.
+    """
+
+    import shutil
+
+    raw = os.environ.get(UA_ANYDOC_BINARY_ENV, "").strip()
+    if raw:
+        candidate = Path(raw).expanduser()
+        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+            pytest.fail(
+                f"{UA_ANYDOC_BINARY_ENV} points to a missing or non-executable binary: {candidate}"
+            )
+        return str(candidate.resolve()), True
+    found = shutil.which("anydoc")
+    if found:
+        return os.path.realpath(found), False
+    pytest.skip(
+        f"Real anydoc binary not found on PATH and {UA_ANYDOC_BINARY_ENV} is not set"
+    )
+
+
+def _escape_pdf_literal(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _build_minimal_pdf(pages: list[list[str]]) -> bytes:
+    """Build a valid multi-page PDF 1.4 with Type1 Helvetica text (no third-party libraries)."""
+
+    # Object 1: Catalog, Object 2: Pages, Object 3: Font Helvetica
+    # For page i (0-based): page obj = 4 + 2*i, content obj = 5 + 2*i.
+    objects: list[bytes] = []
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(pages)))
+    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    objects.append(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode("ascii"))
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+    for i, lines in enumerate(pages):
+        page_obj_id = 4 + 2 * i
+        content_obj_id = page_obj_id + 1
+        stream_ops = ["BT", "/F1 11 Tf", "72 740 Td", "14 TL"]
+        for idx, line in enumerate(lines):
+            escaped = _escape_pdf_literal(line)
+            if idx == 0:
+                stream_ops.append(f"({escaped}) Tj")
+            else:
+                stream_ops.append(f"T* ({escaped}) Tj")
+        stream_ops.append("ET")
+        stream_bytes = ("\n".join(stream_ops) + "\n").encode("latin-1")
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_id} 0 R >>".encode("ascii")
+        )
+        objects.append(
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"endstream"
+        )
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj_num, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{obj_num} 0 obj\n".encode("ascii"))
+        out.extend(body)
+        out.extend(b"\nendobj\n")
+    xref_start = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        out.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_start}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def _build_image_only_pdf() -> bytes:
+    """Build a valid 1-page PDF containing only a drawn vector rectangle and zero text."""
+
+    stream_bytes = b"q 100 0 0 100 72 620 cm 0 0 1 1 re f Q\n"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+        f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"endstream",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj_num, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{obj_num} 0 obj\n".encode("ascii"))
+        out.extend(body)
+        out.extend(b"\nendobj\n")
+    xref_start = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        out.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_start}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def _build_minimal_docx(heading: str, body: str) -> bytes:
+    """Build a minimal valid OOXML .docx archive using only the standard library."""
+
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+    document_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:body>"
+        '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+        f"<w:r><w:t>{escape(heading)}</w:t></w:r></w:p>"
+        f"<w:p><w:r><w:t>{escape(body)}</w:t></w:r></w:p>"
+        "</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", document_xml)
+    return buf.getvalue()
+
+
+def test_resolve_real_anydoc_fails_when_named_binary_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    missing = tmp_path / "does-not-exist-anydoc"
+    monkeypatch.setenv(UA_ANYDOC_BINARY_ENV, str(missing))
+    with pytest.raises(pytest.fail.Exception, match=UA_ANYDOC_BINARY_ENV):
+        _resolve_real_anydoc_for_test()
+
+
+def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real anydoc inside Landlock+seccomp at default limits converts a 400-page PDF, a .docx, and rejects an image-only PDF."""
+
+    from custom_tools.runtime_context import _agent_ctx
+    from custom_tools.user_attachment_tools import inspect_user_attachment
+
+    _require_strict_sandbox()
+    real_anydoc, from_env = _resolve_real_anydoc_for_test()
+    if from_env:
+        monkeypatch.setattr(
+            "custom_tools.document_conversion.resolve_anydoc_binary",
+            lambda _binary_path=None: real_anydoc,
+        )
+    monkeypatch.setenv(ENV_CODE_SANDBOX_MODE, "required")
+
+    # Build a 400-page PDF without starting lines with "Page N" (which pdf extraction strips as headers/footers).
+    page_count = 400
+    pages = [
+        [
+            f"Section {i:03d}: Operations Digest",
+            f"Entry {i:03d}-01: Quarterly metrics for region {i % 7 + 1} remained steady across cohorts.",
+            f"Entry {i:03d}-02: Automated audit checkpoint {i:03d} verified ledger reconciliation cleanly.",
+        ]
+        for i in range(1, page_count + 1)
+    ]
+    pdf_bytes = _build_minimal_pdf(pages)
+    docx_bytes = _build_minimal_docx(
+        "Quarterly Briefing",
+        "All sandboxed document conversion checks completed cleanly.",
+    )
+    image_pdf_bytes = _build_image_only_pdf()
+
+    attachments: list[Any] = []
+    payloads: dict[str, bytes] = {}
+    for att_id, filename, ctype, raw in (
+        ("att_real_pdf", "operations_400p.pdf", "application/pdf", pdf_bytes),
+        (
+            "att_real_docx",
+            "briefing.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            docx_bytes,
+        ),
+        ("att_real_img_pdf", "scanned_only.pdf", "application/pdf", image_pdf_bytes),
+    ):
+        att, b64 = _blob_attachment(att_id, filename, raw, ctype)
+        attachments.append(att)
+        payloads[b64] = raw
+
+    layout, _blob_store = _make_tool_test_env(tmp_path, monkeypatch, attachments, payloads)
+    try:
+        # 1. 400-page PDF at default limits with all cores available, paged completely in parts.
+        parts: list[str] = []
+        seen_cached: list[bool] = []
+        cursor = 0
+        total_chars = -1
+        while True:
+            res = inspect_user_attachment._tool_func(
+                attachment_id="att_real_pdf", start_char=cursor, max_chars=12000
+            )
+            assert res["status"] == "success", res
+            insp = json.loads(res["content"][0]["text"])["inspection"]
+            assert insp["kind"] == "converted_markdown", insp
+            assert insp["format"] == "pdf"
+            assert insp["note"] == PDF_CONVERSION_NOTE
+            assert insp["start_char"] == cursor
+            if cursor == 0:
+                total_chars = insp["total_chars"]
+            else:
+                assert insp["total_chars"] == total_chars
+            seen_cached.append(insp["cached"])
+            parts.append(insp["text"])
+            if not insp["truncated"]:
+                assert insp["next_start_char"] is None
+                break
+            assert insp["next_start_char"] == insp["end_char"]
+            cursor = insp["next_start_char"]
+
+        reconstructed = "".join(parts)
+        assert len(reconstructed) == total_chars
+        assert len(parts) > 1
+        assert seen_cached[0] is False
+        assert all(seen_cached[1:])
+
+        # Reconstructed text must match the cached .md file on disk exactly and contain every page marker in order.
+        pdf_sha_hex = hashlib.sha256(pdf_bytes).hexdigest()
+        cache_files = list((layout.converted_documents_dir / pdf_sha_hex).glob("*.md"))
+        assert len(cache_files) == 1
+        assert reconstructed == cache_files[0].read_text(encoding="utf-8")
+        last_pos = -1
+        for i in range(1, page_count + 1):
+            marker = f"Entry {i:03d}-01:"
+            pos = reconstructed.find(marker, last_pos + 1)
+            assert pos > last_pos, f"Missing or out-of-order marker {marker}"
+            last_pos = pos
+
+        past = json.loads(
+            inspect_user_attachment._tool_func(
+                attachment_id="att_real_pdf", start_char=total_chars + 100
+            )["content"][0]["text"]
+        )["inspection"]
+        assert past["past_end"] is True
+        assert past["returned_chars"] == 0
+
+        # 2. Small .docx converts cleanly to Markdown with heading and body.
+        docx_res = inspect_user_attachment._tool_func(attachment_id="att_real_docx")
+        assert docx_res["status"] == "success", docx_res
+        docx_insp = json.loads(docx_res["content"][0]["text"])["inspection"]
+        assert docx_insp["kind"] == "converted_markdown", docx_insp
+        assert docx_insp["format"] == "docx"
+        assert "Quarterly Briefing" in docx_insp["text"]
+        assert "sandboxed document conversion checks completed cleanly" in docx_insp["text"]
+
+        # 3. Image-only PDF returns pdf_no_extractable_text.
+        img_res = inspect_user_attachment._tool_func(attachment_id="att_real_img_pdf")
+        assert img_res["status"] == "success", img_res
+        img_insp = json.loads(img_res["content"][0]["text"])["inspection"]
+        assert img_insp["kind"] == "conversion_error", img_insp
+        assert img_insp["reason"] == REASON_PDF_NO_TEXT
     finally:
         _agent_ctx.set(None)

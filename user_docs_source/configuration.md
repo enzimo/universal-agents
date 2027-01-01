@@ -302,9 +302,10 @@ Docker). Every other location is derived from it:
 │   └── objective_execution_profiles/
 ├── dbs/                               task_history.db and other databases
 ├── state/                             runtime records: tool_results/, uploads/,
-│                                      published_sites/ (page records),
-│                                      attachment_copies/, model_failover/,
-│                                      diagnostics/, execution_artifacts/
+│                                      converted_documents/, published_sites/
+│                                      (page records), attachment_copies/,
+│                                      model_failover/, diagnostics/,
+│                                      execution_artifacts/
 ├── auth/                              model sign-in tokens (OpenAI Codex, xAI)
 ├── exports/                           team exports written by /upgrade
 ├── import/                            team exports copied in for onboarding's Import
@@ -401,6 +402,15 @@ ago (90 by default, about three months; at most 3650):
   each aged by when the folder itself last changed (a build changes its
   folder). A run or build folder is never deleted while it may still be in
   use, and never when it is less than two days old.
+- **Converted document caches** in `state/converted_documents/`: Markdown
+  cached when `inspect_user_attachment` converts a PDF or Office/OpenDocument
+  file inside the code sandbox so consecutive parts do not re-run the
+  converter. An uploaded file's cached copy is deleted immediately when the
+  upload itself is deleted; otherwise cached copies expire after at most 7 days
+  (or `tool_policy.output_retention_days` when shorter). Because these are
+  disposable caches rather than user-saved tool outputs, expired entries are
+  always deleted even when `output_retention_days` is 0 or during the 7-day
+  grace period.
 
 ```yaml
 tool_policy:

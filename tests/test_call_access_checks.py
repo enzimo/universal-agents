@@ -5376,3 +5376,58 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
     assert len(warnings) == 1
     assert "agent_id=agent-broken-lead" in warnings[0]
     assert "tool_use_id=tu-stored-1" in warnings[0]
+
+
+def test_inspect_user_attachment_invalid_start_char_preserves_one_time_folder_grant(
+    env: _HookTestEnv,
+) -> None:
+    """Invalid start_char returns () from _plan_inspect_attachment and does not spend a one-time folder grant."""
+
+    agent = env.make_agent()
+    alice_home = env.layout.workspaces_dir / "users" / OWNER.person_id
+    alice_home.mkdir(parents=True, exist_ok=True)
+    inbox_file = env.data_dir / "paged_notes.txt"
+    inbox_file.write_text("alpha line\nbeta line\n", encoding="utf-8")
+
+    # copy_to_workspace=True with invalid start_char also plans no uploads/ write check.
+    assert (
+        folder_checks_for_call(
+            agent,
+            OWNER.person_id,
+            "inspect_user_attachment",
+            {"attachment_id": "att-1", "copy_to_workspace": True, "start_char": -5},
+        )
+        == ()
+    )
+    assert (
+        folder_checks_for_call(
+            agent,
+            OWNER.person_id,
+            "inspect_user_attachment",
+            {"path": str(inbox_file), "start_char": -5},
+        )
+        == ()
+    )
+
+    g_inbox = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ, uses=1)
+    folder_access.forget_kept_answers()
+
+    # Invalid start_char=-5 through the real Strands hook must fail validation without spending the grant.
+    _, bad_steps = _run_strands_agent(
+        agent,
+        [inspect_user_attachment],
+        [[("inspect_user_attachment", "insp-bad-start", {"path": str(inbox_file), "start_char": -5})]],
+    )
+    bad_text = _result_text(bad_steps[0]["insp-bad-start"])
+    assert "start_char must be a non-negative integer." in bad_text
+    assert env.repo.get(g_inbox.grant_id).uses_remaining == 1
+
+    # Corrected call with start_char=0 succeeds and spends the still-available one-time grant.
+    _, ok_steps = _run_strands_agent(
+        agent,
+        [inspect_user_attachment],
+        [[("inspect_user_attachment", "insp-good-start", {"path": str(inbox_file), "start_char": 0})]],
+    )
+    assert ok_steps[0]["insp-good-start"]["status"] == "success", _result_text(ok_steps[0]["insp-good-start"])
+    assert "alpha line" in _result_text(ok_steps[0]["insp-good-start"])
+    assert env.repo.get(g_inbox.grant_id).uses_remaining == 0

@@ -123,6 +123,7 @@ from custom_messages.enums import AfterActionReportReviewStatus
 from access_control.call_arg_rules.common import (
     parse_bool_arg,
     parse_json_string_list,
+    validate_start_char,
 )
 from access_control.call_arg_rules.knowledge_aar import (
     KnowledgeLesson,
@@ -1297,6 +1298,10 @@ def _plan_load_local_media(
 def _plan_inspect_attachment(
     _agent: Any, scope: WorkspaceScope, args: Mapping[str, Any]
 ) -> tuple[_RawPathItem, ...]:
+    try:
+        validate_start_char(args.get("start_char", 0))
+    except ValueError:
+        return ()
     attachment_id = _non_empty_str(args.get("attachment_id"))
     path = _non_empty_str(args.get("path"))
     copy_to_workspace = parse_bool_arg(args.get("copy_to_workspace"), default=False)

@@ -143,7 +143,10 @@ separately as kept in use, while expired unreferenced tracked outputs are first
 marked for recoverable deletion before permanent file removal; the run records
 the counts and bytes per kind; for the first 7 days after retention becomes
 active it only counts them, and administrators get an Inbox notice and a Status
-page note with the date), runs
+page note with the date; disposable converted document caches in
+`state/converted_documents/` are always pruned after at most 7 days or
+`output_retention_days` when shorter, even when saved output retention is off
+or in its grace period), runs
 batched manager database row retention and fail-closed execution artifact
 mark-and-sweep (configured under `retention.*` in **Settings → Team → File
 Retention**, with a 3-day count-only dry run and one silent administrator Inbox

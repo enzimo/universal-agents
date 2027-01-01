@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from access_control.call_arg_rules.common import validate_start_char
+
 TEXT_CONTENT_TYPES: frozenset[str] = frozenset(
     {
         "application/json",
@@ -206,14 +208,6 @@ def classify_document(
     if normalized_ct.startswith("text/") or normalized_ct in TEXT_CONTENT_TYPES:
         return DocumentClassification(mode="text")
     return DocumentClassification(mode="metadata_only")
-
-
-def validate_start_char(value: Any) -> int:
-    """Validate a 0-based character offset; rejects booleans, non-ints, and negatives."""
-
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError("start_char must be a non-negative integer.")
-    return value
 
 
 def _split_lf_keepends(text: str) -> list[str]:
@@ -708,5 +702,4 @@ __all__ = [
     "page_markdown",
     "page_text",
     "reassemble_text_part",
-    "validate_start_char",
 ]

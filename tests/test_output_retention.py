@@ -1237,3 +1237,40 @@ def test_converted_document_cache_retention_uses_fixed_max_age_including_zero_da
     assert res_0.kinds == []
     assert not old_when_zero.exists() and not old_when_zero.parent.exists()
     assert recent_cache.is_file()
+
+
+def test_grace_week_deletes_expired_converted_documents_and_excludes_them_from_notice(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """During the 7-day grace week, expired converted caches are deleted right away while old tool results stay."""
+
+    from custom_agents.saved_output_retention import grace_notice, remove_old_outputs_and_record
+    from old_file_cleanup import CONVERTED_DOCUMENTS_MAX_AGE_DAYS
+
+    old_8d = NOW - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 1) * SECONDS_PER_DAY
+    expired_cache = _file(layout.converted_documents_dir / ("e" * 64) / "v1.md", "stale cache", mtime=old_8d)
+    fresh_cache = _file(
+        layout.converted_documents_dir / ("f" * 64) / "v1.md",
+        "fresh cache",
+        mtime=NOW - 2 * SECONDS_PER_DAY,
+    )
+    old_tool_result = _tool_result(layout, "task_grace_keep", EXPIRED)
+
+    notices: list[tuple[str, str]] = []
+    res = remove_old_outputs_and_record(
+        layout,
+        retention_days=90,
+        conversation_records=store,
+        now=NOW,
+        notify_grace=lambda r: notices.append(grace_notice(r)),
+    )
+
+    assert res.dry_run is True
+    assert not expired_cache.exists() and not expired_cache.parent.exists()
+    assert fresh_cache.is_file()
+    assert old_tool_result.exists()
+    assert all(kind.kind != OutputKind.CONVERTED_DOCUMENTS for kind in res.kinds)
+    assert len(notices) == 1
+    _title, summary = notices[0]
+    assert "about 1 items" in summary
+    assert "converted document caches" not in summary

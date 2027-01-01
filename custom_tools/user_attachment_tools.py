@@ -22,6 +22,7 @@ from typing import Any, Dict, Optional
 from strands import tool
 from strands.types.tools import ToolContext
 
+from access_control.call_arg_rules.common import validate_start_char
 from custom_agents.conversation_attachments import (
     UPLOAD_FILE_MISSING,
     UPLOAD_GONE_MESSAGE,
@@ -36,7 +37,6 @@ from custom_tools.document_reading import (
     classify_document,
     page_markdown,
     page_text,
-    validate_start_char,
 )
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.task_uploads import (

@@ -2759,14 +2759,24 @@ the counts (`storage/scratch_retention.py`).
 
 In the same step it deletes saved tool outputs written longer ago than
 `tool_policy.output_retention_days` (90 by default, 0 turns it off;
-`custom_agents/saved_output_retention.py`). One period covers four kinds, all
-copies of what a tool returned that the tool can produce again: oversized tool
-results in `state/tool_results/` (a folder per result, `manifest.json`
-deleted first), long tool output offloaded from conversations (each
-`conversation_artifacts` record with its file in `dbs/conversation_artifacts/`,
-the record first, then any older file no record names), research result
-folders in `research/` of every person's folder and `agents/`, and execution
-run and Rust build folders in `agents/execution/`. A tool result's age is the
+`custom_agents/saved_output_retention.py`). One period covers four kinds of
+saved tool output, all copies of what a tool returned that the tool can produce
+again: oversized tool results in `state/tool_results/` (a folder per result,
+`manifest.json` deleted first), long tool output offloaded from conversations
+(each `conversation_artifacts` record with its file in
+`dbs/conversation_artifacts/`, the record first, then any older file no record
+names), research result folders in `research/` of every person's folder and
+`agents/`, and execution run and Rust build folders in `agents/execution/`. A
+fifth kind — disposable converted document caches in
+`state/converted_documents/<sha256>/<version>.md` written by
+`inspect_user_attachment` — always expires after at most
+`CONVERTED_DOCUMENTS_MAX_AGE_DAYS` (7 days, or `output_retention_days` when
+shorter), even when `output_retention_days` is 0 or during the 7-day grace
+period (and is omitted from grace-period dry-run notices so those notices count
+only the four kinds scheduled for deletion after the grace week); uploaded
+blobs' caches are also evicted immediately on blob deletion
+(`team_services.blobs`, `custom_tools.user_attachment_tools`,
+`old_file_cleanup.remove_converted_document_cache`). A tool result's age is the
 UTC time its folder name starts with, else its manifest's `created_at`, else
 its last change; a conversation artifact's is its record's `created_at`. In
 `research/`, which people also use for their own folders, only folders named
@@ -6664,7 +6674,30 @@ it are followed) and must lie inside an upload folder; the file is then opened
 from that folder one path component at a time without following links, so a
 link put in its place after the check is refused (`custom_tools.task_uploads`,
 `ua_kernel.safe_open`). A turn's direct image input reads its images the
-same way. A file that cannot be opened says why: `unknown_attachment_id`
+same way. `inspect_user_attachment` supports paged reading via `start_char`
+(`custom_tools.document_reading`, validated identically in
+`custom_agents.call_access_checks` via `access_control.call_arg_rules.common.validate_start_char`
+so invalid offsets never spend a one-time folder grant): text files return
+exact consecutive character slices in `lines` plus `last_line_has_newline`,
+totals (`total_chars`, `total_lines`, `returned_chars`, `start_char`,
+`end_char`, `next_start_char`, `past_end`), and a bounded heading `outline` on
+the first part of long truncated documents. Office, OpenDocument, RTF, EPUB,
+and PDF files are converted on demand to Markdown by running the bundled
+`anydoc` executable strictly inside `custom_tools.code_sandbox`
+(`custom_tools.document_conversion`): no network, seccomp socket blocking,
+private single-file read-only input and output folders, wall-clock timeout,
+`RLIMIT_FSIZE`, `RLIMIT_AS`, `RLIMIT_CORE=0`, bounded concurrency, and
+`ToolStop` cancellation, with no unsandboxed fallback and no OCR (image-only
+PDFs report `pdf_no_extractable_text`, and PDF parts note that page numbers
+are not included). Conversion uses the tool's existing `fn:local_context`
+read access rather than shell/Python grants; in OpenShell mode conversion
+still runs only in the host Landlock+seccomp sandbox and returns
+`sandbox_unavailable` when the host lacks it. Converted Markdown is cached in
+instance-private `state/converted_documents/<content_sha256>/<version_hash>.md`
+keyed by the SHA-256 of the actual bytes read and the SHA-256 of the resolved
+`anydoc` binary plus staging extension; every read re-checks per-task
+attachment scope and upload liveness, and deletes the cache entry immediately
+if the original upload is missing or deleted mid-conversion. A file that cannot be opened says why: `unknown_attachment_id`
 (with the files the task may use), `upload_unavailable` (deleted, or this
 host cannot read it: any error checking it other than "not found", such as
 no permission, a link loop or a file where the session folder should be,

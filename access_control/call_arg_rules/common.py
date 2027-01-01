@@ -40,7 +40,16 @@ def parse_json_string_list(value: Any, *, field_name: str = "paths_json") -> tup
     return tuple(parsed)
 
 
+def validate_start_char(value: Any) -> int:
+    """Validate a 0-based character offset; rejects booleans, non-ints, and negatives."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("start_char must be a non-negative integer.")
+    return value
+
+
 __all__ = [
     "parse_bool_arg",
     "parse_json_string_list",
+    "validate_start_char",
 ]
