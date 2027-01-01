@@ -2703,13 +2703,18 @@ within one task turn. Allowed values are:
 - `off`: disables the guard completely.
 
 You can set `agent.repeated_call_guard` as a team default or override it per
-agent type under `agent_types.<type>.agent`. When comparing results, timing
-values, generated runtime ids, and saved-output paths are ignored only where
-Universal Agents marks them (as a known JSON key or a known label at the start
-of a line); unlabelled free text and any text after a labelled value are
-compared as they are. Because free text is never guessed at, a repeat may be
-missed when a tool prints a changing path, timing value, or generated id in
-plain text.
+agent type under `agent_types.<type>.agent`. Results are compared as they are,
+except for the call's own tool-use id, Universal Agents' own warning notices,
+and fixed per-call fields written by Universal Agents itself: in plain text,
+only the `shell` tool's own `Duration Seconds:` header line is ignored (never
+command output or other tools' text); in JSON, only fixed top-level artifact
+paths, generated artifact ids, and generated request or notification ids
+written by built-in Universal Agents tools are ignored. Results from MCP
+servers, external web APIs, and broker tools have no field exceptions, so
+changing data fields such as `latency_ms`, `duration`, `request_id`, or
+`artifact_id` always count as a different result. Because values are never
+ignored by name alone, a repeat may be missed when an external tool or
+unformatted plain text includes a changing timestamp, id, or path.
 
 `agent.max_wait_minutes_without_approval` (default `20`) and
 `agent.max_wait_minutes_with_approval` (default `1440`, hard ceiling `1440` =

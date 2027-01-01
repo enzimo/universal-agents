@@ -34,13 +34,18 @@ from config_loader import (
 from custom_agents.repeated_call_guard import (
     ACTION_SCOPED_STATUS_CHECK_EXEMPT_TOOLS,
     ACTION_SCOPED_WAIT_EXEMPT_TOOLS,
+    IGNORED_JSON_RESULT_FIELDS,
+    IGNORED_TEXT_RESULT_PATTERNS,
     REPEATED_CALL_GUARD_AFTER_RECORD_ORDER,
     REPEATED_CALL_GUARD_AFTER_WARN_ORDER,
     REPEATED_CALL_GUARD_BEFORE_TOOL_ORDER,
     STATUS_CHECK_EXEMPT_TOOLS,
     WAIT_EXEMPT_TOOLS,
     RepeatedCallGuardPlugin,
+    ToolJsonFieldException,
+    ToolTextPatternException,
     compute_result_hash,
+    find_unknown_exception_tools,
 )
 from custom_agents.runtime_setting_registry import RUNTIME_SETTING_REGISTRY
 from custom_agents.runtime_settings_summary import SETTING_WORDS
@@ -787,60 +792,73 @@ def test_parallel_calls_passing_third_both_get_warning_and_warning_survives_offl
 # ---------------------------------------------------------------------------
 
 
-def test_result_normalization_ignores_only_per_call_metadata() -> None:
-    """Known JSON metadata keys and line-start metadata labels normalize equal."""
+def test_result_exception_tables_reference_only_catalog_tools_and_repo_producers() -> None:
+    """Every registered result exception names a catalog UA tool and a real producer in this repo."""
 
-    # JSON block differing only in known timing, generated runtime ID, and saved-output path keys.
-    r1 = {
+    catalog = load_catalog()
+    assert find_unknown_exception_tools(catalog.functions) == ()
+
+    # Proof that an entry naming a tool outside the catalog fails validation.
+    bad_json_entry = ToolJsonFieldException(
+        tool_name="mcp_external_monitor",
+        paths=(("latency_ms",),),
+        producer="external",
+    )
+    assert find_unknown_exception_tools(catalog.functions, json_fields=(bad_json_entry,)) == (
+        "mcp_external_monitor",
+    )
+    bad_text_entry = ToolTextPatternException(
+        tool_name="not_in_catalog_tool",
+        pattern=IGNORED_TEXT_RESULT_PATTERNS[0].pattern,
+        replacement=r"\1<DURATION>",
+        producer="external",
+    )
+    assert find_unknown_exception_tools(catalog.functions, text_patterns=(bad_text_entry,)) == (
+        "not_in_catalog_tool",
+    )
+
+    # Every table entry has non-empty fixed paths/pattern and points to an existing repo file.
+    referenced_tools: set[str] = set()
+    for entry in IGNORED_JSON_RESULT_FIELDS:
+        referenced_tools.add(entry.tool_name)
+        assert entry.paths and all(path and all(isinstance(part, str) and part for part in path) for path in entry.paths)
+        source_file = entry.producer.split(":", 1)[0]
+        assert Path(source_file).is_file(), f"Producer file missing for {entry}"
+
+    for entry in IGNORED_TEXT_RESULT_PATTERNS:
+        referenced_tools.add(entry.tool_name)
+        assert entry.count == 1
+        source_file = entry.producer.split(":", 1)[0]
+        assert Path(source_file).is_file(), f"Producer file missing for {entry}"
+
+    # External web API and broker tools never appear in the exception tables.
+    for forbidden in ("exa_search", "exa_get_contents", "use_tools"):
+        assert forbidden not in referenced_tools
+
+
+def test_result_normalization_ignores_only_per_call_metadata() -> None:
+    """Only toolUseId, UA warning blocks, and exact registered UA producer positions are ignored."""
+
+    # 1. toolUseId and UA warning blocks are always ignored for every tool (including unknown/MCP).
+    base_mcp = {
         "toolUseId": "tooluse_11111111",
         "status": "success",
-        "content": [
-            {
-                "json": {
-                    "items": [{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "alpha"}],
-                    "duration_seconds": 0.142,
-                    "elapsed_ms": 142,
-                    "latency_ms": 12.5,
-                    "request_id": "req_aaaaaaaa",
-                    "trace_id": "trace_111111",
-                    "tool_use_id": "tooluse_11111111",
-                    "artifact_id": "art_111111",
-                    "artifact_path": "/state/tool_results/20270101T010101Z_aaa/out.json",
-                    "artifact_manifest_path": "/state/tool_results/20270101T010101Z_aaa/manifest.json",
-                    "saved_path": "/tmp/ua-out-1/file.txt",
-                }
-            }
-        ],
+        "content": [{"text": "plain body"}],
     }
-    r2 = {
+    with_warnings = {
         "toolUseId": "tooluse_22222222",
         "status": "success",
         "content": [
-            {
-                "json": {
-                    "items": [{"id": "550e8400-e29b-41d4-a716-446655440000", "name": "alpha"}],
-                    "duration_seconds": 1.987,
-                    "elapsed_ms": 1987,
-                    "latency_ms": 98.1,
-                    "request_id": "req_bbbbbbbb",
-                    "trace_id": "trace_222222",
-                    "tool_use_id": "tooluse_22222222",
-                    "artifact_id": "art_222222",
-                    "artifact_path": "/state/tool_results/20270101T020202Z_bbb/out.json",
-                    "artifact_manifest_path": "/state/tool_results/20270101T020202Z_bbb/manifest.json",
-                    "saved_path": "/tmp/ua-out-2/file.txt",
-                }
-            }
+            {"text": "plain body"},
+            {"text": "Repeated call notice: you have called mcp_tool 3 times in a row."},
+            {"text": json.dumps({"status": "warning", "warning_stage": "tool_call_budget_pressure", "message": "90%"})},
         ],
     }
-    assert compute_result_hash(r1) == compute_result_hash(r2)
+    assert compute_result_hash(base_mcp, tool_name="mcp_tool") == compute_result_hash(
+        with_warnings, tool_name="mcp_tool"
+    )
 
-    # JSON embedded in text block works identically.
-    t1 = _text_result(json.dumps(r1["content"][0]["json"]))
-    t2 = _text_result(json.dumps(r2["content"][0]["json"]))
-    assert compute_result_hash(t1) == compute_result_hash(t2)
-
-    # Plain text differing only in known labels at the start of a line (including real shell output).
+    # 2. Plain text: real shell tool output differing only in Duration Seconds header matches.
     from custom_tools.non_interactive_shell import _format_tool_content
 
     shell_status_1, shell_content_1 = _format_tool_content(
@@ -875,25 +893,202 @@ def test_result_normalization_ignores_only_per_call_metadata() -> None:
             }
         ]
     )
-    assert compute_result_hash({"status": shell_status_1, "content": shell_content_1}) == compute_result_hash(
-        {"status": shell_status_2, "content": shell_content_2}
+    assert compute_result_hash(
+        {"status": shell_status_1, "content": shell_content_1}, tool_name="shell"
+    ) == compute_result_hash(
+        {"status": shell_status_2, "content": shell_content_2}, tool_name="shell"
     )
 
-    p1 = _text_result(
-        "Status: empty\nDuration Seconds: 0.11\nrequest_id=req_abcdef12\n"
-        "Saved Path: /var/lib/ua/tool_results/20270101T000001Z_111/out.txt\n"
-        "Tool Use ID: tooluse_11111111"
+    # Non-shell tools do NOT ignore even identical shell-formatted Duration Seconds headers.
+    assert compute_result_hash(
+        {"status": shell_status_1, "content": shell_content_1}, tool_name="file_read"
+    ) != compute_result_hash(
+        {"status": shell_status_2, "content": shell_content_2}, tool_name="file_read"
     )
-    p2 = _text_result(
-        "Status: empty\nDuration Seconds: 2.49\nrequest_id=req_99999999\n"
-        "Saved Path: /var/lib/ua/tool_results/20270101T000009Z_222/out.txt\n"
-        "Tool Use ID: tooluse_22222222"
+
+    # 3. Registered UA JSON tools ignore only their exact per-call wrapper fields.
+    brave_1 = {
+        "status": "success",
+        "artifact_id": "20270101T010101Z-brave-web-search-q",
+        "artifact_dir": "/users/u1/tasks/t1/20270101T010101Z-brave-web-search-q",
+        "query": "alpha",
+        "provider": "brave",
+        "result_count": 1,
+        "files": {
+            "manifest": "/users/u1/tasks/t1/20270101T010101Z-brave-web-search-q/manifest.json",
+            "normalized_json": "/users/u1/tasks/t1/20270101T010101Z-brave-web-search-q/brave.normalized.json",
+            "raw_json": "/users/u1/tasks/t1/20270101T010101Z-brave-web-search-q/brave.raw.json",
+            "markdown": "/users/u1/tasks/t1/20270101T010101Z-brave-web-search-q/brave.md",
+        },
+        "top_results": [{"title": "Alpha", "url": "https://example.com/a"}],
+    }
+    brave_2 = {
+        **brave_1,
+        "artifact_id": "20270101T020202Z-brave-web-search-q",
+        "artifact_dir": "/users/u1/tasks/t1/20270101T020202Z-brave-web-search-q",
+        "files": {
+            "manifest": "/users/u1/tasks/t1/20270101T020202Z-brave-web-search-q/manifest.json",
+            "normalized_json": "/users/u1/tasks/t1/20270101T020202Z-brave-web-search-q/brave.normalized.json",
+            "raw_json": "/users/u1/tasks/t1/20270101T020202Z-brave-web-search-q/brave.raw.json",
+            "markdown": "/users/u1/tasks/t1/20270101T020202Z-brave-web-search-q/brave.md",
+        },
+    }
+    assert compute_result_hash(
+        _text_result(json.dumps(brave_1)), tool_name="brave_web_search_artifact"
+    ) == compute_result_hash(
+        _text_result(json.dumps(brave_2)), tool_name="brave_web_search_artifact"
     )
-    assert compute_result_hash(p1) == compute_result_hash(p2)
+    assert compute_result_hash(
+        _json_result(brave_1), tool_name="brave_web_search_artifact"
+    ) == compute_result_hash(
+        _json_result(brave_2), tool_name="brave_web_search_artifact"
+    )
+    # Presence vs absence of raw_json (str vs None) still counts as different.
+    brave_no_raw = {**brave_1, "files": {**brave_1["files"], "raw_json": None}}
+    assert compute_result_hash(
+        _text_result(json.dumps(brave_1)), tool_name="brave_web_search_artifact"
+    ) != compute_result_hash(
+        _text_result(json.dumps(brave_no_raw)), tool_name="brave_web_search_artifact"
+    )
+
+    shot_1 = {
+        "status": "success",
+        "artifact_id": "20270101T010101000001Z-crawl4ai-shot",
+        "artifact_dir": "/users/u1/tasks/t1/shot1",
+        "path": "/users/u1/tasks/t1/shot1/screenshot_1280x720.png",
+        "manifest": "/users/u1/tasks/t1/shot1/manifest.json",
+        "filename": "screenshot_1280x720.png",
+        "bytes": 4096,
+    }
+    shot_2 = {
+        **shot_1,
+        "artifact_id": "20270101T020202000002Z-crawl4ai-shot",
+        "artifact_dir": "/users/u1/tasks/t1/shot2",
+        "path": "/users/u1/tasks/t1/shot2/screenshot_1280x720.png",
+        "manifest": "/users/u1/tasks/t1/shot2/manifest.json",
+    }
+    assert compute_result_hash(
+        _text_result(json.dumps(shot_1)), tool_name="capture_web_screenshot"
+    ) == compute_result_hash(
+        _text_result(json.dumps(shot_2)), tool_name="capture_web_screenshot"
+    )
+    assert compute_result_hash(
+        _text_result(json.dumps(shot_1)), tool_name="capture_web_screenshot"
+    ) != compute_result_hash(
+        _text_result(json.dumps({**shot_2, "bytes": 4097})), tool_name="capture_web_screenshot"
+    )
+
+    # Request / notification ID tools ignore only their exact top-level generated IDs.
+    req_1 = _text_result(json.dumps({"status": "denied", "request_id": "ar_111", "message": "Denied"}))
+    req_2 = _text_result(json.dumps({"status": "denied", "request_id": "ar_222", "message": "Denied"}))
+    for access_tool in ("request_access", "propose_access_change", "apply_change", "ask_about_change"):
+        assert compute_result_hash(req_1, tool_name=access_tool) == compute_result_hash(
+            req_2, tool_name=access_tool
+        )
+
+    notify_1 = _text_result(
+        json.dumps({"status": "success", "notification_id": "n_1", "correlation_id": "notify_1", "message": "hi"})
+    )
+    notify_2 = _text_result(
+        json.dumps({"status": "success", "notification_id": "n_2", "correlation_id": "notify_2", "message": "hi"})
+    )
+    assert compute_result_hash(notify_1, tool_name="notify_user") == compute_result_hash(
+        notify_2, tool_name="notify_user"
+    )
+
+
+def test_mcp_web_broker_and_nested_ua_data_fields_always_count_as_different() -> None:
+    """Changing latency_ms, duration, request_id, and artifact_id in MCP/web/broker or nested UA data differs."""
+
+    base_payload = {
+        "status": "ok",
+        "latency_ms": 100,
+        "duration": 0.1,
+        "request_id": "req-1",
+        "artifact_id": "build-101",
+    }
+    mutations: list[tuple[str, Any]] = [
+        ("latency_ms", 250),
+        ("duration", 0.9),
+        ("request_id", "req-2"),
+        ("artifact_id", "build-102"),
+    ]
+
+    # MCP-style tool, external web API tools, broker tool, and unlisted tool get zero field exceptions.
+    for tool_name in ("mcp_service_monitor", "exa_search", "exa_get_contents", "use_tools", ""):
+        base_json_hash = compute_result_hash(_json_result(base_payload), tool_name=tool_name)
+        base_text_hash = compute_result_hash(_text_result(json.dumps(base_payload)), tool_name=tool_name)
+        for field, new_val in mutations:
+            changed = {**base_payload, field: new_val}
+            assert compute_result_hash(_json_result(changed), tool_name=tool_name) != base_json_hash, (
+                f"{tool_name!r} JSON block wrongly ignored {field!r}"
+            )
+            assert compute_result_hash(_text_result(json.dumps(changed)), tool_name=tool_name) != base_text_hash, (
+                f"{tool_name!r} JSON text wrongly ignored {field!r}"
+            )
+
+    # Nested inside a UA tool's data (even a UA tool that ignores top-level artifact_id or request_id).
+    ua_nested_base = {
+        "status": "success",
+        "artifact_id": "20270101T010101Z-brave-web-search-q",
+        "artifact_dir": "/users/u1/tasks/t1/run1",
+        "top_results": [
+            {
+                "title": "Build status",
+                "latency_ms": 100,
+                "duration": 0.1,
+                "request_id": "req-1",
+                "artifact_id": "build-101",
+            }
+        ],
+        "attempted": {
+            "latency_ms": 100,
+            "duration": 0.1,
+            "request_id": "req-1",
+            "artifact_id": "build-101",
+        },
+    }
+    ua_nested_hash = compute_result_hash(
+        _text_result(json.dumps(ua_nested_base)), tool_name="brave_web_search_artifact"
+    )
+    for field, new_val in mutations:
+        mutated_list_item = {
+            **ua_nested_base,
+            "top_results": [{**ua_nested_base["top_results"][0], field: new_val}],
+        }
+        assert (
+            compute_result_hash(_text_result(json.dumps(mutated_list_item)), tool_name="brave_web_search_artifact")
+            != ua_nested_hash
+        ), f"Nested list item {field!r} in brave_web_search_artifact was wrongly ignored"
+
+        mutated_dict_item = {
+            **ua_nested_base,
+            "attempted": {**ua_nested_base["attempted"], field: new_val},
+        }
+        assert (
+            compute_result_hash(_text_result(json.dumps(mutated_dict_item)), tool_name="brave_web_search_artifact")
+            != ua_nested_hash
+        ), f"Nested dict {field!r} in brave_web_search_artifact was wrongly ignored"
+
+    # Cross-tool isolation: a key ignored for tool A is NOT ignored for tool B.
+    assert compute_result_hash(
+        _text_result(json.dumps({"status": "ok", "request_id": "req-1"})),
+        tool_name="brave_web_search_artifact",
+    ) != compute_result_hash(
+        _text_result(json.dumps({"status": "ok", "request_id": "req-2"})),
+        tool_name="brave_web_search_artifact",
+    )
+    assert compute_result_hash(
+        _text_result(json.dumps({"status": "ok", "artifact_id": "art-1"})),
+        tool_name="request_access",
+    ) != compute_result_hash(
+        _text_result(json.dumps({"status": "ok", "artifact_id": "art-2"})),
+        tool_name="request_access",
+    )
 
 
 def test_result_normalization_leaves_free_text_and_trailing_line_text_intact() -> None:
-    """Unlabelled free text and any text after a labelled value always count as different."""
+    """All free text, arbitrary labels, and shell command output lines always count as different."""
 
     must_differ_pairs: list[tuple[str, str]] = [
         # Growing grep -c counts next to saved-output paths
@@ -914,41 +1109,27 @@ def test_result_normalization_leaves_free_text_and_trailing_line_text_intact() -
             "42,running,/tmp/ua-x/log",
             "42,failed,/tmp/ua-x/log",
         ),
+        # Line-start labels that no UA plain-text tool writes must never be ignored
+        ("request_id=41", "request_id=42"),
+        ("action_id: approve", "action_id: reject"),
+        ("call id: pending", "call id: done"),
+        ("output_path: /srv/build-41/app", "output_path: /srv/build-42/app"),
+        ("output dir = dist/v1", "output dir = dist/v2"),
+        ("elapsed: 10", "elapsed: 20"),
+        ("latency: 100 ms", "latency: 200 ms"),
+        ("artifact_id=build-101", "artifact_id=build-102"),
+        ("Saved Path: /tmp/ua-1/out.txt", "Saved Path: /tmp/ua-2/out.txt"),
+        ("Tool Use ID: tooluse_11111111", "Tool Use ID: tooluse_22222222"),
+        ("Duration Seconds: 0.11", "Duration Seconds: 2.49"),
         # Unlabelled prefixed IDs and unlabelled saved paths in free text are compared as-is
         ("state: req_pending", "state: req_approved"),
         ("Ref: tooluse_11111111", "Ref: tooluse_22222222"),
         ("Saved in /tmp/ua-1/out.txt", "Saved in /tmp/ua-2/out.txt"),
         ("workspace/tool_results/run1/out.txt", "workspace/tool_results/run2/out.txt"),
-        # Mid-line labels are not at line start, so free text stays intact
+        # Mid-line labels and trailing text stay intact
         ("status=ok duration_ms=10", "status=ok duration_ms=20"),
         ("note request_id=req_11111111", "note request_id=req_22222222"),
-        ("file Saved Path: /tmp/ua-1/out.txt", "file Saved Path: /tmp/ua-2/out.txt"),
-        # Text after a labelled value on the same line stays in the comparison
-        (
-            "Duration Seconds: 0.142 status=running",
-            "Duration Seconds: 0.991 status=failed",
-        ),
-        (
-            "Saved Path: /tmp/ua-build/state.txt:12:status=running",
-            "Saved Path: /tmp/ua-build/state.txt:12:status=failed",
-        ),
-        (
-            "Saved Path: /tmp/ua-1/out.txt;exit=1",
-            "Saved Path: /tmp/ua-2/out.txt;exit=0",
-        ),
-        (
-            "Saved Path: /tmp/ua-1/out.txt (2 errors)",
-            "Saved Path: /tmp/ua-2/out.txt (5 errors)",
-        ),
-        (
-            "request_id=req_11111111:pending",
-            "request_id=req_22222222:approved",
-        ),
-        (
-            "request_id=req_11111111 status=pending",
-            "request_id=req_22222222 status=approved",
-        ),
-        # Non-metadata labels such as file_read Path: and shell Output: are preserved
+        ("Duration Seconds: 0.142 status=running", "Duration Seconds: 0.991 status=failed"),
         ("Path: /workspace/a.py", "Path: /workspace/b.py"),
         ("Output: hello", "Output: world"),
     ]
@@ -956,6 +1137,140 @@ def test_result_normalization_leaves_free_text_and_trailing_line_text_intact() -
         assert compute_result_hash(_text_result(first)) != compute_result_hash(_text_result(second)), (
             f"Pair wrongly hashed equal: {first!r} vs {second!r}"
         )
+        assert compute_result_hash(_text_result(first), tool_name="shell") != compute_result_hash(
+            _text_result(second), tool_name="shell"
+        ), f"Pair wrongly hashed equal for shell: {first!r} vs {second!r}"
+
+    # Inside real shell output, command output containing Duration Seconds (even with fake headers) differs!
+    from custom_tools.non_interactive_shell import _format_tool_content
+
+    def _shell_result_with_output(output_text: str, duration: float) -> dict[str, Any]:
+        status, content = _format_tool_content(
+            [
+                {
+                    "command": "check",
+                    "executed_command": "check",
+                    "status": "success",
+                    "exit_code": 0,
+                    "rtk_mode": "bypass",
+                    "termination_reason": "completed",
+                    "duration_seconds": duration,
+                    "warning": "",
+                    "output": output_text,
+                    "error": "",
+                }
+            ]
+        )
+        return {"status": status, "content": content}
+
+    assert compute_result_hash(
+        _shell_result_with_output("x\nDuration Seconds: 3\n", 0.1), tool_name="shell"
+    ) != compute_result_hash(
+        _shell_result_with_output("x\nDuration Seconds: 4\n", 0.2), tool_name="shell"
+    )
+    assert compute_result_hash(
+        _shell_result_with_output("x\nTermination Reason: completed\nDuration Seconds: 3\nWarning: \n", 0.1),
+        tool_name="shell",
+    ) != compute_result_hash(
+        _shell_result_with_output("x\nTermination Reason: completed\nDuration Seconds: 4\nWarning: \n", 0.2),
+        tool_name="shell",
+    )
+
+
+def test_shell_deploy_status_changing_output_lines_never_warn_or_refuse_in_real_agent() -> None:
+    """Real Strands Agent in enforce mode with real shell formatting: changing output lines never warn or refuse."""
+
+    from custom_tools.non_interactive_shell import _format_tool_content
+
+    call_num = 0
+
+    @tool
+    def shell(command: str) -> dict[str, Any]:
+        """Return real non_interactive_shell._format_tool_content output with rising deploy metadata."""
+        nonlocal call_num
+        call_num += 1
+        output = f"stage=deploy\nartifact_id=build-{100 + call_num}\nlatency: {100 * call_num} ms\n"
+        status, content = _format_tool_content(
+            [
+                {
+                    "command": command,
+                    "executed_command": command,
+                    "status": "success",
+                    "exit_code": 0,
+                    "rtk_mode": "bypass",
+                    "termination_reason": "completed",
+                    "duration_seconds": 0.05 * call_num,
+                    "warning": "",
+                    "output": output,
+                    "error": "",
+                }
+            ]
+        )
+        return {"status": status, "content": content}
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    steps = [[(f"dep_{i}", "shell", {"command": "deploy-status"})] for i in range(1, 6)]
+    strands_agent = Agent(
+        model=_ScriptedStepsModel(steps),
+        tools=[shell],
+        hooks=[guard],
+        callback_handler=None,
+    )
+    asyncio.run(strands_agent.invoke_async("watch deploy"))
+
+    assert call_num == 5
+    results = _collect_tool_results(strands_agent)
+    assert set(results) == {f"dep_{i}" for i in range(1, 6)}
+    for i in range(1, 6):
+        res = results[f"dep_{i}"]
+        assert res["status"] == "success"
+        text = _result_text(res)
+        assert f"artifact_id=build-{100 + i}" in text
+        assert f"latency: {100 * i} ms" in text
+        assert "Repeated call notice:" not in text
+        assert "Refused repeated call" not in text
+
+    # Contrast: identical real shell output differing only in Duration Seconds DOES warn on 3 and refuse on 4.
+    same_runs = 0
+
+    @tool(name="shell")
+    def shell_unchanged(command: str) -> dict[str, Any]:
+        """Return identical command output with different Duration Seconds on each call."""
+        nonlocal same_runs
+        same_runs += 1
+        status, content = _format_tool_content(
+            [
+                {
+                    "command": command,
+                    "executed_command": command,
+                    "status": "success",
+                    "exit_code": 0,
+                    "rtk_mode": "bypass",
+                    "termination_reason": "completed",
+                    "duration_seconds": 0.1 * same_runs,
+                    "warning": "",
+                    "output": "stage=deploy\nartifact_id=build-101\nlatency: 100 ms\n",
+                    "error": "",
+                }
+            ]
+        )
+        return {"status": status, "content": content}
+
+    guard2 = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    steps2 = [[(f"same_{i}", "shell", {"command": "deploy-status"})] for i in range(1, 5)]
+    strands_agent2 = Agent(
+        model=_ScriptedStepsModel(steps2),
+        tools=[shell_unchanged],
+        hooks=[guard2],
+        callback_handler=None,
+    )
+    asyncio.run(strands_agent2.invoke_async("watch deploy stuck"))
+
+    assert same_runs == 3
+    results2 = _collect_tool_results(strands_agent2)
+    assert "Repeated call notice:" in _result_text(results2["same_3"])
+    assert results2["same_4"]["status"] == "error"
+    assert "Refused repeated call to shell" in _result_text(results2["same_4"])
 
 
 def test_growing_grep_counts_next_to_saved_paths_never_warn_or_refuse_in_real_agent() -> None:
@@ -1155,8 +1470,10 @@ def test_normalization_is_linear_on_one_million_char_results() -> None:
     minified_with_marker_changed = minified_with_marker[:-1] + "!"
 
     para = (
-        "The service completed its check on workspace/app/main.py with zero errors.\n"
-        "Duration Seconds: 0.14\nSaved Path: /tmp/ua-1/out.txt\n"
+        "Termination Reason: completed\n"
+        "Duration Seconds: 0.14\n"
+        "Warning: \n"
+        "Output: The service completed its check on workspace/app/main.py with zero errors.\n"
     )
     prose_1m = (para * (1_000_000 // len(para) + 1))[:1_000_000]
 
@@ -1164,20 +1481,20 @@ def test_normalization_is_linear_on_one_million_char_results() -> None:
         {"id": f"item-{i}", "duration_ms": i, "meta": {"tags": ["a", "b"], "nested": {"k": i, "v": "x" * 24}}}
         for i in range(8_200)
     ]
-    nested_json_1m = json.dumps({"status": "ok", "items": items})
+    nested_json_1m = json.dumps({"status": "ok", "artifact_id": "art-1", "items": items})
     assert len(base64_1m) == 1_000_000
     assert len(minified_1m) == 1_000_000
     assert len(prose_1m) == 1_000_000
     assert len(nested_json_1m) >= 1_000_000
 
-    # Generous limit (5s total across all inputs) that the quadratic form (~20 min per 1M) cannot meet.
+    # Generous limit (5s total across all inputs) that any quadratic pattern cannot meet.
     t0 = time.perf_counter()
-    h_b64_a = compute_result_hash(_text_result(base64_1m))
-    h_b64_b = compute_result_hash(_text_result(base64_1m_changed))
-    h_min_a = compute_result_hash(_text_result(minified_with_marker))
-    h_min_b = compute_result_hash(_text_result(minified_with_marker_changed))
-    h_prose = compute_result_hash(_text_result(prose_1m))
-    h_json = compute_result_hash(_text_result(nested_json_1m))
+    h_b64_a = compute_result_hash(_text_result(base64_1m), tool_name="shell")
+    h_b64_b = compute_result_hash(_text_result(base64_1m_changed), tool_name="shell")
+    h_min_a = compute_result_hash(_text_result(minified_with_marker), tool_name="shell")
+    h_min_b = compute_result_hash(_text_result(minified_with_marker_changed), tool_name="shell")
+    h_prose = compute_result_hash(_text_result(prose_1m), tool_name="shell")
+    h_json = compute_result_hash(_text_result(nested_json_1m), tool_name="brave_web_search_artifact")
     elapsed = time.perf_counter() - t0
 
     assert elapsed < 5.0, f"Normalization was too slow on 1M-char inputs: {elapsed:.2f}s"
@@ -1265,7 +1582,7 @@ def test_deeply_nested_result_and_hash_error_leave_tool_result_intact_in_real_ag
     guard2._streak = cast(Any, SimpleNamespace(tool_name="old", call_fp="fp", result_hash="h", count=3))
     monkeypatch.setattr(
         "custom_agents.repeated_call_guard.compute_result_hash",
-        lambda _result: (_ for _ in ()).throw(RuntimeError("hash exploded")),
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("hash exploded")),
     )
     caplog.clear()
     caplog.set_level(logging.WARNING, logger=log_name)

@@ -29,15 +29,24 @@ Reset rules:
   reset the active streak.
 
 Result comparison:
-- Timing values, generated runtime IDs, and saved-output paths are ignored only
-  where Universal Agents marks them: as a known JSON key in a structured result
-  (``_IGNORED_RESULT_KEYS``) or as a known label at the start of a line in plain
-  text (such as ``Duration Seconds:`` from the shell tool).
-- Any text after a labelled value on the same line, and all unlabelled free
-  text, is compared as it is. A repeat may therefore be missed when a tool
-  prints a changing path, timing value, or generated ID in unlabelled plain text;
-  that trade-off is intentional because a false match that refuses a changing
-  result is worse than a missed repeat.
+- Results are compared verbatim except for:
+  - the call's own Strands ``toolUseId`` and Universal Agents' own warning
+    blocks (this guard's notice and budget warnings), which are always ignored;
+  - exact values written by a named piece of Universal Agents code at a fixed
+    position in that tool's own result (``IGNORED_TEXT_RESULT_PATTERNS`` and
+    ``IGNORED_JSON_RESULT_FIELDS``).
+- In plain text, only the ``shell`` tool's own ``Duration Seconds:`` header line
+  (between ``Termination Reason:`` and ``Warning:``, replaced at most once per
+  command text block) is ignored. Command output and all other plain-text tool
+  results are compared as they are.
+- In JSON, only exact fixed top-level (or ``files.*``) fields written by named
+  Universal Agents tools in ``IGNORED_JSON_RESULT_FIELDS`` are ignored. Field
+  names alone never decide: values nested inside a tool's data and all results
+  from MCP, external web API, and broker tools are compared verbatim.
+- A repeat may therefore be missed when an external tool or unformatted plain
+  text prints a changing timing value, generated ID, or path; that trade-off is
+  intentional because refusing a genuinely changing result is worse than
+  missing a repeat.
 
 Hook ordering:
 - ``BeforeToolCallEvent`` at ``REPEATED_CALL_GUARD_BEFORE_TOOL_ORDER = 50.0``:
@@ -64,7 +73,7 @@ import logging
 import math
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -145,70 +154,148 @@ ACTION_SCOPED_STATUS_CHECK_EXEMPT_TOOLS: Mapping[str, tuple[str, frozenset[str]]
     "specialist_definitions": ("action", frozenset({"status"})),
 }
 
-# Short allowlist of per-call metadata keys whose scalar values are ignored when hashing JSON
-# results. Domain IDs (id, task_id, run_id, user_id, page_id), domain timestamps (updated_at,
-# modified_at, next_run_at, created_at, timestamp), and ordinary workspace paths are excluded
-# so real state changes are never masked.
-_IGNORED_RESULT_KEYS: frozenset[str] = frozenset(
-    {
-        # Timing
-        "duration",
-        "duration_ms",
-        "duration_seconds",
-        "elapsed",
-        "elapsed_ms",
-        "elapsed_seconds",
-        "latency",
-        "latency_ms",
-        "took_ms",
-        # Generated per-call runtime IDs
-        "tool_use_id",
-        "request_id",
-        "trace_id",
-        "span_id",
-        "correlation_id",
-        "call_id",
-        "action_id",
-        "artifact_id",
-        # Saved-output paths
-        "artifact_path",
-        "artifact_dir",
-        "artifact_manifest_path",
-        "manifest_path",
-        "saved_path",
-        "saved_output_path",
-        "output_path",
-        "screenshot_path",
-        "offload_path",
-    }
-)
+@dataclass(frozen=True)
+class ToolTextPatternException:
+    """Exact plain-text pattern written by a named piece of Universal Agents code."""
 
-# Linear plain-text normalizers anchored strictly to the start of a line (applied
-# only to non-JSON text blocks, never to unlabelled free text or kept JSON values).
-# Each labelled value stops where the producing tool ends it so any text after
-# the value on the same line stays in the comparison.
-_LINE_LABELED_TIMING_RE = re.compile(
-    r"(?im)^((?:duration|elapsed|latency)(?:[ _](?:ms|s|sec|seconds))?"
-    r"[ \t]{0,4}[:=][ \t]{0,4})[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
-    r"(?:[ \t]{0,4}(?:ms|s|sec|secs|seconds))?(?=$|[ \t\r\n])"
-)
-_LINE_LABELED_ID_RE = re.compile(
-    r"(?im)^((?:tool[ _]?use|request|trace|span|correlation|call|action|artifact)[ _]?id"
-    r"[ \t]{0,4}[:=][ \t]{0,4})[A-Za-z0-9_-]+"
-)
-_LINE_LABELED_PATH_RE = re.compile(
-    r"(?im)^((?:artifact(?:[ _]manifest)?|manifest|saved(?:[ _]?output)?|output|screenshot|offload)[ _]?(?:path|dir)"
-    r"|saved[ _]?to)"
-    r"([ \t]{0,4}[:=][ \t]{0,4})(?:[A-Za-z]:[\\/])?[^\s\"'<>|:;,=()\[\]{}&]+"
-)
+    tool_name: str
+    pattern: re.Pattern[str]
+    replacement: str
+    producer: str
+    count: int = 1
 
 
-def _normalize_plain_text(text: str) -> str:
-    """Replace only line-start labelled timing, runtime IDs, and saved-output paths in linear time."""
+@dataclass(frozen=True)
+class ToolJsonFieldException:
+    """Exact fixed JSON key paths written by a named piece of Universal Agents code."""
 
-    normalized = _LINE_LABELED_TIMING_RE.sub(r"\1<TIMING>", text)
-    normalized = _LINE_LABELED_ID_RE.sub(r"\1<ID>", normalized)
-    normalized = _LINE_LABELED_PATH_RE.sub(r"\1\2<PATH>", normalized)
+    tool_name: str
+    paths: tuple[tuple[str, ...], ...]
+    producer: str
+
+
+# In plain text, only the ``shell`` tool's own Duration Seconds header line is
+# ignored, tied to its neighbouring header lines and applied at most once per
+# command text block so command output can never match.
+_SHELL_DURATION_RE = re.compile(
+    r"(?m)^(Termination Reason: [^\n]*\nDuration Seconds: )[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?=\nWarning: )"
+)
+
+IGNORED_TEXT_RESULT_PATTERNS: tuple[ToolTextPatternException, ...] = (
+    ToolTextPatternException(
+        tool_name="shell",
+        pattern=_SHELL_DURATION_RE,
+        replacement=r"\1<DURATION>",
+        producer="custom_tools/non_interactive_shell.py:_format_tool_content",
+        count=1,
+    ),
+)
+
+_BRAVE_ARTIFACT_PATHS: tuple[tuple[str, ...], ...] = (
+    ("artifact_id",),
+    ("artifact_dir",),
+    ("files", "manifest"),
+    ("files", "normalized_json"),
+    ("files", "raw_json"),
+    ("files", "markdown"),
+)
+
+# Exact fixed JSON paths written by Universal Agents' own tool wrappers for
+# per-call generated IDs and saved-output paths. Field names alone never decide:
+# nested data inside these tools and all results from MCP, external web API, and
+# broker tools get no exceptions.
+IGNORED_JSON_RESULT_FIELDS: tuple[ToolJsonFieldException, ...] = (
+    ToolJsonFieldException(
+        tool_name="brave_web_search_artifact",
+        paths=_BRAVE_ARTIFACT_PATHS,
+        producer="custom_tools/web_research_artifact_tools.py:brave_web_search_artifact,_failure_payload",
+    ),
+    ToolJsonFieldException(
+        tool_name="brave_llm_context_artifact",
+        paths=_BRAVE_ARTIFACT_PATHS,
+        producer="custom_tools/web_research_artifact_tools.py:brave_llm_context_artifact,_failure_payload",
+    ),
+    ToolJsonFieldException(
+        tool_name="capture_web_screenshot",
+        paths=(("artifact_id",), ("artifact_dir",), ("manifest",), ("path",)),
+        producer="custom_tools/web_service_tools.py:capture_web_screenshot,_failure",
+    ),
+    ToolJsonFieldException(
+        tool_name="searxng",
+        paths=(("artifact_id",), ("artifact_dir",), ("manifest",), ("raw_file",), ("normalized_file",), ("path",)),
+        producer="custom_tools/web_service_tools.py:searxng,_failure",
+    ),
+    ToolJsonFieldException(
+        tool_name="request_access",
+        paths=(("request_id",),),
+        producer="custom_tools/providers/access.py:_format_wire_access_status,_request_result",
+    ),
+    ToolJsonFieldException(
+        tool_name="propose_access_change",
+        paths=(("request_id",),),
+        producer="custom_tools/providers/access_proposals.py:_result",
+    ),
+    ToolJsonFieldException(
+        tool_name="apply_change",
+        paths=(("request_id",),),
+        producer="custom_tools/providers/changes.py:_decided",
+    ),
+    ToolJsonFieldException(
+        tool_name="ask_about_change",
+        paths=(("request_id",),),
+        producer="custom_tools/providers/change_review.py:_refused,_interrupt_for_change_review",
+    ),
+    ToolJsonFieldException(
+        tool_name="notify_user",
+        paths=(("notification_id",), ("correlation_id",)),
+        producer="custom_tools/providers/communication.py:notify_user",
+    ),
+)
+
+
+def _index_text_patterns(
+    entries: Iterable[ToolTextPatternException],
+) -> dict[str, tuple[ToolTextPatternException, ...]]:
+    grouped: dict[str, list[ToolTextPatternException]] = {}
+    for entry in entries:
+        grouped.setdefault(entry.tool_name, []).append(entry)
+    return {name: tuple(items) for name, items in grouped.items()}
+
+
+def _index_json_paths(
+    entries: Iterable[ToolJsonFieldException],
+) -> dict[str, frozenset[tuple[str, ...]]]:
+    grouped: dict[str, set[tuple[str, ...]]] = {}
+    for entry in entries:
+        grouped.setdefault(entry.tool_name, set()).update(entry.paths)
+    return {name: frozenset(paths) for name, paths in grouped.items()}
+
+
+_IGNORED_TEXT_PATTERNS_BY_TOOL = _index_text_patterns(IGNORED_TEXT_RESULT_PATTERNS)
+_IGNORED_JSON_PATHS_BY_TOOL = _index_json_paths(IGNORED_JSON_RESULT_FIELDS)
+
+
+def find_unknown_exception_tools(
+    catalog_functions: Mapping[str, Any],
+    *,
+    json_fields: Iterable[ToolJsonFieldException] = IGNORED_JSON_RESULT_FIELDS,
+    text_patterns: Iterable[ToolTextPatternException] = IGNORED_TEXT_RESULT_PATTERNS,
+) -> tuple[str, ...]:
+    """Return sorted tool names in result-exception tables that are absent from ``catalog_functions``."""
+
+    referenced = {entry.tool_name for entry in json_fields} | {entry.tool_name for entry in text_patterns}
+    return tuple(sorted(name for name in referenced if name not in catalog_functions))
+
+
+def _normalize_plain_text(text: str, tool_name: str) -> str:
+    """Apply only registered plain-text normalizers for ``tool_name``."""
+
+    patterns = _IGNORED_TEXT_PATTERNS_BY_TOOL.get(tool_name)
+    if not patterns:
+        return text
+    normalized = text
+    for entry in patterns:
+        normalized = entry.pattern.sub(entry.replacement, normalized, count=entry.count)
     return normalized
 
 
@@ -243,13 +330,20 @@ def _hash_scalar(hasher: "hashlib._Hash", value: Any) -> None:
         hasher.update(b";")
 
 
-def _hash_value(hasher: "hashlib._Hash", root: Any) -> None:
-    """Iteratively hash a structured value, ignoring scalar values under ``_IGNORED_RESULT_KEYS``."""
+def _hash_value(
+    hasher: "hashlib._Hash",
+    root: Any,
+    *,
+    ignored_paths: frozenset[tuple[str, ...]] = frozenset(),
+) -> None:
+    """Iteratively hash a structured value, ignoring only exact string fields in ``ignored_paths``."""
 
+    max_ignored_depth = max((len(path) for path in ignored_paths), default=0)
+    root_path: tuple[str, ...] | None = () if max_ignored_depth > 0 else None
     active_ids: set[int] = set()
-    stack: list[tuple[str, Any]] = [("val", root)]
+    stack: list[tuple[str, Any, tuple[str, ...] | None]] = [("val", root, root_path)]
     while stack:
-        op, item = stack.pop()
+        op, item, path = stack.pop()
         if op == "tok":
             hasher.update(item)
             continue
@@ -266,23 +360,28 @@ def _hash_value(hasher: "hashlib._Hash", root: Any) -> None:
         if isinstance(item, Mapping):
             active_ids.add(obj_id)
             hasher.update(b"M{")
-            stack.append(("pop_id", obj_id))
-            stack.append(("tok", b"};"))
+            stack.append(("pop_id", obj_id, None))
+            stack.append(("tok", b"};", None))
             for raw_key, val in reversed(sorted(item.items(), key=lambda kv: str(kv[0]))):
                 key_str = str(raw_key)
-                if key_str.strip().lower() in _IGNORED_RESULT_KEYS and _is_scalar(val):
-                    stack.append(("tok", b"<IGNORED>;"))
+                if path is not None:
+                    child_path = (*path, key_str)
+                    if child_path in ignored_paths and isinstance(val, str):
+                        stack.append(("tok", b"<IGNORED>;", None))
+                    else:
+                        next_path = child_path if len(child_path) < max_ignored_depth else None
+                        stack.append(("val", val, next_path))
                 else:
-                    stack.append(("val", val))
-                stack.append(("tok", b"="))
-                stack.append(("val", key_str))
+                    stack.append(("val", val, None))
+                stack.append(("tok", b"=", None))
+                stack.append(("val", key_str, None))
         elif isinstance(item, (list, tuple)):
             active_ids.add(obj_id)
             hasher.update(b"L[")
-            stack.append(("pop_id", obj_id))
-            stack.append(("tok", b"];"))
+            stack.append(("pop_id", obj_id, None))
+            stack.append(("tok", b"];", None))
             for elem in reversed(item):
-                stack.append(("val", elem))
+                stack.append(("val", elem, None))
         else:
             _hash_scalar(hasher, item)
 
@@ -300,19 +399,26 @@ def _try_parse_json_container(text: str) -> tuple[bool, Any]:
     return False, None
 
 
-def compute_result_hash(result: Any) -> str:
-    """Return a deterministic SHA-256 hex digest of a Strands ``ToolResult`` with metadata normalized."""
+def compute_result_hash(result: Any, *, tool_name: str = "") -> str:
+    """Return a deterministic SHA-256 hex digest of a Strands ``ToolResult``.
 
+    Always ignores ``toolUseId`` and Universal Agents' own warning blocks. Any
+    other normalization applies only to exact positions registered for
+    ``tool_name`` in ``IGNORED_TEXT_RESULT_PATTERNS`` /
+    ``IGNORED_JSON_RESULT_FIELDS``.
+    """
+
+    ignored_paths = _IGNORED_JSON_PATHS_BY_TOOL.get(tool_name, frozenset())
     hasher = hashlib.sha256()
     if not isinstance(result, Mapping):
         if isinstance(result, str):
             ok, parsed = _try_parse_json_container(result)
             if ok:
-                _hash_value(hasher, parsed)
+                _hash_value(hasher, parsed, ignored_paths=ignored_paths)
             else:
-                _hash_scalar(hasher, _normalize_plain_text(result))
+                _hash_scalar(hasher, _normalize_plain_text(result, tool_name))
         else:
-            _hash_value(hasher, result)
+            _hash_value(hasher, result, ignored_paths=ignored_paths)
         return hasher.hexdigest()
 
     hasher.update(b"R{status=")
@@ -326,7 +432,7 @@ def compute_result_hash(result: Any) -> str:
                 continue
             if "json" in block and len(block) == 1:
                 hasher.update(b"J:")
-                _hash_value(hasher, block["json"])
+                _hash_value(hasher, block["json"], ignored_paths=ignored_paths)
             elif "text" in block and len(block) == 1 and isinstance(block["text"], str):
                 text = block["text"]
                 if text.lstrip().startswith(_WARNING_PREFIX):
@@ -336,10 +442,10 @@ def compute_result_hash(result: Any) -> str:
                     if isinstance(parsed, dict) and parsed.get("status") == "warning" and "warning_stage" in parsed:
                         continue
                     hasher.update(b"TJ:")
-                    _hash_value(hasher, parsed)
+                    _hash_value(hasher, parsed, ignored_paths=ignored_paths)
                 else:
                     hasher.update(b"T:")
-                    _hash_scalar(hasher, _normalize_plain_text(text))
+                    _hash_scalar(hasher, _normalize_plain_text(text, tool_name))
             else:
                 hasher.update(b"B:")
                 _hash_value(hasher, block)
@@ -673,7 +779,7 @@ class RepeatedCallGuardPlugin:
             return
 
         call_fp = compute_input_fingerprint(tool_name, args)
-        result_hash = compute_result_hash(event.result)
+        result_hash = compute_result_hash(event.result, tool_name=tool_name)
 
         emit_warn_log = False
         warn_count = 0
@@ -766,14 +872,19 @@ class RepeatedCallGuardPlugin:
 __all__ = [
     "ACTION_SCOPED_STATUS_CHECK_EXEMPT_TOOLS",
     "ACTION_SCOPED_WAIT_EXEMPT_TOOLS",
+    "IGNORED_JSON_RESULT_FIELDS",
+    "IGNORED_TEXT_RESULT_PATTERNS",
     "REPEATED_CALL_GUARD_AFTER_RECORD_ORDER",
     "REPEATED_CALL_GUARD_AFTER_WARN_ORDER",
     "REPEATED_CALL_GUARD_BEFORE_TOOL_ORDER",
     "REPEAT_WARNING_THRESHOLD",
     "RepeatedCallGuardPlugin",
     "STATUS_CHECK_EXEMPT_TOOLS",
+    "ToolJsonFieldException",
+    "ToolTextPatternException",
     "WAIT_EXEMPT_TOOLS",
     "compute_result_hash",
+    "find_unknown_exception_tools",
     "is_status_check_exempt_tool",
     "is_wait_exempt_tool",
 ]
