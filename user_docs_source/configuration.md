@@ -2708,7 +2708,8 @@ within one task turn. Allowed values are:
 - `enforce`: appends a plain-language notice to the 3rd identical result and
   refuses the 4th and later identical calls before the tool or access checks
   run, so no one-time access grant is spent. Any changed arguments, changed
-  result, wait call, or successful different call in between resets the count.
+  result, wait call, or a different call that ran (status checks excepted) in
+  between resets the count.
   `wait`, `long_wait`, `shared_work(action="wait")`, the structured turn answer,
   and read-only status checks on running work are never refused. Polling through
   `secure_cli`, `shell`, or MCP tools is not exempt and should use `wait`

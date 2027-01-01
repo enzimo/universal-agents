@@ -2379,11 +2379,14 @@ worker hits its tool-call cap:
   a row appends a warning and the 4th and later are refused in
   `BeforeToolCallEvent` ahead of `AccessDecisionHook` (`+inf`), so a refused
   repeat spends no one-time access grant and does no broker or access work. A
-  changed argument, changed result, wait call, or successful different call in
-  between resets the streak; `wait`, `long_wait`, `shared_work(action="wait")`,
-  the structured turn answer, and read-only status checks on running work are
-  never refused. Per-task state is bounded in memory (LRU of fixed-size
-  digests) and keyed by task id so concurrent tasks stay isolated.
+  changed argument, changed result, wait call, or a different call that ran
+  (status checks excepted) in between resets the streak; `wait`, `long_wait`,
+  `shared_work(action="wait")`, the structured turn answer, and read-only status
+  checks on running work are never refused. Each Strands agent has its own
+  guard, which keeps only the current streak (one fixed-size digest pair and a
+  count). The streak is cleared when the invocation ends, unless it paused for
+  an interrupt. Tasks that run at the same time use separate Strands agents, so
+  their counts stay separate.
 - **Delegated worker tool-limit handover (`custom_agents/worker_limit_handover.py`,
   `custom_agents/runtime_guardrails.py`):** when a delegated worker crosses 90%
   of `agent.max_tool_calls_per_task`, `RuntimeGuardrailsPlugin` appends a brief
