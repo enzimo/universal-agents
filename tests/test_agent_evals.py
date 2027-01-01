@@ -539,7 +539,7 @@ def test_harness_runs_real_built_agent_with_definition_prompt_tools_and_message_
     assert result.tool_calls[0].tool_name == "file_read"
     assert result.tool_calls[0].ok is True
     assert result.repeated_identical_calls == 0
-    # Verify real checked-in CodeWritingAgent prompt and standard UA tools reached the model (C01, C27).
+    # Verify real checked-in CodeWritingAgent prompt and standard UA tools reached the model.
     assert model.captured_system_prompts
     assert len(model.captured_system_prompts[0]) > 1000
     assert {"file_read", "file_write", "call_tool", "run_tool_script"}.issubset(set(model.captured_tool_names[0]))
@@ -549,7 +549,7 @@ def test_harness_attempt_wide_metering_covers_compaction_inspection_rebuilds_and
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C13: compaction, inspect_with_subagent, and rebuilds share the meter and never touch the network."""
+    """Compaction, inspect_with_subagent, and rebuilds share the meter and never touch the network."""
 
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-replay-key-must-not-be-used")
 
@@ -685,9 +685,9 @@ def test_harness_attempt_wide_metering_covers_compaction_inspection_rebuilds_and
 def test_harness_error_recovery_preserves_answer_and_reused_model_counts_once_per_attempt(
     tmp_path: Path,
 ) -> None:
-    """C14 & C18: recoverable model errors still pass; reusing one model never double-counts."""
+    """Recoverable model errors still pass; reusing one model never double-counts."""
 
-    # C14: ModelThrottledException then valid answer -> passes with both calls counted.
+    # ModelThrottledException then valid answer -> passes with both calls counted.
     throttled = run_agent_turn(
         layout=InstanceLayout.at(tmp_path / "recover_throttled"),
         agent_type="CodeWritingAgent",
@@ -708,7 +708,7 @@ def test_harness_error_recovery_preserves_answer_and_reused_model_counts_once_pe
     assert throttled.model_calls == 2
     assert throttled.input_tokens == 400
 
-    # C14: ContextWindowOverflowException after earlier reducible tool results -> UA reduces context and succeeds.
+    # ContextWindowOverflowException after earlier reducible tool results -> UA reduces context and succeeds.
     overflow_layout = InstanceLayout.at(tmp_path / "recover_overflow")
     overflow_layout.ensure_directories()
     (overflow_layout.agents_dir / "big1.txt").write_text(("payload alpha 0123456789\n" * 400), encoding="utf-8")
@@ -744,7 +744,7 @@ def test_harness_error_recovery_preserves_answer_and_reused_model_counts_once_pe
     assert overflow.model_calls == 4
     assert overflow.input_tokens == 950
 
-    # C14: Persistent failure every time still ends as OUTCOME_ERROR.
+    # Persistent failure every time still ends as OUTCOME_ERROR.
     always_fails = run_agent_turn(
         layout=InstanceLayout.at(tmp_path / "always_fails"),
         agent_type="CodeWritingAgent",
@@ -756,7 +756,7 @@ def test_harness_error_recovery_preserves_answer_and_reused_model_counts_once_pe
     assert always_fails.answer_text == ""
     assert always_fails.failure_reasons == ["model_error: ConnectionError"]
 
-    # C18: Three one-call attempts sharing one ScriptedEvalModel and one CallBudget count 1, 1, 1 (total 3).
+    # Three one-call attempts sharing one ScriptedEvalModel and one CallBudget count 1, 1, 1 (total 3).
     shared_model = ScriptedEvalModel(
         steps=[
             ScriptedReply(answer="one"),
@@ -780,7 +780,7 @@ def test_harness_error_recovery_preserves_answer_and_reused_model_counts_once_pe
 
 
 def test_build_live_model_disables_http_retries_in_both_litellm_modes() -> None:
-    """C15: one metered call makes exactly one HTTP request in chat_completions and responses modes."""
+    """One metered call makes exactly one HTTP request in chat_completions and responses modes."""
 
     hits = 0
 
@@ -830,7 +830,7 @@ def test_build_live_model_disables_http_retries_in_both_litellm_modes() -> None:
 def test_live_spec_passes_provider_mode_context_window_and_compatible_decision_tool(
     tmp_path: Path,
 ) -> None:
-    """C16: litellm + Fireworks model id uses CompatibleWorkerTurnDecision and preserves context window."""
+    """LiteLLM + Fireworks model id uses CompatibleWorkerTurnDecision and preserves context window."""
 
     spec = LiveModelSpec(
         provider="litellm",
@@ -944,7 +944,7 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
     env_path = tmp_path / "live.env"
     env_path.write_text("LITELLM_API_KEY=sk-live-secret-9988776655443322\n", encoding="utf-8")
 
-    # C17: Shell overrides must not alter --config model/endpoint, and shell keys are scrubbed when --env-file is omitted.
+    # Shell overrides must not alter --config model/endpoint, and shell keys are scrubbed when --env-file is omitted.
     monkeypatch.setenv("LLM_MODEL_ID", "shell-override-model")
     monkeypatch.setenv("LITELLM_API_BASE", "https://evil.shell.example/v1")
     monkeypatch.setenv("LITELLM_API_KEY", "sk-shell-key-112233445566")
@@ -1061,7 +1061,7 @@ def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
     assert "sk-shell-key-112233445566" not in saved_text
 
 
-# -- Live-mode end-to-end metering, FD cleanup, and fresh-process wiring tests (C20-C22) -------
+# -- Live-mode end-to-end metering, FD cleanup, and fresh-process wiring tests ------------------
 
 
 _EVAL_DECISION_TOOL_NAMES = (
@@ -1285,7 +1285,7 @@ def test_live_spec_turn_meters_calls_tokens_and_enforces_limit_against_local_pro
     tmp_path: Path,
     api_mode: str,
 ) -> None:
-    """C20: whole live turns (live_spec only) match server request/token counts and stop at limit=1."""
+    """Whole live turns (live_spec only) match server request/token counts and stop at limit=1."""
 
     replies = [
         {"tool_call": ("file_read", {"path": "first.txt"}), "input_tokens": 900, "cached_tokens": 200, "output_tokens": 40},
@@ -1392,7 +1392,7 @@ def test_live_spec_turn_meters_calls_tokens_and_enforces_limit_against_local_pro
 
 
 def test_live_spec_turn_with_compaction_and_inspection_matches_server_counts(tmp_path: Path) -> None:
-    """C20 + Lead: live-only turn with cold compaction and inspect_with_subagent matches server counts."""
+    """Live-only turn with cold compaction and inspect_with_subagent matches server counts."""
 
     replies = [
         # 1. Cold compaction on compactor's own live model.
@@ -1475,7 +1475,7 @@ def test_live_spec_turn_with_compaction_and_inspection_matches_server_counts(tmp
 
 
 def test_meter_model_does_not_double_count_stream_delegating_structured_output_and_preserves_cache_config() -> None:
-    """C20: Anthropic-style structured_output counts once; direct structured_output counts once; clone keeps cache_config."""
+    """Anthropic-style structured_output counts once; direct structured_output counts once; clone keeps cache_config."""
 
     from strands.models.anthropic import AnthropicModel
     from strands.models.litellm import LiteLLMModel
@@ -1538,7 +1538,7 @@ def test_meter_model_does_not_double_count_stream_delegating_structured_output_a
 
 
 def test_live_mode_marks_zero_counted_calls_with_answer_as_error(tmp_path: Path) -> None:
-    """Lead guard: a live turn that returns an answer with 0 counted calls fails as an error."""
+    """A live turn that returns an answer with 0 counted calls fails as an error."""
 
     layout = InstanceLayout.at(tmp_path / "live_zero_calls")
     layout.ensure_directories()
@@ -1569,7 +1569,7 @@ def test_live_mode_marks_zero_counted_calls_with_answer_as_error(tmp_path: Path)
 
 
 def test_run_agent_turn_closes_database_file_handles_between_attempts(tmp_path: Path) -> None:
-    """C21: repeated attempts do not leave eval_tasks.db handles open."""
+    """Repeated attempts do not leave eval_tasks.db handles open."""
 
     proc_fd = Path("/proc/self/fd")
     if not proc_fd.is_dir():
@@ -1600,7 +1600,7 @@ def test_run_agent_turn_closes_database_file_handles_between_attempts(tmp_path: 
 
 
 def test_run_agent_turn_wires_ports_in_fresh_subprocess(tmp_path: Path) -> None:
-    """C22: run_agent_turn works from a clean process without pre-wired ports."""
+    """run_agent_turn works from a clean process without pre-wired ports."""
 
     repo_root = Path(__file__).resolve().parents[1]
     script = (
@@ -1721,7 +1721,7 @@ def test_all_builtin_tasks_pass_in_offline_replay_mode_through_real_ua_turn(
         assert outcome.output_tokens > 0
 
         if task.task_id == "read_large_file_slice":
-            # C28: ScriptedEvalModel sends non-offered tools like shell through call_tool.
+            # ScriptedEvalModel sends non-offered tools like shell through call_tool.
             sent_names = [
                 block["toolUse"]["name"]
                 for msgs in eval_model.captured_messages
@@ -1768,7 +1768,7 @@ def test_all_builtin_tasks_pass_in_offline_replay_mode_through_real_ua_turn(
 
 
 def test_tool_heavy_near_limit_supports_use_tools_and_call_tool_and_stops_runaway(tmp_path: Path) -> None:
-    """C23 + C28: both use_tools and call_tool routes pass at limit=10; a 14-call runaway stops at 10."""
+    """Both use_tools and call_tool routes pass at limit=10; a 14-call runaway stops at 10."""
 
     task = TASKS_BY_ID["tool_heavy_near_limit"]
     # 1. call_tool route (ScriptedEvalModel wraps non-offered calculator in call_tool).
@@ -1809,7 +1809,7 @@ def test_tool_heavy_near_limit_supports_use_tools_and_call_tool_and_stops_runawa
 
 
 def test_image_question_fails_when_no_image_delivered_even_with_right_answer(tmp_path: Path) -> None:
-    """C24: image_question fails if no image block reaches the model, even when the answer is right."""
+    """image_question fails if no image block reaches the model, even when the answer is right."""
 
     task = TASKS_BY_ID["image_question"]
     right_answer = "TOP_LEFT=BLUE\nTOP_RIGHT=YELLOW\nBOTTOM_LEFT=GREEN\nBOTTOM_RIGHT=RED"
@@ -1853,7 +1853,7 @@ def test_image_question_fails_when_no_image_delivered_even_with_right_answer(tmp
 
 
 def test_structured_verdict_fields_reject_wrong_verdicts_and_accept_quoted_prose(tmp_path: Path) -> None:
-    """C25 + C29: standalone NAME=value lines ignore quoted prose/math, reject wrong/conflicting verdicts."""
+    """Standalone NAME=value lines ignore quoted prose/math and reject wrong or conflicting verdicts."""
 
     def _outcome(answer: str, tools: list[RecordedToolCall]) -> TurnExecutionOutcome:
         return TurnExecutionOutcome(
@@ -1867,7 +1867,7 @@ def test_structured_verdict_fields_reject_wrong_verdicts_and_accept_quoted_prose
     read_call = [RecordedToolCall("file_read", {"path": "x"}, True)]
     calc_calls = [RecordedToolCall("file_read", {"path": "shard_1.txt"}, True), RecordedToolCall("calculator", {}, True)]
 
-    # C29: Quoted old values, quoted false claim, and arithmetic expressions in prose do NOT cause false conflicts.
+    # Quoted old values, quoted false claim, and arithmetic expressions in prose do NOT cause false conflicts.
     assert check_required_fields(
         "I changed `RETRY_LIMIT = 3` to `RETRY_LIMIT = 7` in service_config.py.\nRETRY_LIMIT=7",
         {"RETRY_LIMIT": "7"},
@@ -1913,7 +1913,7 @@ def test_structured_verdict_fields_reject_wrong_verdicts_and_accept_quoted_prose
 
 
 def test_scorers_handle_deleted_unreadable_symlink_fifo_and_crashing_scorers(tmp_path: Path) -> None:
-    """C26 + C30 + C31: safe_open rejects symlinks/FIFOs, never leaks manifest values, and crashes yield error."""
+    """safe_open rejects symlinks/FIFOs, never leaks manifest values, and scorer crashes yield error."""
 
     def _outcome(answer: str, tool_name: str) -> TurnExecutionOutcome:
         return TurnExecutionOutcome(
@@ -1942,7 +1942,7 @@ def test_scorers_handle_deleted_unreadable_symlink_fifo_and_crashing_scorers(tmp
     o4, r4 = score_task_safe(TASKS_BY_ID["create_structured_file"], _outcome("Done.", "file_write"), layout_bad, "t4")
     assert o4 == OUTCOME_FAILED and any("manifest.json is not readable UTF-8 text" in r for r in r4)
 
-    # C30: Symlink pointing outside workspace is refused and outside content never leaks.
+    # Symlink pointing outside workspace is refused and outside content never leaks.
     outside_secret = tmp_path / "outside_secret.json"
     outside_secret.write_text('{"secret_field": "OUTSIDE_SECRET_9988"}', encoding="utf-8")
     layout_sym = InstanceLayout.at(tmp_path / "symlink_ws")
@@ -1954,7 +1954,7 @@ def test_scorers_handle_deleted_unreadable_symlink_fifo_and_crashing_scorers(tmp
     assert o_sym == OUTCOME_FAILED and any("link" in r for r in r_sym)
     assert "OUTSIDE_SECRET_9988" not in " ".join(r_sym)
 
-    # C30: Named pipe (FIFO) is rejected immediately without hanging.
+    # Named pipe (FIFO) is rejected immediately without hanging.
     if hasattr(os, "mkfifo"):
         layout_fifo = InstanceLayout.at(tmp_path / "fifo_ws")
         layout_fifo.agents_dir.mkdir(parents=True, exist_ok=True)
@@ -1964,7 +1964,7 @@ def test_scorers_handle_deleted_unreadable_symlink_fifo_and_crashing_scorers(tmp
         assert time.monotonic() - t0 < 2.0
         assert o_fifo == OUTCOME_FAILED and any("not_regular_file" in r for r in r_fifo)
 
-    # C30: Manifest mismatch names only expected keys, never agent-written values or extra key names.
+    # Manifest mismatch names only expected keys, never agent-written values or extra key names.
     layout_mm = InstanceLayout.at(tmp_path / "manifest_mismatch")
     layout_mm.agents_dir.mkdir(parents=True, exist_ok=True)
     (layout_mm.agents_dir / "manifest.json").write_text(
@@ -1975,7 +1975,7 @@ def test_scorers_handle_deleted_unreadable_symlink_fifo_and_crashing_scorers(tmp
     assert o_mm == OUTCOME_FAILED and "missing keys" in joined_mm and "wrong values" in joined_mm
     assert "AGENT_SECRET_VAL" not in joined_mm and "extra_secret_key" not in joined_mm and "LEAK_99" not in joined_mm
 
-    # C31: Unexpected scorer exception returns OUTCOME_ERROR without leaking message text.
+    # Unexpected scorer exception returns OUTCOME_ERROR without leaking message text.
     exploding = EvalTask(
         task_id="boom", category="test", description="test", prompt="hi",
         setup=lambda _l, _t: TASKS_BY_ID["create_structured_file"].setup(_l, _t),
@@ -2142,11 +2142,11 @@ def test_broken_tools_or_missing_context_fail_replay_tasks_per_tool_family(
     assert any("runtime_restart_eval00000001" in r for r in reasons)
 
 
-# -- CLI and runner tests (A5, A6, C31) ---------------------------------------------------------
+# -- CLI and runner tests -----------------------------------------------------------------------
 
 
 def test_runner_records_scorer_crash_as_error_and_continues_later_attempts(tmp_path: Path) -> None:
-    """C31: a crashing scorer is saved with outcome='error', compare marks it not comparable, and later tasks run."""
+    """A crashing scorer is saved with outcome='error', compare marks it not comparable, and later tasks run."""
 
     exploding = EvalTask(
         task_id="exploding_scorer_task", category="test", description="test", prompt="Say ok.",
@@ -2172,8 +2172,10 @@ def test_runner_records_scorer_crash_as_error_and_continues_later_attempts(tmp_p
     assert "not comparable" in comp.tasks[0].completion.verdict
 
 
-def test_cli_replay_live_preflight_call_limit_and_compare(tmp_path: Path) -> None:
-    """A5 + A6: CLI replay, compare, and live mode with preflight statement and hard model-call stop."""
+def test_cli_replay_live_preflight_call_limit_and_compare(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI replay, compare, and live subcommands print preflight, enforce call limits, and guard inputs."""
 
     # 1. Fresh-subprocess CLI replay + compare.
     repo_root = Path(__file__).resolve().parents[1]
@@ -2188,6 +2190,7 @@ def test_cli_replay_live_preflight_call_limit_and_compare(tmp_path: Path) -> Non
     assert load_report(base_json).attempts[0].outcome == OUTCOME_PASSED
 
     assert cli_main(["replay", "--tasks", "create_structured_file", "--out", str(cand_json)]) == 0
+    capsys.readouterr()
     proc_cmp = subprocess.run(
         [sys.executable, "scripts/agent_evals.py", "compare", str(base_json), str(cand_json), "--json"],
         cwd=str(repo_root), capture_output=True, text=True, timeout=30, check=False,
@@ -2196,12 +2199,11 @@ def test_cli_replay_live_preflight_call_limit_and_compare(tmp_path: Path) -> Non
     cmp_payload = json.loads(proc_cmp.stdout)
     assert cmp_payload["matched_tasks"] == ["create_structured_file"]
 
-    # 2. Live mode: preflight printed before first model request, stops at max_model_calls=1, redacts secrets.
+    # 2. Live subcommand through main(): preflight before first request, hard stop at max_model_calls=1, redaction.
     replies = [
         {"tool_call": ("file_read", {"path": "release_notes.txt"}), "input_tokens": 500, "output_tokens": 30},
         {"answer": "never reached", "input_tokens": 500, "output_tokens": 30},
     ]
-    preflight_buf = io.StringIO()
     preflight_seen_before_first_call: list[str] = []
 
     with _FakeLiveProvider(replies) as server:
@@ -2225,7 +2227,7 @@ def test_cli_replay_live_preflight_call_limit_and_compare(tmp_path: Path) -> Non
 
         def _spy_run_turn(*args: Any, **kwargs: Any) -> Any:
             if not preflight_seen_before_first_call:
-                preflight_seen_before_first_call.append(preflight_buf.getvalue())
+                preflight_seen_before_first_call.append(capsys.readouterr().out)
             return orig_run_turn(*args, **kwargs)
 
         live_out = tmp_path / "live_run.json"
@@ -2233,32 +2235,174 @@ def test_cli_replay_live_preflight_call_limit_and_compare(tmp_path: Path) -> Non
             patch("scripts.evals.harness.require_code_sandbox", return_value=None),
             patch("scripts.evals.harness.run_agent_turn", side_effect=_spy_run_turn),
         ):
-            live_report = run_live(
-                config_path=cfg_path,
-                env_file=env_path,
-                tasks=[TASKS_BY_ID["create_structured_file"], TASKS_BY_ID["repeated_failing_call"]],
-                repeats=2,
-                max_model_calls=1,
-                out_path=live_out,
-                stream=preflight_buf,
-            )
+            rc = cli_main([
+                "live", "--config", str(cfg_path), "--env-file", str(env_path),
+                "--tasks", "create_structured_file,repeated_failing_call",
+                "--repeats", "2", "--max-model-calls", "1", "--out", str(live_out),
+            ])
 
+        assert rc == 1
         assert server.request_count == 1
-        assert live_report.stopped_by_call_limit is True
-        assert len(live_report.attempts) == 1
-        assert live_report.attempts[0].outcome == OUTCOME_BUDGET_EXCEEDED
         assert preflight_seen_before_first_call
         preflight = preflight_seen_before_first_call[0]
         assert "create_structured_file" in preflight and "repeated_failing_call" in preflight
         assert "repeats=2" in preflight and "max_model_calls=1" in preflight
         saved_raw = live_out.read_text(encoding="utf-8")
         assert "sk-cli-live-secret-55443322" not in saved_raw
-        assert load_report(live_out).stopped_by_call_limit is True
+        loaded = load_report(live_out)
+        assert loaded.stopped_by_call_limit is True
+        assert len(loaded.attempts) == 1
+        assert loaded.attempts[0].outcome == OUTCOME_BUDGET_EXCEEDED
 
-        # Guard check: disabled sandbox blocks run_live before any model call.
+        # Missing --out or directory --out is refused before any model request.
+        with patch("scripts.evals.harness.require_code_sandbox", return_value=None):
+            for bad_args in (
+                ["live", "--config", str(cfg_path), "--env-file", str(env_path)],
+                ["live", "--config", str(cfg_path), "--env-file", str(env_path), "--out", str(tmp_path)],
+            ):
+                with pytest.raises(SystemExit) as exc_info:
+                    cli_main(bad_args)
+                assert exc_info.value.code == 2
+        assert server.request_count == 1
+
+        # Disabled sandbox blocks live CLI with exit code 2 and zero additional requests.
         with patch(
             "scripts.evals.harness.code_sandbox_status",
             return_value=CodeSandboxStatus(CODE_SANDBOX_OFF, False, 0, "off"),
         ):
-            with pytest.raises(RuntimeError, match="code sandbox"):
-                run_live(config_path=cfg_path, env_file=env_path, tasks=[TASKS_BY_ID["create_structured_file"]], max_model_calls=2)
+            with pytest.raises(SystemExit) as exc_info:
+                cli_main(["live", "--config", str(cfg_path), "--env-file", str(env_path), "--out", str(tmp_path / "blocked.json")])
+            assert exc_info.value.code == 2
+            assert "code sandbox" in capsys.readouterr().err
+        assert server.request_count == 1
+
+
+def test_live_incremental_save_on_interrupt_and_compare_partial_file(tmp_path: Path) -> None:
+    """An interrupt at the third attempt leaves two saved attempts that compare handles cleanly."""
+
+    replies = [
+        {"answer": "first done", "input_tokens": 200, "output_tokens": 20},
+        {"answer": "second done", "input_tokens": 210, "output_tokens": 20},
+        {"answer": "third never sent", "input_tokens": 220, "output_tokens": 20},
+    ]
+    with _FakeLiveProvider(replies) as server:
+        cfg_path = tmp_path / "live_cfg.yaml"
+        cfg_path.write_text(
+            "\n".join([
+                "schema_version: 20",
+                "llm:",
+                "  provider: litellm",
+                "  model_id: openai/gpt-4.1-mini",
+                f"  litellm_api_base: {server.base_url}",
+                "  litellm_api_mode: chat_completions",
+                "  request_timeout_seconds: 10.0",
+            ]),
+            encoding="utf-8",
+        )
+        env_path = tmp_path / "live.env"
+        env_path.write_text("LITELLM_API_KEY=sk-interrupt-test-123456\n", encoding="utf-8")
+        out_path = tmp_path / "partial.json"
+
+        orig_run_turn = run_agent_turn
+        seen_attempts = 0
+
+        def _interrupt_on_third(*args: Any, **kwargs: Any) -> Any:
+            nonlocal seen_attempts
+            seen_attempts += 1
+            if seen_attempts == 3:
+                raise KeyboardInterrupt()
+            return orig_run_turn(*args, **kwargs)
+
+        with (
+            patch("scripts.evals.harness.require_code_sandbox", return_value=None),
+            patch("scripts.evals.harness.run_agent_turn", side_effect=_interrupt_on_third),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                run_live(
+                    config_path=cfg_path, env_file=env_path,
+                    tasks=[TASKS_BY_ID["create_structured_file"]], repeats=3, max_model_calls=6,
+                    out_path=out_path, stream=io.StringIO(),
+                )
+
+        assert server.request_count == 2
+        partial = load_report(out_path)
+        assert partial.repeats == 3
+        assert len(partial.attempts) == 2
+        assert [a.repeat_index for a in partial.attempts] == [1, 2]
+
+        baseline = _make_report(
+            [_make_attempt("create_structured_file", r, passed=False) for r in (1, 2, 3)],
+            repeats=3, settings=partial.settings,
+        )
+        comp = compare_reports(baseline, partial)
+        assert comp.tasks[0].baseline_repeats == 3
+        assert comp.tasks[0].candidate_repeats == 2
+        assert comp.tasks[0].completion.verdict == VERDICT_NO_DIFFERENCE
+        assert any("Incomplete run" in w for w in comp.warnings)
+
+
+def test_cli_validation_empty_tasks_usage_errors_retry_providers_and_replay_per_task_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Empty --tasks, bad usage, and unbounded-retry providers exit 2 cleanly; replay keeps running after one task limit."""
+
+    # 1. Empty --tasks values ('', ',') fail closed instead of running all tasks.
+    for empty_val in ("", ",", " , "):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(["replay", "--tasks", empty_val])
+        assert exc_info.value.code == 2
+        assert "named no task IDs" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="named no task IDs"):
+        get_tasks([])
+    with pytest.raises(ValueError, match="named no task IDs"):
+        get_tasks(["", " "])
+
+    # 2. Missing config, unknown task, and --repeats 0 exit 2 with a single usage error (no traceback).
+    for bad_argv in (
+        ["live", "--config", str(tmp_path / "missing.yaml"), "--out", str(tmp_path / "x.json")],
+        ["replay", "--tasks", "no_such_task"],
+        ["replay", "--repeats", "0"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(bad_argv)
+        assert exc_info.value.code == 2
+        err_text = capsys.readouterr().err
+        assert "Traceback" not in err_text
+
+    # 3. Providers whose HTTP retries cannot be disabled (bedrock, gemini) are refused before any call.
+    for provider, model_id in (("bedrock", "anthropic.claude-3-5-sonnet-20241022-v2:0"), ("gemini", "gemini-2.5-flash")):
+        cfg_path = tmp_path / f"{provider}.yaml"
+        cfg_path.write_text(f"schema_version: 20\nllm:\n  provider: {provider}\n  model_id: {model_id}\n", encoding="utf-8")
+        with patch("scripts.evals.harness.require_code_sandbox", return_value=None):
+            with pytest.raises(SystemExit) as exc_info:
+                cli_main(["live", "--config", str(cfg_path), "--tasks", "create_structured_file", "--out", str(tmp_path / f"{provider}.json")])
+            assert exc_info.value.code == 2
+            err_text = capsys.readouterr().err
+            assert provider in err_text and "retries" in err_text
+
+    # Also verify _disable_model_retries refuses an unrecognized model without retry hooks.
+    from scripts.evals.harness import _disable_model_retries
+
+    with pytest.raises(ValueError, match="retries"):
+        _disable_model_retries(SimpleNamespace())
+
+    # 4. In replay, one task exceeding its own call limit does not stop later tasks or repeats.
+    looping = EvalTask(
+        task_id="looping_task", category="test", description="test", prompt="Loop.",
+        suggested_max_model_calls=2,
+        setup=lambda _l, _t: TASKS_BY_ID["create_structured_file"].setup(_l, _t),
+        build_replay_model=lambda _l, _t: ScriptedEvalModel([
+            ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "release_notes.txt"}),))
+            for _ in range(5)
+        ]),
+        score=lambda _o, _l, _t: [],
+    )
+    replay_rep = run_replay(tasks=[looping, TASKS_BY_ID["create_structured_file"]], repeats=2)
+    assert replay_rep.stopped_by_call_limit is False
+    assert len(replay_rep.attempts) == 4
+    assert [(a.repeat_index, a.task_id, a.outcome) for a in replay_rep.attempts] == [
+        (1, "looping_task", OUTCOME_BUDGET_EXCEEDED),
+        (1, "create_structured_file", OUTCOME_PASSED),
+        (2, "looping_task", OUTCOME_BUDGET_EXCEEDED),
+        (2, "create_structured_file", OUTCOME_PASSED),
+    ]

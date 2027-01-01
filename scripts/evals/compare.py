@@ -117,15 +117,8 @@ def _incomparable_verdict(base: Sequence[TaskAttemptResult], cand: Sequence[Task
 
 
 def _compare_completion(
-    *,
-    baseline_passed: int,
-    baseline_total: int,
-    candidate_passed: int,
-    candidate_total: int,
-    baseline_rates: Sequence[float],
-    candidate_rates: Sequence[float],
-    is_overall: bool,
-    incomparable: str | None,
+    *, baseline_passed: int, baseline_total: int, candidate_passed: int, candidate_total: int,
+    baseline_rates: Sequence[float], candidate_rates: Sequence[float], is_overall: bool, incomparable: str | None,
 ) -> CompletionComparison:
     base_rate = baseline_passed / baseline_total if baseline_total else 0.0
     cand_rate = candidate_passed / candidate_total if candidate_total else 0.0
@@ -153,13 +146,8 @@ def _compare_completion(
 
 
 def _compare_numeric_metric(
-    metric: str,
-    direction: str,
-    baseline: Sequence[float],
-    candidate: Sequence[float],
-    *,
-    completion_delta: float,
-    incomparable: str | None,
+    metric: str, direction: str, baseline: Sequence[float], candidate: Sequence[float],
+    *, completion_delta: float, incomparable: str | None,
 ) -> MetricComparison:
     base_mean = statistics.fmean(baseline) if baseline else 0.0
     cand_mean = statistics.fmean(candidate) if candidate else 0.0
@@ -198,13 +186,9 @@ def _group_attempts(report: EvalRunReport) -> dict[str, list[TaskAttemptResult]]
 
 
 def _collect_warnings(
-    baseline: EvalRunReport,
-    candidate: EvalRunReport,
-    matched_tasks: Sequence[str],
-    only_in_baseline: Sequence[str],
-    only_in_candidate: Sequence[str],
-    base_by_task: dict[str, list[TaskAttemptResult]],
-    cand_by_task: dict[str, list[TaskAttemptResult]],
+    baseline: EvalRunReport, candidate: EvalRunReport, matched_tasks: Sequence[str],
+    only_in_baseline: Sequence[str], only_in_candidate: Sequence[str],
+    base_by_task: dict[str, list[TaskAttemptResult]], cand_by_task: dict[str, list[TaskAttemptResult]],
 ) -> list[str]:
     warnings: list[str] = []
     if baseline.mode != candidate.mode:
@@ -225,6 +209,12 @@ def _collect_warnings(
         warnings.append("Uncommitted changes were present when running: " + ", ".join(dirty_sides) + "; commit SHA alone does not uniquely identify the code.")
     if baseline.stopped_by_call_limit or candidate.stopped_by_call_limit:
         warnings.append("At least one run stopped early at its model-call limit.")
+    incomplete = [
+        side for side, rep in (("baseline", baseline), ("candidate", candidate))
+        if rep.selected_tasks and len(rep.attempts) < rep.repeats * len(rep.selected_tasks) and not rep.stopped_by_call_limit
+    ]
+    if incomplete:
+        warnings.append(f"Incomplete run (fewer attempts than repeats * selected_tasks): {', '.join(incomplete)}.")
 
     for tid in matched_tasks:
         b0, c0 = base_by_task[tid][0], cand_by_task[tid][0]
@@ -284,8 +274,7 @@ def _compare_task_group(
 
 
 def _compare_overall(
-    matched_tasks: Sequence[str],
-    base_by_task: dict[str, list[TaskAttemptResult]],
+    matched_tasks: Sequence[str], base_by_task: dict[str, list[TaskAttemptResult]],
     cand_by_task: dict[str, list[TaskAttemptResult]],
 ) -> TaskComparison | None:
     if not matched_tasks:

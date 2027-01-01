@@ -10,7 +10,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import inspect
 import json
-import logging
 import os
 from pathlib import Path
 import time
@@ -25,11 +24,8 @@ from strands.models.model import Model
 
 from access_catalog.tool_use_unwrap import resolve_tool_use
 from custom_agents.structured_llm_messages import (
-    CompatibleModelAgentTurnDecision,
-    CompatibleWorkerTurnDecision,
-    FireworksModelAgentTurnDecision,
-    ModelAgentTurnDecision,
-    ModelWorkerTurnDecision,
+    CompatibleModelAgentTurnDecision, CompatibleWorkerTurnDecision, FireworksModelAgentTurnDecision,
+    ModelAgentTurnDecision, ModelWorkerTurnDecision,
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -38,23 +34,17 @@ from custom_tools.code_sandbox import code_sandbox_status
 from env_secrets import get_env_with_file_fallback
 from model_providers.endpoints import MODEL_KEY_ENV_VARS
 from runtime_settings.code_sandbox_contract import (
-    CODE_SANDBOX_OFF,
-    ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
-    ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
-    ENV_CODE_SANDBOX_MODE,
+    CODE_SANDBOX_OFF, ENV_CODE_SANDBOX_EXTRA_READ_PATHS, ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS, ENV_CODE_SANDBOX_MODE,
 )
 from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION
 from scripts.evals.schema import (
-    OUTCOME_BUDGET_EXCEEDED,
-    OUTCOME_ERROR,
-    OUTCOME_FAILED,
-    OUTCOME_PASSED,
-    SettingsSnapshot,
-    format_exception_failure_reason,
+    OUTCOME_BUDGET_EXCEEDED, OUTCOME_ERROR, OUTCOME_FAILED, OUTCOME_PASSED,
+    SettingsSnapshot, format_exception_failure_reason,
 )
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.model_request_options import normalize_model_provider
 
-logger = logging.getLogger(__name__)
+_UNBOUNDED_RETRY_PROVIDERS = frozenset({"bedrock", "gemini"})
 
 _STRUCTURED_OUTPUT_TOOL_NAMES = frozenset({
     ModelWorkerTurnDecision.__name__,
@@ -554,6 +544,17 @@ def require_code_sandbox(env: Mapping[str, str] | None = None) -> None:
         raise RuntimeError(f"Live evaluations require an active code sandbox (mode={status.mode}, available={status.available}): {status.detail}")
 
 
+def require_live_retry_control(provider: str) -> None:
+    """Refuse live providers whose HTTP retries cannot be disabled to enforce the call limit."""
+
+    normalized = normalize_model_provider(provider)
+    if normalized in _UNBOUNDED_RETRY_PROVIDERS:
+        raise ValueError(
+            f"Live evaluation does not support provider {provider!r}: HTTP retries cannot be disabled "
+            "on its client, so real provider requests could exceed --max-model-calls."
+        )
+
+
 def _disable_model_retries(model: Any) -> None:
     from strands.models.litellm import LiteLLMModel
 
@@ -570,7 +571,10 @@ def _disable_model_retries(model: Any) -> None:
         client.max_retries = 0
         disabled = True
     if not disabled:
-        logger.warning("Could not disable HTTP retries on live evaluation model %s.", type(model).__name__)
+        raise ValueError(
+            f"Live evaluation cannot disable HTTP retries on {type(model).__name__}; "
+            "refusing so real provider requests cannot exceed --max-model-calls."
+        )
 
 
 def _build_raw_live_model(factory_cfg: Any, *, env_values: Mapping[str, str], raw_builder: Callable[[Any], Any]) -> Any:
@@ -685,21 +689,11 @@ def _build_eval_agent_config(
 
 
 def run_agent_turn(
-    *,
-    layout: InstanceLayout,
-    agent_type: str,
-    budget: CallBudget,
-    prompt: str,
-    model: Any | None = None,
-    live_spec: LiveModelSpec | None = None,
-    live_env: Mapping[str, str] | None = None,
-    task_id: str = "eval-task-1",
-    tool_presentation: str = DEFAULT_TOOL_PRESENTATION,
-    max_tool_calls: int | None = None,
-    supports_image_input: bool = True,
-    seed_agent: Callable[[Any, InstanceLayout, str], Any] | None = None,
-    recover_agent: Callable[[Any, InstanceLayout, str], Any] | None = None,
-    attachments: Sequence[Any] = (),
+    *, layout: InstanceLayout, agent_type: str, budget: CallBudget, prompt: str, model: Any | None = None,
+    live_spec: LiveModelSpec | None = None, live_env: Mapping[str, str] | None = None, task_id: str = "eval-task-1",
+    tool_presentation: str = DEFAULT_TOOL_PRESENTATION, max_tool_calls: int | None = None,
+    supports_image_input: bool = True, seed_agent: Callable[[Any, InstanceLayout, str], Any] | None = None,
+    recover_agent: Callable[[Any, InstanceLayout, str], Any] | None = None, attachments: Sequence[Any] = (),
     is_anthropic_usage: bool | None = None,
 ) -> TurnExecutionOutcome:
     """Run one real UA turn inside ``isolated_eval_environment``."""

@@ -9691,6 +9691,22 @@ See the [operator guide](user_docs_source/hub-cli.md) for supported actions and 
 
 CI runs on a labeled self-hosted Linux runner, including the WSL 2 build host shared with desktop development. Test services use unique ownership labels and dynamically allocated loopback ports. Installed runner hooks reclaim job state after action post steps and recover abandoned work before admitting another job. Runtime data is outside that ownership boundary. See [Local CI](docs/LOCAL_CI.md).
 
+### Agent evaluation runner
+
+`scripts/agent_evals.py` and `scripts/evals/` provide a standalone evaluation
+runner that scores agents on 10 small, code-checked tasks without changing
+production agent behavior. Each attempt runs through the real turn execution
+path (`custom_agents.sdk.strands`) and real tools inside a fresh throwaway
+instance folder, metering every model built during the turn (including
+compaction and inspection subagents) under a shared call counter. Offline replay
+runs in the fast test suite (`tests/test_agent_evals.py`) with scripted model
+replies and no network; opt-in live runs require explicit `--config` and `--out`
+paths, an active code sandbox, a hard model-call limit, and zero client HTTP
+retries, saving results atomically after every attempt; `compare` compares two
+versioned JSON reports while treating differences inside the baseline spread or
+below three repeats as `no difference shown`. See
+[Agent evaluations](docs/agent-evaluations.md).
+
 ## Visual workflow coordination
 
 The [visual workflow guide](ACCESS_WORKFLOWS.md) describes the user and agent

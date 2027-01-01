@@ -25,14 +25,8 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskAnswer
 from custom_messages.enums import MessageMetaType, ProgressState
 from scripts.evals.harness import (
-    ScriptedEvalModel,
-    ScriptedReply,
-    ScriptedStepContext,
-    ScriptedToolCall,
-    TurnExecutionOutcome,
-    extract_tool_results,
-    find_image_bytes,
-    tool_result_text,
+    ScriptedEvalModel, ScriptedReply, ScriptedStepContext, ScriptedToolCall,
+    TurnExecutionOutcome, extract_tool_results, find_image_bytes, tool_result_text,
 )
 from scripts.evals.schema import OUTCOME_ERROR, OUTCOME_FAILED, OUTCOME_PASSED, format_exception_failure_reason
 from ua_kernel import safe_open
@@ -209,28 +203,19 @@ def score_task_safe(
 
 
 def _build_scorer(
-    *,
-    fields: Mapping[str, str] = (),  # type: ignore[assignment]
-    case_insensitive: bool = False,
-    numeric_keys: Sequence[str] = (),
+    *, fields: Mapping[str, str] = (), case_insensitive: bool = False, numeric_keys: Sequence[str] = (),  # type: ignore[assignment]
     required_tools: Sequence[tuple[set[str], str]] = (),
     extra: Callable[[TurnExecutionOutcome, InstanceLayout, str], list[str]] | None = None,
 ) -> Callable[[TurnExecutionOutcome, InstanceLayout, str], list[str]]:
     def _score(outcome: TurnExecutionOutcome, layout: InstanceLayout, task_id: str) -> list[str]:
         reasons = (
-            check_required_fields(
-                outcome.answer_text, fields, case_insensitive=case_insensitive, numeric_keys=numeric_keys
-            )
-            if fields
-            else []
+            check_required_fields(outcome.answer_text, fields, case_insensitive=case_insensitive, numeric_keys=numeric_keys)
+            if fields else []
         )
-        reasons.extend(
-            msg for names, msg in required_tools if not any(c.tool_name in names and c.ok for c in outcome.tool_calls)
-        )
+        reasons.extend(msg for names, msg in required_tools if not any(c.tool_name in names and c.ok for c in outcome.tool_calls))
         if extra is not None:
             reasons.extend(extra(outcome, layout, task_id))
         return reasons
-
     return _score
 
 
@@ -833,9 +818,11 @@ TASKS_BY_ID: Mapping[str, EvalTask] = {task.task_id: task for task in BUILTIN_TA
 
 def get_tasks(task_ids: Sequence[str] | None = None) -> list[EvalTask]:
     """Return built-in tasks in registry order, or the explicitly requested subset."""
-    if not task_ids:
+    if task_ids is None:
         return list(BUILTIN_TASKS)
     ordered = list(dict.fromkeys(raw.strip() for raw in task_ids if raw.strip()))
+    if not ordered:
+        raise ValueError("task_ids was given but named no task IDs.")
     unknown = [tid for tid in ordered if tid not in TASKS_BY_ID]
     if unknown:
         raise ValueError(f"Unknown task id(s): {', '.join(unknown)}. Available tasks: {', '.join(TASKS_BY_ID)}")
