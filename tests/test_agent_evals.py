@@ -7,9 +7,14 @@ import random
 from pathlib import Path
 from typing import Any
 
+from unittest.mock import patch
+
 import pytest
 from pydantic import ValidationError
 
+from custom_agents.conversation_compaction.llm_compactor import clone_model_with_cache_config
+from custom_tools.code_sandbox import CodeSandboxStatus
+from runtime_settings.code_sandbox_contract import CODE_SANDBOX_OFF, CODE_SANDBOX_REQUIRED
 from scripts.evals.compare import (
     VERDICT_CHANGED,
     VERDICT_CHANGED_COMPLETION_FELL,
@@ -21,6 +26,23 @@ from scripts.evals.compare import (
     compare_reports,
     fisher_exact_two_sided,
     format_comparison_text,
+)
+from scripts.evals.harness import (
+    CallBudget,
+    EvalBudgetExceededError,
+    EvalToolMetricsHook,
+    ScriptedEvalModel,
+    ScriptedReply,
+    ScriptedStepContext,
+    ScriptedToolCall,
+    UsageAccumulator,
+    extract_tool_results,
+    load_live_model_spec,
+    meter_model_stream,
+    normalize_usage_counts,
+    require_code_sandbox,
+    run_agent_turn,
+    tool_result_text,
 )
 from scripts.evals.schema import (
     MODE_LIVE,
@@ -37,6 +59,7 @@ from scripts.evals.schema import (
     load_report,
     save_report,
 )
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def _make_settings(**overrides: Any) -> SettingsSnapshot:
@@ -438,3 +461,292 @@ def test_compare_seeded_null_distribution_numeric_and_completion() -> None:
                 any_task_flags += 1
         assert overall_flags / comp_trials <= max_overall
         assert any_task_flags / comp_trials <= max_any_task
+
+
+# -- Real-agent harness, metering, token normalization, and isolation tests ---------------------
+
+
+def test_harness_runs_real_built_agent_with_definition_prompt_tools_and_message_dependent_reply(
+    tmp_path: Path,
+) -> None:
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+    (layout.agents_dir / "note.txt").write_text("ALPHA_VALUE=4291\n", encoding="utf-8")
+
+    def _answer_from_tool(ctx: ScriptedStepContext) -> ScriptedReply:
+        results = extract_tool_results(ctx.messages)
+        assert results, "Expected file_read tool result in conversation messages"
+        text = tool_result_text(results[-1])
+        assert "ALPHA_VALUE=4291" in text
+        return ScriptedReply(
+            answer="The value is 4291.",
+            usage={"inputTokens": 700, "cacheReadInputTokens": 300, "outputTokens": 80, "totalTokens": 780},
+        )
+
+    model = ScriptedEvalModel(
+        steps=[
+            ScriptedReply(
+                tool_calls=(ScriptedToolCall("file_read", {"path": "note.txt"}),),
+                usage={"inputTokens": 500, "outputTokens": 40, "totalTokens": 540},
+            ),
+            _answer_from_tool,
+        ]
+    )
+    budget = CallBudget(max_model_calls=5)
+    result = run_agent_turn(
+        layout=layout,
+        agent_type="CodeWritingAgent",
+        model=model,
+        budget=budget,
+        prompt="Read note.txt and report ALPHA_VALUE.",
+    )
+
+    assert result.outcome == OUTCOME_PASSED
+    assert "4291" in result.answer_text
+    assert result.model_calls == 2
+    assert result.input_tokens == 1200
+    assert result.cached_tokens == 300
+    assert result.output_tokens == 120
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].tool_name == "file_read"
+    assert result.tool_calls[0].ok is True
+    assert result.repeated_identical_calls == 0
+    # Verify real checked-in CodeWritingAgent prompt and standard UA tools reached the model (C01).
+    assert model.captured_system_prompts
+    assert len(model.captured_system_prompts[0]) > 1000
+    assert {"file_read", "file_write", "shell"}.issubset(set(model.captured_tool_names[0]))
+
+
+def test_harness_stream_budget_stops_mid_turn_and_covers_compaction_clones(tmp_path: Path) -> None:
+    # 1. Mid-turn budget limit (max_model_calls=1) preserves call 1 tokens and stops before call 2.
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+    (layout.agents_dir / "note.txt").write_text("hello\n", encoding="utf-8")
+
+    model = ScriptedEvalModel(
+        steps=[
+            ScriptedReply(
+                tool_calls=(ScriptedToolCall("file_read", {"path": "note.txt"}),),
+                usage={"inputTokens": 600, "outputTokens": 50, "totalTokens": 650},
+            ),
+            ScriptedReply(answer="never reached"),
+        ]
+    )
+    budget = CallBudget(max_model_calls=1)
+    result = run_agent_turn(
+        layout=layout,
+        agent_type="CodeWritingAgent",
+        model=model,
+        budget=budget,
+        prompt="Read note.txt.",
+    )
+    assert result.outcome == OUTCOME_BUDGET_EXCEEDED
+    assert budget.exceeded is True
+    assert result.model_calls == 1
+    assert result.input_tokens == 600
+    assert result.output_tokens == 50
+
+    # 2. Direct model.stream and clone_model_with_cache_config (compaction path) share the meter.
+    import asyncio
+
+    direct_model = ScriptedEvalModel(
+        steps=[
+            ScriptedReply(answer="first", usage={"inputTokens": 300, "outputTokens": 30, "totalTokens": 330}),
+            ScriptedReply(answer="second", usage={"inputTokens": 400, "outputTokens": 40, "totalTokens": 440}),
+        ]
+    )
+    direct_budget = CallBudget(max_model_calls=2)
+    direct_usage = UsageAccumulator()
+    meter_model_stream(direct_model, budget=direct_budget, usage=direct_usage)
+
+    async def _drain(m: Any) -> None:
+        async for _ in m.stream(messages=[]):
+            pass
+
+    asyncio.run(_drain(direct_model))
+    cloned = clone_model_with_cache_config(direct_model, None)
+    asyncio.run(_drain(cloned))
+    assert direct_budget.model_calls == 2
+    assert direct_usage.input_tokens == 700
+    assert direct_usage.output_tokens == 70
+    with pytest.raises(EvalBudgetExceededError):
+        asyncio.run(_drain(cloned))
+    assert direct_budget.exceeded is True
+
+
+def test_tool_metrics_hook_unwraps_call_tool_and_counts_repeated_identical_calls() -> None:
+    from types import SimpleNamespace
+
+    hook = EvalToolMetricsHook()
+    ok_res = {"status": "success", "content": [{"text": "{}"}]}
+    for idx in range(2):
+        tu = {
+            "toolUseId": f"id_{idx}",
+            "name": "call_tool",
+            "input": {"name": "file_read", "inputs": {"path": "a.txt", "start_line": 1}},
+        }
+        hook._before_tool(SimpleNamespace(tool_use=tu))
+        hook._after_tool(SimpleNamespace(tool_use=tu, result=ok_res))
+
+    assert [c.tool_name for c in hook.calls] == ["file_read", "file_read"]
+    assert all(c.via_call_tool for c in hook.calls)
+    assert hook.repeated_identical_calls == 1
+
+
+def test_anthropic_and_openai_cached_usage_normalize_to_same_total_tokens() -> None:
+    # Same 20,000-token prompt: uncached vs 19,500 cached read vs 19,500 cache write.
+    anth_uncached = normalize_usage_counts(
+        {"inputTokens": 20_000, "outputTokens": 300, "totalTokens": 20_300},
+        is_anthropic=True,
+    )
+    anth_cache_read = normalize_usage_counts(
+        {"inputTokens": 500, "cacheReadInputTokens": 19_500, "outputTokens": 300, "totalTokens": 20_300},
+        is_anthropic=True,
+    )
+    anth_cache_write = normalize_usage_counts(
+        {"inputTokens": 500, "cacheWriteInputTokens": 19_500, "outputTokens": 300, "totalTokens": 20_300},
+        is_anthropic=True,
+    )
+    openai_cache_read = normalize_usage_counts(
+        {"inputTokens": 20_000, "cacheReadInputTokens": 19_500, "outputTokens": 300, "totalTokens": 20_300},
+        is_anthropic=False,
+    )
+    litellm_anth_cache_read = normalize_usage_counts(
+        {"inputTokens": 500, "cacheReadInputTokens": 19_500, "outputTokens": 300, "totalTokens": 20_300},
+        is_anthropic=False,
+    )
+
+    assert anth_uncached == (20_000, 0, 300)
+    assert anth_cache_read == (20_000, 19_500, 300)
+    assert anth_cache_write == (20_000, 0, 300)
+    assert openai_cache_read == (20_000, 19_500, 300)
+    assert litellm_anth_cache_read == (20_000, 19_500, 300)
+
+    # Comparing 3 uncached vs 3 warm-cache runs must NOT report a token improvement.
+    base = _make_report(
+        [_make_attempt("t", r, input_tokens=20_000, cached_tokens=0, output_tokens=300) for r in (1, 2, 3)]
+    )
+    warm = _make_report(
+        [_make_attempt("t", r, input_tokens=20_000, cached_tokens=19_500, output_tokens=300) for r in (1, 2, 3)]
+    )
+    comp = compare_reports(base, warm)
+    assert comp.tasks[0].metrics["total_tokens"].verdict == VERDICT_NO_DIFFERENCE
+    assert comp.tasks[0].metrics["cached_tokens"].verdict == VERDICT_CHANGED
+    assert "cached_tokens:" in format_comparison_text(comp)
+
+
+def test_live_config_isolation_sandbox_guard_and_provider_error_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other_instance = tmp_path / "do-not-touch-instance"
+    cfg_path = tmp_path / "live_config.yaml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version: 20",
+                "llm:",
+                "  provider: litellm",
+                "  model_id: gpt-4.1-mini",
+                "  litellm_api_base: https://llm.private.example:8443/v1",
+                "  litellm_api_mode: responses",
+                "  max_output_tokens: 512",
+                "storage:",
+                "  backend: sqlite",
+                "  sqlite:",
+                f"    path: {other_instance / 'prod.db'}",
+                "agent:",
+                f"  instance_root: {other_instance}",
+                "  tool_presentation: full_definitions",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_path = tmp_path / "live.env"
+    env_path.write_text("LITELLM_API_KEY=sk-live-secret-9988776655443322\n", encoding="utf-8")
+
+    # Blank paths fail closed.
+    with pytest.raises(ValueError, match="--config"):
+        load_live_model_spec("   ")
+    with pytest.raises(ValueError, match="--env-file"):
+        load_live_model_spec(cfg_path, env_file="  ")
+
+    spec, env_values = load_live_model_spec(cfg_path, env_file=env_path)
+    assert spec.provider == "litellm"
+    assert spec.model_id == "gpt-4.1-mini"
+    assert "sk-live-secret-9988776655443322" in spec.extra_secrets
+    assert "llm.private.example" in spec.extra_secrets
+    assert env_values["LITELLM_API_KEY"] == "sk-live-secret-9988776655443322"
+
+    # Sandbox guard refuses when off or unavailable.
+    with patch(
+        "scripts.evals.harness.code_sandbox_status",
+        return_value=CodeSandboxStatus(CODE_SANDBOX_OFF, False, 0, "off"),
+    ):
+        with pytest.raises(RuntimeError, match="code sandbox"):
+            require_code_sandbox()
+    with patch(
+        "scripts.evals.harness.code_sandbox_status",
+        return_value=CodeSandboxStatus(CODE_SANDBOX_REQUIRED, False, 0, "no landlock"),
+    ):
+        with pytest.raises(RuntimeError, match="code sandbox"):
+            require_code_sandbox()
+
+    # Pollute shell env with another instance and run a turn whose model raises with host + bearer.
+    monkeypatch.setenv("TEAM_INSTANCE_ROOT", str(other_instance))
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(other_instance / "ws"))
+    monkeypatch.setenv("NATS_URL", "nats://prod.internal:4222")
+
+    failing_model = ScriptedEvalModel(
+        steps=[
+            ScriptedReply(
+                error=ConnectionError(
+                    "Cannot connect to host llm.private.example:443 "
+                    "Authorization: Bearer abcdefghijklmnop1234567890"
+                )
+            )
+        ]
+    )
+    layout = InstanceLayout.at(tmp_path / "throwaway")
+    outcome = run_agent_turn(
+        layout=layout,
+        agent_type="CodeWritingAgent",
+        model=failing_model,
+        budget=CallBudget(max_model_calls=3),
+        prompt="Say hello.",
+    )
+    # Shell env restored and other_instance completely untouched.
+    assert not other_instance.exists()
+    assert outcome.outcome == OUTCOME_ERROR
+    assert outcome.failure_reasons == ["model_error: ConnectionError"]
+
+    # Save through save_report and confirm zero host or token leakage.
+    out_path = tmp_path / "live_error_report.json"
+    report = _make_report(
+        [
+            TaskAttemptResult(
+                task_id="read_large_file_slice",
+                task_version="1.0.0",
+                agent_type="CodeWritingAgent",
+                repeat_index=1,
+                outcome=outcome.outcome,
+                passed=False,
+                failure_reasons=outcome.failure_reasons,
+                input_tokens=outcome.input_tokens,
+                cached_tokens=outcome.cached_tokens,
+                output_tokens=outcome.output_tokens,
+                model_calls=outcome.model_calls,
+                tool_calls=len(outcome.tool_calls),
+                repeated_identical_calls=outcome.repeated_identical_calls,
+                seconds=outcome.seconds,
+            )
+        ],
+        mode=MODE_LIVE,
+        repeats=1,
+        settings=spec.to_settings_snapshot(),
+    )
+    save_report(report, out_path, extra_secrets=spec.extra_secrets)
+    saved_text = out_path.read_text(encoding="utf-8")
+    assert "llm.private.example" not in saved_text
+    assert "abcdefghijklmnop1234567890" not in saved_text
+    assert "sk-live-secret-9988776655443322" not in saved_text
