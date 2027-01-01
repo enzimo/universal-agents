@@ -1140,13 +1140,14 @@ def test_gap1_c05_sqlite_upgrade_matches_fresh_schema_preserves_rows_and_skips_s
 
     def _traced_connect(self: AccessWorkflowRepository) -> Any:
         conn = orig_connect(self)
-        conn.set_trace_callback(traced.append)
+        conn._raw.set_trace_callback(traced.append)
         return conn
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(AccessWorkflowRepository, "_connect", _traced_connect)
         AccessWorkflowRepository(upgraded_settings)
 
+    assert traced, "the second open must be recorded for this check to mean anything"
     assert not any("ALTER TABLE" in stmt or "DROP TABLE" in stmt or "_legacy" in stmt for stmt in traced)
 
 

@@ -4834,8 +4834,7 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
         );
         parse_postgres_dsn(&from_bare).expect("bare scoped DSN must parse");
 
-        let with_ci_options =
-            "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?options=-c%20search_path%3Dua_telemetry_ci";
+        let with_ci_options = "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?options=-c%20search_path%3Dua_telemetry_ci";
         let replaced = dsn_with_search_path(with_ci_options, "ua_f15_c128_abc");
         assert_eq!(
             replaced,
@@ -4846,24 +4845,35 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
             .pg_config
             .get_options()
             .expect("options must include search_path");
-        assert!(opts.contains("-c search_path=ua_f15_c128_abc"), "got: {opts}");
-        assert!(!opts.contains("ua_telemetry_ci"), "old search_path leaked: {opts}");
+        assert!(
+            opts.contains("-c search_path=ua_f15_c128_abc"),
+            "got: {opts}"
+        );
+        assert!(
+            !opts.contains("ua_telemetry_ci"),
+            "old search_path leaked: {opts}"
+        );
 
-        let with_tls_and_options =
-            "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?sslmode=require&options=-c%20search_path%3Dua_telemetry_ci&connect_timeout=5";
+        let with_tls_and_options = "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?sslmode=require&options=-c%20search_path%3Dua_telemetry_ci&connect_timeout=5";
         let preserved = dsn_with_search_path(with_tls_and_options, "ua_f15_c128_def");
         assert_eq!(
             preserved,
             "postgresql://postgres:pw@127.0.0.1:5432/ua_live_tests?sslmode=require&connect_timeout=5&options=-c%20search_path%3Dua_f15_c128_def"
         );
-        let parsed_tls =
-            parse_postgres_dsn(&preserved).expect("TLS scoped DSN with replaced options must parse");
+        let parsed_tls = parse_postgres_dsn(&preserved)
+            .expect("TLS scoped DSN with replaced options must parse");
         let opts_tls = parsed_tls
             .pg_config
             .get_options()
             .expect("TLS options must include search_path");
-        assert!(opts_tls.contains("-c search_path=ua_f15_c128_def"), "got: {opts_tls}");
-        assert!(!opts_tls.contains("ua_telemetry_ci"), "old search_path leaked: {opts_tls}");
+        assert!(
+            opts_tls.contains("-c search_path=ua_f15_c128_def"),
+            "got: {opts_tls}"
+        );
+        assert!(
+            !opts_tls.contains("ua_telemetry_ci"),
+            "old search_path leaked: {opts_tls}"
+        );
     }
 
     #[tokio::test]

@@ -307,7 +307,7 @@ async def test_contract_drain_pool_worker_fails_hopeless_timed_wait_only_once_wi
         manager.complete_task("running_task", start.isoformat())
         running.clear()
         await asyncio.wait_for(agent._contract_drain.task, timeout=2.0)
-        await _wait_for_exit(agent, timeout=2.0)
+        await _wait_for_exit(agent)
 
     assert agent.exited
     agent.send_task_error_response.assert_awaited_once()
