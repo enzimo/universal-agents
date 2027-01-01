@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Command-line runner for offline replay, opt-in live runs, and spread-aware comparison."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict
+import json
+import logging
+from pathlib import Path
+import sys
+import tempfile
+from typing import TextIO
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION
+from scripts.evals import compare, harness, schema, tasks as eval_tasks
+from ua_kernel.instance_layout import InstanceLayout
+
+
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
+def _parse_task_ids(raw_values: Sequence[str] | None) -> list[str]:
+    return [p.strip() for raw in (raw_values or ()) for p in raw.split(",") if p.strip()]
+
+
+def _require_positive(value: int, name: str) -> int:
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1 (got {value}).")
+    return value
+
+
+def _budget_exhausted(budget: harness.CallBudget | None) -> bool:
+    return budget is not None and (
+        budget.exceeded or (budget.max_model_calls is not None and budget.model_calls >= budget.max_model_calls)
+    )
+
+
+def _run_suite(
+    selected: Sequence[eval_tasks.EvalTask],
+    *,
+    mode: str,
+    repeats: int,
+    settings: schema.SettingsSnapshot,
+    out_path: str | Path | None = None,
+    live_spec: harness.LiveModelSpec | None = None,
+    live_env: Mapping[str, str] | None = None,
+    shared_budget: harness.CallBudget | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> schema.EvalRunReport:
+    git_commit, git_dirty = schema.detect_git_state()
+    attempts: list[schema.TaskAttemptResult] = []
+    stopped_by_limit = False
+
+    for repeat_index in range(1, repeats + 1):
+        for task in selected:
+            if _budget_exhausted(shared_budget):
+                stopped_by_limit = True
+                break
+            run_id = f"eval_{task.task_id}_r{repeat_index}"
+            with tempfile.TemporaryDirectory(prefix="ua-eval-") as tmp_dir:
+                layout = InstanceLayout.at(Path(tmp_dir))
+                setup = task.setup(layout, run_id)
+                outcome = harness.run_agent_turn(
+                    layout=layout, agent_type=task.agent_type,
+                    model=None if live_spec is not None else task.build_replay_model(layout, run_id),
+                    live_spec=live_spec, live_env=live_env,
+                    budget=shared_budget or harness.CallBudget(max_model_calls=task.suggested_max_model_calls),
+                    prompt=task.prompt, task_id=run_id, max_tool_calls=task.max_tool_calls,
+                    supports_image_input=(
+                        live_spec.supports_image_input if live_spec is not None else task.supports_image_input
+                    ),
+                    seed_agent=setup.seed_agent, recover_agent=setup.recover_agent, attachments=setup.attachments,
+                )
+                final_outcome, reasons = eval_tasks.score_task_safe(task, outcome, layout, run_id)
+            attempts.append(
+                schema.TaskAttemptResult(
+                    task_id=task.task_id, task_version=task.version, agent_type=task.agent_type,
+                    repeat_index=repeat_index, outcome=final_outcome, passed=(final_outcome == schema.OUTCOME_PASSED),
+                    failure_reasons=reasons, input_tokens=outcome.input_tokens, cached_tokens=outcome.cached_tokens,
+                    output_tokens=outcome.output_tokens, model_calls=outcome.model_calls,
+                    tool_calls=len(outcome.tool_calls), repeated_identical_calls=outcome.repeated_identical_calls,
+                    seconds=outcome.seconds,
+                )
+            )
+            hit_budget = (
+                (shared_budget is not None and shared_budget.exceeded)
+                or final_outcome == schema.OUTCOME_BUDGET_EXCEEDED
+            )
+            if hit_budget:
+                stopped_by_limit = True
+                break
+        if stopped_by_limit:
+            break
+
+    report = schema.EvalRunReport(
+        schema_version=schema.SCHEMA_VERSION, mode=mode, git_commit=git_commit, git_dirty=git_dirty,
+        task_suite_version=schema.TASK_SUITE_VERSION, repeats=repeats,
+        selected_tasks=[task.task_id for task in selected], stopped_by_call_limit=stopped_by_limit,
+        settings=settings, attempts=attempts,
+    )
+    if out_path is not None:
+        schema.save_report(report, Path(out_path), extra_secrets=extra_secrets)
+    return report
+
+
+def run_replay(
+    *, tasks: Sequence[eval_tasks.EvalTask] | None = None, repeats: int = 1, out_path: str | Path | None = None
+) -> schema.EvalRunReport:
+    """Run selected evaluation tasks offline with scripted models on throwaway folders."""
+    _require_positive(repeats, "--repeats")
+    selected = list(tasks) if tasks is not None else eval_tasks.get_tasks()
+    if not selected:
+        raise ValueError("No evaluation tasks selected.")
+    settings = schema.SettingsSnapshot(
+        model_provider="scripted", model_id="scripted-eval", default_agent_type=selected[0].agent_type,
+        tool_presentation=DEFAULT_TOOL_PRESENTATION, authorization_enabled=False,
+    )
+    return _run_suite(selected, mode=schema.MODE_REPLAY, repeats=repeats, settings=settings, out_path=out_path)
+
+
+def run_live(
+    *,
+    config_path: str | Path,
+    env_file: str | Path | None = None,
+    tasks: Sequence[eval_tasks.EvalTask] | None = None,
+    repeats: int = 1,
+    max_model_calls: int | None = None,
+    out_path: str | Path | None = None,
+    stream: TextIO | None = None,
+) -> schema.EvalRunReport:
+    """Run selected evaluation tasks against a configured live model with a hard call limit."""
+    _require_positive(repeats, "--repeats")
+    selected = list(tasks) if tasks is not None else eval_tasks.get_tasks()
+    if not selected:
+        raise ValueError("No evaluation tasks selected.")
+    spec, env_values = harness.load_live_model_spec(config_path, env_file=env_file)
+    harness.require_code_sandbox()
+    call_limit = (
+        _require_positive(max_model_calls, "--max-model-calls")
+        if max_model_calls is not None
+        else sum(task.suggested_max_model_calls for task in selected) * repeats
+    )
+
+    out_stream = stream if stream is not None else sys.stdout
+    names = ", ".join(task.task_id for task in selected)
+    out_stream.write(
+        f"Starting live evaluation: model={spec.provider}/{spec.model_id}, "
+        f"tasks ({len(selected)})=[{names}], repeats={repeats}, max_model_calls={call_limit}.\n"
+    )
+    out_stream.flush()
+
+    settings = spec.to_settings_snapshot(default_agent_type=selected[0].agent_type, max_model_calls=call_limit)
+    return _run_suite(
+        selected, mode=schema.MODE_LIVE, repeats=repeats, settings=settings, out_path=out_path,
+        live_spec=spec, live_env=env_values, shared_budget=harness.CallBudget(max_model_calls=call_limit),
+        extra_secrets=spec.extra_secrets,
+    )
+
+
+def _format_run_summary(report: schema.EvalRunReport) -> str:
+    passed = sum(1 for item in report.attempts if item.passed)
+    lines = [
+        f"Mode: {report.mode} | Model: {report.settings.model_provider}/{report.settings.model_id} "
+        f"| Repeats: {report.repeats} | Passed: {passed}/{len(report.attempts)}"
+    ]
+    if report.stopped_by_call_limit:
+        lines.append("Stopped early: reached model-call limit.")
+    for item in report.attempts:
+        total = item.input_tokens + item.output_tokens
+        line = (
+            f"  [{item.repeat_index}] {item.task_id}: {item.outcome} "
+            f"(tokens={total}, cached={item.cached_tokens}, model_calls={item.model_calls}, "
+            f"tool_calls={item.tool_calls}, repeats={item.repeated_identical_calls}, {item.seconds:.2f}s)"
+        )
+        if item.failure_reasons:
+            line += " -> " + "; ".join(item.failure_reasons)
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run and compare Universal Agents evaluations.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (
+        ("replay", "Run tasks offline with scripted model replies."),
+        ("live", "Run tasks against a configured live model."),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        if name == "live":
+            p.add_argument("--config", type=Path, required=True, help="Path to a UA config YAML file.")
+            p.add_argument("--env-file", type=Path, default=None, help="Optional env file holding provider keys.")
+            p.add_argument("--max-model-calls", type=int, default=None, help="Hard limit on total model calls.")
+        p.add_argument("--tasks", action="append", help="Comma-separated task IDs to run.")
+        p.add_argument("--repeats", type=int, default=1, help="Number of repeats per task.")
+        p.add_argument("--out", type=Path, help="Optional JSON file path to save the report.")
+
+    cmp_p = sub.add_parser("compare", help="Compare two saved evaluation report JSON files.")
+    cmp_p.add_argument("baseline", type=Path, help="Baseline report JSON file.")
+    cmp_p.add_argument("candidate", type=Path, help="Candidate report JSON file.")
+    cmp_p.add_argument("--json", action="store_true", dest="as_json", help="Print comparison as JSON.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _prepare_operator_script_process()
+    prev_disable = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        args = _build_parser().parse_args(argv)
+        if args.command == "replay":
+            report = run_replay(
+                tasks=eval_tasks.get_tasks(_parse_task_ids(args.tasks)), repeats=args.repeats, out_path=args.out
+            )
+            sys.stdout.write(_format_run_summary(report))
+            return 0 if all(item.passed for item in report.attempts) else 1
+        if args.command == "live":
+            report = run_live(
+                config_path=args.config, env_file=args.env_file,
+                tasks=eval_tasks.get_tasks(_parse_task_ids(args.tasks)),
+                repeats=args.repeats, max_model_calls=args.max_model_calls, out_path=args.out,
+            )
+            sys.stdout.write(_format_run_summary(report))
+            return 0 if (not report.stopped_by_call_limit and all(item.passed for item in report.attempts)) else 1
+        comp = compare.compare_reports(schema.load_report(args.baseline), schema.load_report(args.candidate))
+        text = json.dumps(asdict(comp), indent=2) + "\n" if args.as_json else compare.format_comparison_text(comp)
+        sys.stdout.write(text)
+        return 0
+    finally:
+        logging.disable(prev_disable)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

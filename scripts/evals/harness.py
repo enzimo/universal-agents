@@ -381,8 +381,14 @@ class ScriptedEvalModel(Model):
     def _build_reply_events(self, step_idx: int, reply: ScriptedReply, tool_names: Sequence[str]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = [{"messageStart": {"role": "assistant"}}]
         if reply.tool_calls:
+            offered = set(tool_names)
             for idx, call in enumerate(reply.tool_calls):
-                events.extend(self._tool_use_events(idx, call.tool_use_id or f"eval_tu_{step_idx}_{idx}", call.name, json.dumps(call.inputs)))
+                name, inputs = call.name, call.inputs
+                if name not in offered and "call_tool" in offered:
+                    name, inputs = "call_tool", {"name": call.name, "inputs": call.inputs}
+                events.extend(
+                    self._tool_use_events(idx, call.tool_use_id or f"eval_tu_{step_idx}_{idx}", name, json.dumps(inputs))
+                )
             stop_reason = "tool_use"
         elif (decision_tool := next((n for n in tool_names if n in _STRUCTURED_OUTPUT_TOOL_NAMES), None)) is not None:
             payload = json.dumps({

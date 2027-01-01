@@ -5191,6 +5191,7 @@ def test_ua_kernel_agent_role_protocols_stay_narrow_and_public() -> None:
 
 _MAX_UA_KERNEL_PORT_PROTOCOL_MEMBERS = 10
 _WIRED_OPERATOR_SCRIPTS: tuple[str, ...] = (
+    "scripts.agent_evals",
     "scripts.capture_postgres_schema",
     "scripts.check_skill_tool_names",
     "scripts.export_gateway_transcript_contract",

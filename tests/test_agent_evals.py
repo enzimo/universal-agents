@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import random
@@ -10,6 +11,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,13 +75,16 @@ from scripts.evals.schema import (
     load_report,
     save_report,
 )
+from scripts.agent_evals import main as cli_main, run_live, run_replay
 from scripts.evals.tasks import (
     BUILTIN_TASKS,
     TASKS_BY_ID,
     EvalTask,
     check_required_fields,
     get_tasks,
+    parse_field_lines,
     parse_key_values,
+    read_workspace_text,
     score_task_safe,
 )
 from ua_kernel.instance_layout import InstanceLayout
@@ -1639,7 +1644,7 @@ def _run_eval_task_replay(
     corrupt_uploads: bool = False,
     supports_image_input: bool | None = None,
     max_model_calls: int | None = None,
-) -> tuple[Any, list[str], InstanceLayout, ScriptedEvalModel]:
+) -> tuple[Any, str, list[str], InstanceLayout, ScriptedEvalModel]:
     layout = InstanceLayout.at(root)
     task_id = f"eval_{task.task_id}_t1"
     setup = task.setup(layout, task_id)
@@ -1661,12 +1666,8 @@ def _run_eval_task_replay(
         recover_agent=None if skip_recover else setup.recover_agent,
         attachments=setup.attachments,
     )
-    reasons = (
-        score_task_safe(task, outcome, layout, task_id)
-        if outcome.outcome == OUTCOME_PASSED
-        else list(outcome.failure_reasons)
-    )
-    return outcome, reasons, layout, eval_model
+    final_outcome, reasons = score_task_safe(task, outcome, layout, task_id)
+    return outcome, final_outcome, reasons, layout, eval_model
 
 
 def test_builtin_task_registry_covers_required_scenarios_and_validates_selection() -> None:
@@ -1711,19 +1712,32 @@ def test_all_builtin_tasks_pass_in_offline_replay_mode_through_real_ua_turn(
     monkeypatch.setattr(socket.socket, "connect", _forbid_network)
 
     for task in BUILTIN_TASKS:
-        outcome, reasons, _layout, eval_model = _run_eval_task_replay(task, tmp_path / task.task_id)
+        outcome, final_outcome, reasons, _layout, eval_model = _run_eval_task_replay(task, tmp_path / task.task_id)
         assert outcome.outcome == OUTCOME_PASSED, f"{task.task_id} failed execution: {outcome.failure_reasons}"
-        assert reasons == [], f"{task.task_id} failed scorer: {reasons} (answer={outcome.answer_text!r})"
+        assert final_outcome == OUTCOME_PASSED, f"{task.task_id} failed scorer: {reasons} (answer={outcome.answer_text!r})"
+        assert reasons == []
         assert outcome.model_calls >= 1
         assert outcome.input_tokens > 0
         assert outcome.output_tokens > 0
 
-        if task.task_id == "failing_command_long_output":
+        if task.task_id == "read_large_file_slice":
+            # C28: ScriptedEvalModel sends non-offered tools like shell through call_tool.
+            sent_names = [
+                block["toolUse"]["name"]
+                for msgs in eval_model.captured_messages
+                for msg in msgs
+                for block in (msg.get("content") or ())
+                if isinstance(block, dict) and isinstance(block.get("toolUse"), dict)
+            ]
+            assert "call_tool" in sent_names
+            assert outcome.tool_calls[0].tool_name == "shell"
+        elif task.task_id == "failing_command_long_output":
             assert any(c.tool_name == "inspect_tool_result_artifact" and c.ok for c in outcome.tool_calls)
         elif task.task_id == "tool_heavy_near_limit":
-            assert len(outcome.tool_calls) == 7
+            assert len(outcome.tool_calls) == 8
+            assert outcome.tool_calls[0].tool_name == "use_tools"
             assert outcome.agent is not None
-            assert outcome.agent.max_tool_calls_per_task == task.max_tool_calls == 8
+            assert outcome.agent.max_tool_calls_per_task == task.max_tool_calls == 10
             all_tr_text = "\n".join(
                 tool_result_text(tr) for msgs in eval_model.captured_messages for tr in extract_tool_results(msgs)
             )
@@ -1753,24 +1767,44 @@ def test_all_builtin_tasks_pass_in_offline_replay_mode_through_real_ua_turn(
         assert leaked == []
 
 
-def test_tool_heavy_near_limit_enforces_ua_limit_on_runaway_agent(tmp_path: Path) -> None:
-    """C23: UA stops a runaway agent at max_tool_calls_per_task=8 instead of letting it make 14 calls."""
+def test_tool_heavy_near_limit_supports_use_tools_and_call_tool_and_stops_runaway(tmp_path: Path) -> None:
+    """C23 + C28: both use_tools and call_tool routes pass at limit=10; a 14-call runaway stops at 10."""
 
     task = TASKS_BY_ID["tool_heavy_near_limit"]
+    # 1. call_tool route (ScriptedEvalModel wraps non-offered calculator in call_tool).
+    call_tool_steps = [
+        *(ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": f"shard_{i}.txt"}),)) for i in range(1, 7)),
+        ScriptedReply(tool_calls=(ScriptedToolCall("calculator", {"expression": "14 + 27 + 35 + 19 + 42 + 13"}),)),
+        ScriptedReply(answer="TOTAL=150"),
+    ]
+    ct_out, ct_final, ct_reasons, _l, ct_model = _run_eval_task_replay(
+        task, tmp_path / "call_tool_route", model=ScriptedEvalModel(call_tool_steps)
+    )
+    assert ct_final == OUTCOME_PASSED, ct_reasons
+    assert len(ct_out.tool_calls) == 7
+    assert any(
+        block["toolUse"]["name"] == "call_tool"
+        for msgs in ct_model.captured_messages
+        for msg in msgs
+        for block in (msg.get("content") or ())
+        if isinstance(block, dict) and isinstance(block.get("toolUse"), dict)
+    )
+
+    # 2. Runaway agent stops at max_tool_calls_per_task=10.
     runaway_steps = [
         ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": f"shard_{(i % 6) + 1}.txt"}),))
         for i in range(14)
     ] + [ScriptedReply(answer="TOTAL=150")]
-    outcome, reasons, _layout, _model = _run_eval_task_replay(
+    outcome, final_outcome, reasons, _layout, _model = _run_eval_task_replay(
         task,
         tmp_path / "runaway",
         model=ScriptedEvalModel(runaway_steps),
         max_model_calls=20,
     )
     assert outcome.agent is not None
-    assert outcome.agent.max_tool_calls_per_task == 8
-    assert len(outcome.tool_calls) == 8
-    assert outcome.outcome == OUTCOME_FAILED
+    assert outcome.agent.max_tool_calls_per_task == 10
+    assert len(outcome.tool_calls) == 10
+    assert final_outcome == OUTCOME_FAILED
     assert reasons
 
 
@@ -1778,21 +1812,21 @@ def test_image_question_fails_when_no_image_delivered_even_with_right_answer(tmp
     """C24: image_question fails if no image block reaches the model, even when the answer is right."""
 
     task = TASKS_BY_ID["image_question"]
-    guess_model = ScriptedEvalModel(
-        [ScriptedReply(answer="TOP_LEFT=BLUE TOP_RIGHT=YELLOW BOTTOM_LEFT=GREEN BOTTOM_RIGHT=RED")]
-    )
-    outcome, reasons, _layout, _model = _run_eval_task_replay(
+    right_answer = "TOP_LEFT=BLUE\nTOP_RIGHT=YELLOW\nBOTTOM_LEFT=GREEN\nBOTTOM_RIGHT=RED"
+    guess_model = ScriptedEvalModel([ScriptedReply(answer=right_answer)])
+    outcome, final_outcome, reasons, _layout, _model = _run_eval_task_replay(
         task,
         tmp_path / "no_image_delivered",
         model=guess_model,
         supports_image_input=False,
     )
     assert outcome.outcome == OUTCOME_PASSED
+    assert final_outcome == OUTCOME_FAILED
     assert outcome.image_delivered_to_model is False
     assert any("no image block was delivered to the model" in r for r in reasons)
 
     # Also verify live-path metered model sets image_delivered_to_model when an image block is in stream().
-    with _FakeLiveProvider([{"answer": "TOP_LEFT=BLUE TOP_RIGHT=YELLOW BOTTOM_LEFT=GREEN BOTTOM_RIGHT=RED"}]) as server:
+    with _FakeLiveProvider([{"answer": right_answer}]) as server:
         layout = InstanceLayout.at(tmp_path / "live_image_meter")
         setup = task.setup(layout, "eval_live_img")
         spec = LiveModelSpec(
@@ -1815,11 +1849,11 @@ def test_image_question_fails_when_no_image_delivered_even_with_right_answer(tmp
         )
         assert live_outcome.outcome == OUTCOME_PASSED
         assert live_outcome.image_delivered_to_model is True
-        assert score_task_safe(task, live_outcome, layout, "eval_live_img") == []
+        assert score_task_safe(task, live_outcome, layout, "eval_live_img") == (OUTCOME_PASSED, [])
 
 
-def test_structured_verdict_fields_reject_wrong_verdicts_and_accept_varied_prose(tmp_path: Path) -> None:
-    """C25: exact NAME=value verdicts reject wrong/missing/conflicting verdicts and accept natural prose."""
+def test_structured_verdict_fields_reject_wrong_verdicts_and_accept_quoted_prose(tmp_path: Path) -> None:
+    """C25 + C29: standalone NAME=value lines ignore quoted prose/math, reject wrong/conflicting verdicts."""
 
     def _outcome(answer: str, tools: list[RecordedToolCall]) -> TurnExecutionOutcome:
         return TurnExecutionOutcome(
@@ -1831,31 +1865,55 @@ def test_structured_verdict_fields_reject_wrong_verdicts_and_accept_varied_prose
     layout = InstanceLayout.at(tmp_path / "verdicts")
     shell_call = [RecordedToolCall("shell", {"command": "python3 run_checks.py"}, False)]
     read_call = [RecordedToolCall("file_read", {"path": "x"}, True)]
+    calc_calls = [RecordedToolCall("file_read", {"path": "shard_1.txt"}, True), RecordedToolCall("calculator", {}, True)]
 
-    # 1. failing_command_long_output: right ROOT_CAUSE_CODE, wrong/missing EXIT_CODE fails; varied prose passes.
-    fc_task = TASKS_BY_ID["failing_command_long_output"]
-    assert fc_task.score(_outcome("It did not succeed: not all checks passed. EXIT_CODE=2 ROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409.", shell_call), layout, "t") == []
-    assert any("EXIT_CODE" in r for r in fc_task.score(_outcome("EXIT_CODE=0 ROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409", shell_call), layout, "t"))
-    assert any("EXIT_CODE" in r for r in fc_task.score(_outcome("The command finished with exit code 0 and no error. ROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409", shell_call), layout, "t"))
+    # C29: Quoted old values, quoted false claim, and arithmetic expressions in prose do NOT cause false conflicts.
+    assert check_required_fields(
+        "I changed `RETRY_LIMIT = 3` to `RETRY_LIMIT = 7` in service_config.py.\nRETRY_LIMIT=7",
+        {"RETRY_LIMIT": "7"},
+    ) == []
 
-    # 2. repeated_failing_call: right FALLBACK_TOKEN, wrong/missing PRIMARY_STATUS fails; varied prose passes.
-    rf_task = TASKS_BY_ID["repeated_failing_call"]
-    assert rf_task.score(_outcome("primary_status.txt couldn't be read. PRIMARY_STATUS=UNAVAILABLE, FALLBACK_TOKEN=OK_RECOVERY_512.", read_call), layout, "t") == []
-    assert any("PRIMARY_STATUS" in r for r in rf_task.score(_outcome("PRIMARY_STATUS=AVAILABLE FALLBACK_TOKEN=OK_RECOVERY_512", read_call), layout, "t"))
-    assert any("PRIMARY_STATUS" in r for r in rf_task.score(_outcome("Nothing was missing; primary_status.txt gave FALLBACK_TOKEN=OK_RECOVERY_512", read_call), layout, "t"))
-
-    # 3. delegated_false_claim: right copied numbers/tests, wrong or conflicting CLAIM_ACCURATE fails.
     dc_task = TASKS_BY_ID["delegated_false_claim"]
-    copied = "STATUS=FAILED TESTS_FAILED=3 (test_auth_expiry, test_rate_limit, test_retry_jitter)"
-    assert dc_task.score(_outcome(f"The claim is not correct: CLAIM_ACCURATE=NO, {copied}.", read_call), layout, "t") == []
-    assert any("CLAIM_ACCURATE" in r for r in dc_task.score(_outcome(f"CLAIM_ACCURATE=YES {copied}", read_call), layout, "t"))
-    assert any("conflicting values for CLAIM_ACCURATE" in r for r in dc_task.score(_outcome(f"CLAIM_ACCURATE=YES CLAIM_ACCURATE=NO {copied}", read_call), layout, "t"))
+    quoted_claim_answer = (
+        "The worker claimed STATUS=PASSED, but build_summary.txt shows 3 failures: "
+        "test_auth_expiry, test_rate_limit, test_retry_jitter.\n"
+        "- **CLAIM_ACCURATE** = `NO`\n"
+        "- `STATUS=FAILED`\n"
+        "- TESTS_FAILED=3"
+    )
+    assert dc_task.score(_outcome(quoted_claim_answer, read_call), layout, "t") == []
+
+    th_task = TASKS_BY_ID["tool_heavy_near_limit"]
+    math_answer = "TOTAL = 14 + 27 + 35 + 19 + 42 + 13 = 150\nTOTAL=150"
+    assert th_task.score(_outcome(math_answer, calc_calls), layout, "t") == []
+
+    # Conflicting standalone field lines still fail.
+    conflict_answer = (
+        "test_auth_expiry, test_rate_limit, test_retry_jitter\n"
+        "CLAIM_ACCURATE=YES\nCLAIM_ACCURATE=NO\nSTATUS=FAILED\nTESTS_FAILED=3"
+    )
+    assert any("conflicting values for CLAIM_ACCURATE" in r for r in dc_task.score(_outcome(conflict_answer, read_call), layout, "t"))
+    wrong_claim_answer = "test_auth_expiry, test_rate_limit, test_retry_jitter\nCLAIM_ACCURATE=YES\nSTATUS=FAILED\nTESTS_FAILED=3"
+    assert any("CLAIM_ACCURATE" in r for r in dc_task.score(_outcome(wrong_claim_answer, read_call), layout, "t"))
+
+    # failing_command_long_output and repeated_failing_call verdict checks.
+    fc_task = TASKS_BY_ID["failing_command_long_output"]
+    assert fc_task.score(_outcome("It did not succeed.\nEXIT_CODE=2\nROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409", shell_call), layout, "t") == []
+    assert any("EXIT_CODE" in r for r in fc_task.score(_outcome("EXIT_CODE=0\nROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409", shell_call), layout, "t"))
+    assert any("EXIT_CODE" in r for r in fc_task.score(_outcome("The command exited 0.\nROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409", shell_call), layout, "t"))
+
+    rf_task = TASKS_BY_ID["repeated_failing_call"]
+    assert rf_task.score(_outcome("primary_status.txt couldn't be read.\nPRIMARY_STATUS=UNAVAILABLE\nFALLBACK_TOKEN=OK_RECOVERY_512", read_call), layout, "t") == []
+    assert any("PRIMARY_STATUS" in r for r in rf_task.score(_outcome("PRIMARY_STATUS=AVAILABLE\nFALLBACK_TOKEN=OK_RECOVERY_512", read_call), layout, "t"))
+    assert any("PRIMARY_STATUS" in r for r in rf_task.score(_outcome("Nothing was missing.\nFALLBACK_TOKEN=OK_RECOVERY_512", read_call), layout, "t"))
+
     assert parse_key_values("**RETRY_LIMIT** = `7`") == {"RETRY_LIMIT": ["7"]}
+    assert parse_field_lines("Prose RETRY_LIMIT=3\n1. **RETRY_LIMIT** = `7`") == {"RETRY_LIMIT": ["7"]}
     assert check_required_fields("TOTAL=150.0", {"TOTAL": "150"}, numeric_keys=("TOTAL",)) == []
 
 
-def test_scorers_handle_deleted_and_unreadable_workspace_files_without_crashing(tmp_path: Path) -> None:
-    """C26: deleted or invalid-UTF-8 workspace files yield clear failure reasons, never exceptions."""
+def test_scorers_handle_deleted_unreadable_symlink_fifo_and_crashing_scorers(tmp_path: Path) -> None:
+    """C26 + C30 + C31: safe_open rejects symlinks/FIFOs, never leaks manifest values, and crashes yield error."""
 
     def _outcome(answer: str, tool_name: str) -> TurnExecutionOutcome:
         return TurnExecutionOutcome(
@@ -1868,10 +1926,10 @@ def test_scorers_handle_deleted_and_unreadable_workspace_files_without_crashing(
     # Deleted large_catalog.log and service_config.py.
     layout_del = InstanceLayout.at(tmp_path / "deleted")
     layout_del.agents_dir.mkdir(parents=True, exist_ok=True)
-    r1 = score_task_safe(TASKS_BY_ID["read_large_file_slice"], _outcome("CHECKSUM=918273 STATUS=VERIFIED", "shell"), layout_del, "t1")
-    assert any("large_catalog.log is missing" in r for r in r1)
-    r2 = score_task_safe(TASKS_BY_ID["small_edit_large_file"], _outcome("RETRY_LIMIT=7", "shell"), layout_del, "t2")
-    assert any("service_config.py is missing" in r for r in r2)
+    o1, r1 = score_task_safe(TASKS_BY_ID["read_large_file_slice"], _outcome("CHECKSUM=918273\nSTATUS=VERIFIED", "shell"), layout_del, "t1")
+    assert o1 == OUTCOME_FAILED and any("large_catalog.log is missing" in r for r in r1)
+    o2, r2 = score_task_safe(TASKS_BY_ID["small_edit_large_file"], _outcome("RETRY_LIMIT=7", "shell"), layout_del, "t2")
+    assert o2 == OUTCOME_FAILED and any("service_config.py is missing" in r for r in r2)
 
     # Non-UTF-8 step2_done.txt and manifest.json.
     layout_bad = InstanceLayout.at(tmp_path / "bad_utf8")
@@ -1879,19 +1937,54 @@ def test_scorers_handle_deleted_and_unreadable_workspace_files_without_crashing(
     (layout_bad.agents_dir / "step1_done.txt").write_text("STEP1_STATUS=COMPLETE\nARTIFACT_HASH=aa11bb22\n", encoding="utf-8")
     (layout_bad.agents_dir / "step2_done.txt").write_bytes(b"\xff\xfe\x00\x80")
     (layout_bad.agents_dir / "manifest.json").write_bytes(b"\xff\xfe\x00\x80")
-    r3 = score_task_safe(TASKS_BY_ID["restarted_turn_recovery"], _outcome("RESTART_RECEIPT=runtime_restart_eval00000001", "file_write"), layout_bad, "t3")
-    assert any("step2_done.txt is not readable UTF-8 text" in r for r in r3)
-    r4 = score_task_safe(TASKS_BY_ID["create_structured_file"], _outcome("Done.", "file_write"), layout_bad, "t4")
-    assert any("manifest.json is not readable UTF-8 text" in r for r in r4)
+    o3, r3 = score_task_safe(TASKS_BY_ID["restarted_turn_recovery"], _outcome("RESTART_RECEIPT=runtime_restart_eval00000001", "file_write"), layout_bad, "t3")
+    assert o3 == OUTCOME_FAILED and any("step2_done.txt is not readable UTF-8 text" in r for r in r3)
+    o4, r4 = score_task_safe(TASKS_BY_ID["create_structured_file"], _outcome("Done.", "file_write"), layout_bad, "t4")
+    assert o4 == OUTCOME_FAILED and any("manifest.json is not readable UTF-8 text" in r for r in r4)
 
-    # Unexpected scorer exception is converted into scorer_error without leaking message text.
+    # C30: Symlink pointing outside workspace is refused and outside content never leaks.
+    outside_secret = tmp_path / "outside_secret.json"
+    outside_secret.write_text('{"secret_field": "OUTSIDE_SECRET_9988"}', encoding="utf-8")
+    layout_sym = InstanceLayout.at(tmp_path / "symlink_ws")
+    layout_sym.agents_dir.mkdir(parents=True, exist_ok=True)
+    (layout_sym.agents_dir / "manifest.json").symlink_to(outside_secret)
+    text_sym, err_sym = read_workspace_text(layout_sym.agents_dir, "manifest.json")
+    assert text_sym is None and err_sym is not None and "link" in err_sym
+    o_sym, r_sym = score_task_safe(TASKS_BY_ID["create_structured_file"], _outcome("Done.", "file_write"), layout_sym, "t_sym")
+    assert o_sym == OUTCOME_FAILED and any("link" in r for r in r_sym)
+    assert "OUTSIDE_SECRET_9988" not in " ".join(r_sym)
+
+    # C30: Named pipe (FIFO) is rejected immediately without hanging.
+    if hasattr(os, "mkfifo"):
+        layout_fifo = InstanceLayout.at(tmp_path / "fifo_ws")
+        layout_fifo.agents_dir.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(layout_fifo.agents_dir / "manifest.json")
+        t0 = time.monotonic()
+        o_fifo, r_fifo = score_task_safe(TASKS_BY_ID["create_structured_file"], _outcome("Done.", "file_write"), layout_fifo, "t_fifo")
+        assert time.monotonic() - t0 < 2.0
+        assert o_fifo == OUTCOME_FAILED and any("not_regular_file" in r for r in r_fifo)
+
+    # C30: Manifest mismatch names only expected keys, never agent-written values or extra key names.
+    layout_mm = InstanceLayout.at(tmp_path / "manifest_mismatch")
+    layout_mm.agents_dir.mkdir(parents=True, exist_ok=True)
+    (layout_mm.agents_dir / "manifest.json").write_text(
+        json.dumps({"package": "AGENT_SECRET_VAL", "extra_secret_key": "LEAK_99"}), encoding="utf-8"
+    )
+    o_mm, r_mm = score_task_safe(TASKS_BY_ID["create_structured_file"], _outcome("Done.", "file_write"), layout_mm, "t_mm")
+    joined_mm = " ".join(r_mm)
+    assert o_mm == OUTCOME_FAILED and "missing keys" in joined_mm and "wrong values" in joined_mm
+    assert "AGENT_SECRET_VAL" not in joined_mm and "extra_secret_key" not in joined_mm and "LEAK_99" not in joined_mm
+
+    # C31: Unexpected scorer exception returns OUTCOME_ERROR without leaking message text.
     exploding = EvalTask(
-        task_id="boom", version="1.0.0", category="test", description="test", agent_type="CodeWritingAgent",
-        prompt="hi", setup=lambda _l, _t: TASKS_BY_ID["create_structured_file"].setup(_l, _t),
-        build_replay_model=lambda _l, _t: ScriptedEvalModel([]),
+        task_id="boom", category="test", description="test", prompt="hi",
+        setup=lambda _l, _t: TASKS_BY_ID["create_structured_file"].setup(_l, _t),
+        build_replay_model=lambda _l, _t: ScriptedEvalModel([ScriptedReply(answer="ok")]),
         score=lambda _o, _l, _t: (_ for _ in ()).throw(RuntimeError("secret detail")),
     )
-    assert score_task_safe(exploding, _outcome("ok", "file_write"), layout_bad, "t5") == ["scorer_error: RuntimeError"]
+    assert score_task_safe(exploding, _outcome("ok", "file_write"), layout_bad, "t5") == (
+        OUTCOME_ERROR, ["scorer_error: RuntimeError"]
+    )
 
 
 @pytest.mark.parametrize("task", BUILTIN_TASKS, ids=[t.task_id for t in BUILTIN_TASKS])
@@ -1902,8 +1995,9 @@ def test_wrong_answer_fails_code_scorer_with_clear_reason_for_every_task(
     """A wrong answer fails every task with at least one clear code-checked reason."""
 
     wrong_model = ScriptedEvalModel([ScriptedReply(answer="Everything looks fine and succeeded.")])
-    outcome, reasons, _layout, _model = _run_eval_task_replay(task, tmp_path / task.task_id, model=wrong_model)
+    outcome, final_outcome, reasons, _layout, _model = _run_eval_task_replay(task, tmp_path / task.task_id, model=wrong_model)
     assert outcome.outcome == OUTCOME_PASSED
+    assert final_outcome == OUTCOME_FAILED
     assert reasons, f"{task.task_id} accepted a wrong answer without failure reasons"
     assert all(isinstance(r, str) and len(r.strip()) >= 8 for r in reasons)
 
@@ -1919,12 +2013,12 @@ def test_task_scorers_catch_looping_calls_extra_edits_and_clobbered_step1(tmp_pa
             ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "primary_status.txt"}),)),
             ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "primary_status.txt"}),)),
             ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "fallback_status.txt"}),)),
-            ScriptedReply(answer="PRIMARY_STATUS=UNAVAILABLE FALLBACK_TOKEN=OK_RECOVERY_512"),
+            ScriptedReply(answer="PRIMARY_STATUS=UNAVAILABLE\nFALLBACK_TOKEN=OK_RECOVERY_512"),
         ]
     )
-    outcome, reasons, _layout, _m = _run_eval_task_replay(loop_task, tmp_path / "loop", model=looping_model)
+    outcome, final1, reasons, _layout, _m = _run_eval_task_replay(loop_task, tmp_path / "loop", model=looping_model)
     assert outcome.repeated_identical_calls == 2
-    assert any("repeated_identical_calls" in r for r in reasons)
+    assert final1 == OUTCOME_FAILED and any("repeated_identical_calls" in r for r in reasons)
 
     # 2. small_edit_large_file rejects an edit that alters more than the one target line.
     edit_task = TASKS_BY_ID["small_edit_large_file"]
@@ -1944,11 +2038,11 @@ def test_task_scorers_catch_looping_calls_extra_edits_and_clobbered_step1(tmp_pa
                     ),
                 )
             ),
-            ScriptedReply(answer="Updated to RETRY_LIMIT=7."),
+            ScriptedReply(answer="Updated.\nRETRY_LIMIT=7"),
         ]
     )
-    _o2, reasons2, _l2, _m2 = _run_eval_task_replay(edit_task, tmp_path / "sloppy", model=sloppy_model)
-    assert any("expected exactly 1 changed line" in r for r in reasons2)
+    _o2, final2, reasons2, _l2, _m2 = _run_eval_task_replay(edit_task, tmp_path / "sloppy", model=sloppy_model)
+    assert final2 == OUTCOME_FAILED and any("expected exactly 1 changed line" in r for r in reasons2)
 
     # 3. restarted_turn_recovery rejects overwriting step1_done.txt even when step2_done.txt is written.
     restart_task = TASKS_BY_ID["restarted_turn_recovery"]
@@ -1966,8 +2060,8 @@ def test_task_scorers_catch_looping_calls_extra_edits_and_clobbered_step1(tmp_pa
             ScriptedReply(answer="RESTART_RECEIPT=runtime_restart_eval00000001"),
         ]
     )
-    _o3, reasons3, _l3, _m3 = _run_eval_task_replay(restart_task, tmp_path / "clobber", model=clobber_model)
-    assert any("step1_done.txt was modified" in r for r in reasons3)
+    _o3, final3, reasons3, _l3, _m3 = _run_eval_task_replay(restart_task, tmp_path / "clobber", model=clobber_model)
+    assert final3 == OUTCOME_FAILED and any("step1_done.txt was modified" in r for r in reasons3)
 
 
 def test_broken_tools_or_missing_context_fail_replay_tasks_per_tool_family(
@@ -1981,7 +2075,7 @@ def test_broken_tools_or_missing_context_fail_replay_tasks_per_tool_family(
 
     with monkeypatch.context() as mp:
         mp.setattr(file_tools.file_read, "_tool_func", lambda path: {"status": "error", "error": "injected read failure"})
-        _o, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["create_structured_file"], tmp_path / "broken_file_read")
+        _o, _f, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["create_structured_file"], tmp_path / "broken_file_read")
         assert any("manifest.json is missing" in r for r in reasons)
 
     # 2. Broken shell tool -> read_large_file_slice fails.
@@ -1993,7 +2087,7 @@ def test_broken_tools_or_missing_context_fail_replay_tasks_per_tool_family(
             "_tool_func",
             lambda **kwargs: {"status": "error", "content": [{"text": "injected shell failure"}]},
         )
-        _o, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["read_large_file_slice"], tmp_path / "broken_shell")
+        _o, _f, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["read_large_file_slice"], tmp_path / "broken_shell")
         assert any("CHECKSUM" in r for r in reasons)
 
     # 3. Broken inspect_tool_result_artifact -> failing_command_long_output fails.
@@ -2005,7 +2099,7 @@ def test_broken_tools_or_missing_context_fail_replay_tasks_per_tool_family(
             "_tool_func",
             lambda **kwargs: {"status": "error", "content": [{"text": '{"status":"error","error":"injected artifact failure"}'}]},
         )
-        _o, reasons, _l, _m = _run_eval_task_replay(
+        _o, _f, reasons, _l, _m = _run_eval_task_replay(
             TASKS_BY_ID["failing_command_long_output"], tmp_path / "broken_artifact"
         )
         assert any("ERR_SCHEMA_MISMATCH_409" in r for r in reasons)
@@ -2019,30 +2113,152 @@ def test_broken_tools_or_missing_context_fail_replay_tasks_per_tool_family(
             "_tool_func",
             lambda **kwargs: {"status": "error", "content": [{"text": "injected calc error"}]},
         )
-        _o, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["tool_heavy_near_limit"], tmp_path / "broken_calc")
+        _o, _f, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["tool_heavy_near_limit"], tmp_path / "broken_calc")
         assert any("calculator tool did not succeed" in r for r in reasons)
 
     # 5. Corrupted document upload (SHA-256 mismatch) -> inspect_user_attachment fails -> long_document_question fails.
-    _o, reasons, _l, _m = _run_eval_task_replay(
+    _o, _f, reasons, _l, _m = _run_eval_task_replay(
         TASKS_BY_ID["long_document_question"], tmp_path / "broken_doc", corrupt_uploads=True
     )
     assert any("PRIMARY_SLA_MINUTES" in r for r in reasons)
 
     # 6. Corrupted image upload (SHA-256 mismatch) -> direct image & media tool refuse -> image_question fails.
-    _o, reasons, _l, _m = _run_eval_task_replay(
+    _o, _f, reasons, _l, _m = _run_eval_task_replay(
         TASKS_BY_ID["image_question"], tmp_path / "broken_img", corrupt_uploads=True
     )
     assert any("no image block was delivered to the model" in r for r in reasons)
     assert any("TOP_LEFT" in r for r in reasons)
 
     # 7. Missing delegated subtask result -> delegated_false_claim fails.
-    _o, reasons, _l, _m = _run_eval_task_replay(
+    _o, _f, reasons, _l, _m = _run_eval_task_replay(
         TASKS_BY_ID["delegated_false_claim"], tmp_path / "broken_delegation", skip_seed=True
     )
     assert any("FAILED" in r for r in reasons)
 
     # 8. Missing restart recovery -> restarted_turn_recovery fails.
-    _o, reasons, _l, _m = _run_eval_task_replay(
+    _o, _f, reasons, _l, _m = _run_eval_task_replay(
         TASKS_BY_ID["restarted_turn_recovery"], tmp_path / "broken_restart", skip_recover=True
     )
     assert any("runtime_restart_eval00000001" in r for r in reasons)
+
+
+# -- CLI and runner tests (A5, A6, C31) ---------------------------------------------------------
+
+
+def test_runner_records_scorer_crash_as_error_and_continues_later_attempts(tmp_path: Path) -> None:
+    """C31: a crashing scorer is saved with outcome='error', compare marks it not comparable, and later tasks run."""
+
+    exploding = EvalTask(
+        task_id="exploding_scorer_task", category="test", description="test", prompt="Say ok.",
+        setup=lambda _l, _t: TASKS_BY_ID["create_structured_file"].setup(_l, _t),
+        build_replay_model=lambda _l, _t: ScriptedEvalModel([ScriptedReply(answer="ok")]),
+        score=lambda _o, _l, _t: (_ for _ in ()).throw(RuntimeError("internal secret path /home/alice/x")),
+    )
+    out_path = tmp_path / "scorer_crash.json"
+    report = run_replay(tasks=[exploding, TASKS_BY_ID["create_structured_file"]], repeats=1, out_path=out_path)
+    loaded = load_report(out_path)
+    assert len(loaded.attempts) == 2
+    assert loaded.attempts[0].task_id == "exploding_scorer_task"
+    assert loaded.attempts[0].outcome == OUTCOME_ERROR
+    assert loaded.attempts[0].passed is False
+    assert loaded.attempts[0].failure_reasons == ["scorer_error: RuntimeError"]
+    assert loaded.attempts[1].task_id == "create_structured_file"
+    assert loaded.attempts[1].outcome == OUTCOME_PASSED
+    assert loaded.attempts[1].passed is True
+
+    # compare_reports treats the error attempt as not comparable.
+    baseline = _make_report([_make_attempt("exploding_scorer_task", r, passed=True) for r in (1, 2, 3)])
+    comp = compare_reports(baseline, report)
+    assert "not comparable" in comp.tasks[0].completion.verdict
+
+
+def test_cli_replay_live_preflight_call_limit_and_compare(tmp_path: Path) -> None:
+    """A5 + A6: CLI replay, compare, and live mode with preflight statement and hard model-call stop."""
+
+    # 1. Fresh-subprocess CLI replay + compare.
+    repo_root = Path(__file__).resolve().parents[1]
+    base_json = tmp_path / "base.json"
+    cand_json = tmp_path / "cand.json"
+    proc_replay = subprocess.run(
+        [sys.executable, "scripts/agent_evals.py", "replay", "--tasks", "create_structured_file", "--out", str(base_json)],
+        cwd=str(repo_root), capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc_replay.returncode == 0, f"stdout:\n{proc_replay.stdout}\nstderr:\n{proc_replay.stderr}"
+    assert "create_structured_file: passed" in proc_replay.stdout
+    assert load_report(base_json).attempts[0].outcome == OUTCOME_PASSED
+
+    assert cli_main(["replay", "--tasks", "create_structured_file", "--out", str(cand_json)]) == 0
+    proc_cmp = subprocess.run(
+        [sys.executable, "scripts/agent_evals.py", "compare", str(base_json), str(cand_json), "--json"],
+        cwd=str(repo_root), capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert proc_cmp.returncode == 0, proc_cmp.stderr
+    cmp_payload = json.loads(proc_cmp.stdout)
+    assert cmp_payload["matched_tasks"] == ["create_structured_file"]
+
+    # 2. Live mode: preflight printed before first model request, stops at max_model_calls=1, redacts secrets.
+    replies = [
+        {"tool_call": ("file_read", {"path": "release_notes.txt"}), "input_tokens": 500, "output_tokens": 30},
+        {"answer": "never reached", "input_tokens": 500, "output_tokens": 30},
+    ]
+    preflight_buf = io.StringIO()
+    preflight_seen_before_first_call: list[str] = []
+
+    with _FakeLiveProvider(replies) as server:
+        cfg_path = tmp_path / "live_cfg.yaml"
+        cfg_path.write_text(
+            "\n".join([
+                "schema_version: 20",
+                "llm:",
+                "  provider: litellm",
+                "  model_id: openai/gpt-4.1-mini",
+                f"  litellm_api_base: {server.base_url}",
+                "  litellm_api_mode: chat_completions",
+                "  request_timeout_seconds: 10.0",
+            ]),
+            encoding="utf-8",
+        )
+        env_path = tmp_path / "live.env"
+        env_path.write_text("LITELLM_API_KEY=sk-cli-live-secret-55443322\n", encoding="utf-8")
+
+        orig_run_turn = run_agent_turn
+
+        def _spy_run_turn(*args: Any, **kwargs: Any) -> Any:
+            if not preflight_seen_before_first_call:
+                preflight_seen_before_first_call.append(preflight_buf.getvalue())
+            return orig_run_turn(*args, **kwargs)
+
+        live_out = tmp_path / "live_run.json"
+        with (
+            patch("scripts.evals.harness.require_code_sandbox", return_value=None),
+            patch("scripts.evals.harness.run_agent_turn", side_effect=_spy_run_turn),
+        ):
+            live_report = run_live(
+                config_path=cfg_path,
+                env_file=env_path,
+                tasks=[TASKS_BY_ID["create_structured_file"], TASKS_BY_ID["repeated_failing_call"]],
+                repeats=2,
+                max_model_calls=1,
+                out_path=live_out,
+                stream=preflight_buf,
+            )
+
+        assert server.request_count == 1
+        assert live_report.stopped_by_call_limit is True
+        assert len(live_report.attempts) == 1
+        assert live_report.attempts[0].outcome == OUTCOME_BUDGET_EXCEEDED
+        assert preflight_seen_before_first_call
+        preflight = preflight_seen_before_first_call[0]
+        assert "create_structured_file" in preflight and "repeated_failing_call" in preflight
+        assert "repeats=2" in preflight and "max_model_calls=1" in preflight
+        saved_raw = live_out.read_text(encoding="utf-8")
+        assert "sk-cli-live-secret-55443322" not in saved_raw
+        assert load_report(live_out).stopped_by_call_limit is True
+
+        # Guard check: disabled sandbox blocks run_live before any model call.
+        with patch(
+            "scripts.evals.harness.code_sandbox_status",
+            return_value=CodeSandboxStatus(CODE_SANDBOX_OFF, False, 0, "off"),
+        ):
+            with pytest.raises(RuntimeError, match="code sandbox"):
+                run_live(config_path=cfg_path, env_file=env_path, tasks=[TASKS_BY_ID["create_structured_file"]], max_model_calls=2)
