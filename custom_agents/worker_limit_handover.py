@@ -66,6 +66,7 @@ _MAX_STREAM_BUFFER_CHARS = 16_384
 _MAX_PREFIX_WITH_HANDOVER_CHARS = 450
 _MIN_STRAY_NOTE_ROOM_CHARS = 60
 _MAX_UNREAD_GUIDANCE_NOTE_CHARS = 350
+_MIN_UNREAD_GUIDANCE_NOTE_CHARS = 120
 
 WORKER_HANDOVER_INSTRUCTION = (
     "You are a delegated worker nearing your tool-call limit. "
@@ -106,13 +107,26 @@ def _label_match_start(match: re.Match[str]) -> int:
     return match.start()
 
 
+def _is_line_start_label(match: re.Match[str]) -> bool:
+    return (
+        ("heading" in match.re.groupindex and match.start("heading") >= 0)
+        or ("line" in match.re.groupindex and match.start("line") >= 0)
+    )
+
+
+def _is_left_label(match: re.Match[str]) -> bool:
+    return "left" in match.group(0).lower()
+
+
 def extract_structured_handover(text: str) -> Optional[str]:
     """Return the last labelled handover starting at its earliest label, or ``None``.
 
     Accepts ``Found:`` / ``Done:`` / ``Left:`` on separate lines or on one line
     (separated by ``/``, ``,``, ``;``, ``|``, or spaces once a ``Found`` label
-    matched). When a message contains more than one labelled handover, returns
-    the last one.
+    matched). When a message contains more than one labelled handover, starts a
+    new handover only at a line-initial ``Found`` label that follows a ``Left``
+    label of the earlier handover and is itself followed by ``Done`` or
+    ``Left``; any other ``Found`` stays part of the current handover.
     """
 
     cleaned = str(text or "").strip()
@@ -124,19 +138,24 @@ def extract_structured_handover(text: str) -> Optional[str]:
     dl_matches = list(_DONE_OR_LEFT_LABEL_RE.finditer(cleaned))
     if not dl_matches:
         return None
-    if len(found_matches) == 1:
-        start = min(_label_match_start(found_matches[0]), _label_match_start(dl_matches[0]))
-        return cleaned[start:].strip() or None
-    for idx in range(len(found_matches) - 1, -1, -1):
-        found_match = found_matches[idx]
-        found_start = _label_match_start(found_match)
-        if any(_label_match_start(m) >= found_match.end() for m in dl_matches):
-            return cleaned[found_start:].strip() or None
-        prev_end = found_matches[idx - 1].end() if idx > 0 else 0
-        preceding = [m for m in dl_matches if prev_end <= _label_match_start(m) < found_start]
-        if preceding:
-            return cleaned[_label_match_start(preceding[-1]) :].strip() or None
-    return None
+    current_start = min(_label_match_start(found_matches[0]), _label_match_start(dl_matches[0]))
+    current_found_end = found_matches[0].end()
+    for candidate in found_matches[1:]:
+        if not _is_line_start_label(candidate):
+            continue
+        cand_start = _label_match_start(candidate)
+        has_prior_left = any(
+            _is_left_label(m) and current_found_end <= _label_match_start(m) < cand_start
+            for m in dl_matches
+        )
+        if not has_prior_left:
+            continue
+        has_following_dl = any(_label_match_start(m) >= candidate.end() for m in dl_matches)
+        if not has_following_dl:
+            continue
+        current_start = cand_start
+        current_found_end = candidate.end()
+    return cleaned[current_start:].strip() or None
 
 
 def is_structured_handover(text: str) -> bool:
@@ -384,6 +403,51 @@ def _trim_text(text: str, max_chars: int) -> str:
     return cleaned[: max_chars - 1].rstrip() + "…"
 
 
+def _trim_handover_preserving_tail(text: str, max_chars: int) -> str:
+    """Trim a structured handover to ``max_chars`` while keeping ``Done:``/``Left:`` intact."""
+
+    if max_chars <= 0:
+        return ""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    found_matches = list(_FOUND_LABEL_RE.finditer(cleaned))
+    if not found_matches:
+        return _trim_text(cleaned, max_chars)
+    first_found_end = found_matches[0].end()
+    dl_after_found = [
+        m for m in _DONE_OR_LEFT_LABEL_RE.finditer(cleaned) if _label_match_start(m) >= first_found_end
+    ]
+    if not dl_after_found:
+        return _trim_text(cleaned, max_chars)
+
+    tail_starts: list[int] = [_label_match_start(dl_after_found[0])]
+    left_matches = [m for m in dl_after_found if _is_left_label(m)]
+    if left_matches:
+        last_left_start = _label_match_start(left_matches[-1])
+        if last_left_start != tail_starts[0]:
+            tail_starts.append(last_left_start)
+
+    min_head_chars = min(48, max(16, max_chars // 4))
+    sep = "\n"
+    for tail_start in tail_starts:
+        tail = cleaned[tail_start:].strip()
+        head_raw = cleaned[:tail_start].rstrip()
+        head_budget = max_chars - len(sep) - len(tail)
+        if head_budget >= min_head_chars:
+            return f"{_trim_text(head_raw, head_budget)}{sep}{tail}"
+
+    last_tail_start = tail_starts[-1]
+    head_raw = cleaned[:last_tail_start].rstrip()
+    tail_raw = cleaned[last_tail_start:].strip()
+    usable = max_chars - len(sep)
+    if usable >= 32:
+        head_budget = max(16, usable // 2)
+        tail_budget = usable - head_budget
+        return f"{_trim_text(head_raw, head_budget)}{sep}{_trim_text(tail_raw, tail_budget)}"
+    return _trim_text(cleaned, max_chars)
+
+
 def _format_tool_call_bullet(call: Mapping[str, Any]) -> str:
     tool_name = str(call.get("tool") or "unknown").strip() or "unknown"
     status = str(call.get("status") or "unknown").strip() or "unknown"
@@ -471,19 +535,36 @@ def _attach_unread_guidance(
     unread_guidance: Optional[str],
     max_chars: int,
     rules: Optional[SensitiveContentRules] = None,
+    preserve_handover_tail: bool = False,
 ) -> str:
+    trim_handover = _trim_handover_preserving_tail if preserve_handover_tail else _trim_text
     guidance_note = _format_unread_guidance_note(unread_guidance, rules=rules)
     if not guidance_note:
-        return _trim_text(handover_text, max_chars)
-    note_budget = min(_MAX_UNREAD_GUIDANCE_NOTE_CHARS, max(80, max_chars // 3))
-    bounded_note = _trim_text(guidance_note, note_budget)
-    if not handover_text:
-        return _trim_text(bounded_note, max_chars)
+        return trim_handover(handover_text, max_chars)
+    clean_handover = handover_text.strip()
+    note_cap = min(_MAX_UNREAD_GUIDANCE_NOTE_CHARS, max(80, max_chars // 3))
+    if not clean_handover:
+        return _trim_text(guidance_note, min(note_cap, max_chars))
     sep = "\n"
+    full_bounded_note = _trim_text(guidance_note, note_cap)
+    if len(clean_handover) + len(sep) + len(full_bounded_note) <= max_chars:
+        return f"{clean_handover}{sep}{full_bounded_note}"
+    # Shorten the guidance note first (the sender already has its text) before
+    # trimming the worker's handover, keeping at least the label and a preview.
+    note_floor = min(
+        len(full_bounded_note),
+        _MIN_UNREAD_GUIDANCE_NOTE_CHARS,
+        max(60, max_chars // 4),
+    )
+    slack = max_chars - len(sep) - len(clean_handover)
+    if slack >= note_floor:
+        bounded_note = _trim_text(guidance_note, min(note_cap, slack))
+        return f"{clean_handover}{sep}{bounded_note}"
+    bounded_note = _trim_text(guidance_note, note_floor)
     main_budget = max_chars - len(sep) - len(bounded_note)
     if main_budget <= 24:
         return _trim_text(bounded_note, max_chars)
-    return f"{_trim_text(handover_text, main_budget)}{sep}{bounded_note}"
+    return f"{trim_handover(clean_handover, main_budget)}{sep}{bounded_note}"
 
 
 def summarize_saved_work_notes(
@@ -648,6 +729,7 @@ def resolve_worker_limit_handover(
                 unread_guidance=unread_guidance,
                 max_chars=max_chars,
                 rules=rules,
+                preserve_handover_tail=True,
             )
 
     notes = turn_work_notes(task)
@@ -697,7 +779,11 @@ def _append_handover_within_limit(
     handover_budget = max_chars - len(bounded_prefix) - len(separator)
     if handover_budget <= 16:
         return _trim_text(redacted_prefix, max_chars)
-    bounded_handover = _trim_text(clean_handover, handover_budget)
+    bounded_handover = (
+        _trim_handover_preserving_tail(clean_handover, handover_budget)
+        if is_structured_handover(clean_handover)
+        else _trim_text(clean_handover, handover_budget)
+    )
     return f"{bounded_prefix}{separator}{bounded_handover}"
 
 

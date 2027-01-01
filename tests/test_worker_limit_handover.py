@@ -2366,6 +2366,38 @@ async def test_turn_work_notes_redacts_sensitive_content_straddling_160_char_cut
     for leaked in ("AKIA", "IOSFODNN7", "123-45", "6789", "VAULT-SECRET", "87654321"):
         assert leaked not in direct_dump
 
+    # Long redacted prefixes, wide whitespace gaps, or >64 KiB slices ending mid-secret
+    # must never pull a cut secret fragment into the 160-char preview.
+    from custom_agents.turn_work_notes import _preview
+
+    bearer_plus_sk = f"Authorization: Bearer {'x' * 2170} sk-abcdefghijklmnopqrstuvwxyz123456"
+    preview_sk = _preview(bearer_plus_sk, 160, rules=team_rules)
+    assert "sk-" not in preview_sk
+    assert "abcdef" not in preview_sk
+    assert "[REDACTED]" in preview_sk
+
+    bearer_plus_aws = f"Authorization: Bearer {'x' * 2170} {aws_key}"
+    preview_aws = _preview(bearer_plus_aws, 160, rules=team_rules)
+    assert "AKIA" not in preview_aws
+    assert "IOSFOD" not in preview_aws
+    assert "[REDACTED]" in preview_aws
+
+    spaced_aws = f"echo{' ' * 5000}{aws_key}"
+    preview_spaced = _preview(spaced_aws, 160, rules=team_rules)
+    assert "AKIA" not in preview_spaced
+    assert "[REDACTED]" in preview_spaced
+
+    oversized_bearer_cut_sk = f"Authorization: Bearer {'x' * 65505} sk-abcdefghijklmnopqrstuvwxyz123456"
+    preview_oversized_sk = _preview(oversized_bearer_cut_sk, 160, rules=team_rules)
+    assert "sk-" not in preview_oversized_sk
+    assert "abcdef" not in preview_oversized_sk
+    assert "[REDACTED]" in preview_oversized_sk
+
+    oversized_bearer_cut_aws = f"Authorization: Bearer {'x' * 65505} {aws_key}"
+    preview_oversized_aws = _preview(oversized_bearer_cut_aws, 160, rules=team_rules)
+    assert "AKIA" not in preview_oversized_aws
+    assert "[REDACTED]" in preview_oversized_aws
+
 
 def test_fallback_summary_over_40_calls_shows_last_calls_and_trims_oldest_first(tmp_path) -> None:
     """F5: When a turn exceeds 40 calls, fallback summary shows the actual last calls (not 33-40) and trims oldest first."""
@@ -2479,6 +2511,395 @@ def test_one_line_handover_formats_and_last_labelled_handover_survive_later_narr
     assert extracted_last.startswith("Found: root cause in auth.py")
     assert "first clue" not in extracted_last
 
+    # A second Found inside the same handover (repeated Found line or mid-line prose)
+    # must never drop the first finding or Done section.
+    repeated_found_lines = (
+        "Found: the crash is in a.py line 10\n"
+        "Found: config b.yaml is stale\n"
+        "Done: ran tests\n"
+        "Left: patch a.py"
+    )
+    assert extract_structured_handover(repeated_found_lines) == repeated_found_lines
+
+    midline_found_in_done = (
+        "Found: bug A in x\n"
+        "Done: checked; found: nothing else\n"
+        "Left: fix"
+    )
+    assert extract_structured_handover(midline_found_in_done) == midline_found_in_done
+
+    midline_found_in_left = (
+        "Found: 3 broken rows\n"
+        "Done: parsed file\n"
+        "Left: rerun the import, found: 2 flaky tests to check"
+    )
+    assert extract_structured_handover(midline_found_in_left) == midline_found_in_left
+
+    # Two handovers where the second handover itself has two Found lines keeps both of its findings.
+    multi_with_two_founds = (
+        "Found: old guess\nDone: initial scan\nLeft: dig deeper\n\n"
+        "Found: crash in a.py\nFound: stale b.yaml\nDone: ran unit tests\nLeft: patch a.py"
+    )
+    extracted_multi_two = extract_structured_handover(multi_with_two_founds)
+    assert extracted_multi_two == (
+        "Found: crash in a.py\nFound: stale b.yaml\nDone: ran unit tests\nLeft: patch a.py"
+    )
+
+
+def test_unread_guidance_preserves_found_done_and_left_for_near_limit_handover(tmp_path) -> None:
+    """Attaching long unread guidance to a near-limit handover keeps Found, Done, Left, and the guidance note."""
+
+    manager = _manager(tmp_path)
+    task = Task(
+        task_id="child_guidance_limit",
+        parent_task_id="lead_root_guidance_limit",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Audit queue workers.",
+    )
+    manager.add_task(task, MessageHeader(from_agent_id="lead_1"), MessageMeta(), owner_person_id=None)
+
+    left_marker = "Left: patch worker backoff and verify dead-letter queue [LEFT_MARKER]"
+    done_marker = "Done: checked retry scheduler and ran 12 probes."
+    long_guidance = "Prioritize the billing worker lock timeout first. " * 10  # 480 chars
+
+    # Case 1: Near-limit handover (~1,374 chars) fits whole without guidance; with long guidance,
+    # the guidance note shortens first so Found, Done, Left, and the note all survive.
+    found_1374 = "Found: " + ("worker stall evidence " * 56)  # ~1,239 chars -> total ~1,355-1,374 chars
+    handover_near_limit = f"{found_1374}\n{done_marker}\n{left_marker}"
+    assert 1300 <= len(handover_near_limit) <= 1420
+
+    collector = WorkerHandoverCollector()
+    collector.mark_handover_requested()
+    collector(message={"role": "assistant", "content": [{"text": handover_near_limit}]})
+
+    without_guidance = resolve_worker_limit_handover(
+        collector=collector,
+        task=manager.get_task("child_guidance_limit"),
+        max_chars=1500,
+    )
+    assert without_guidance == handover_near_limit
+
+    with_guidance = resolve_worker_limit_handover(
+        collector=collector,
+        task=manager.get_task("child_guidance_limit"),
+        unread_guidance=long_guidance,
+        max_chars=1500,
+    )
+    assert len(with_guidance) <= 1500
+    assert with_guidance.startswith("Found: worker stall evidence")
+    assert done_marker in with_guidance
+    assert left_marker in with_guidance
+    assert "Unread guidance arrived after tool limit (not acted on):" in with_guidance
+    assert "Prioritize the billing worker lock timeout" in with_guidance
+
+    # Case 2: Handover right at the 1,500-char limit (1,490 chars) + long guidance:
+    # Found is shortened while Done, Left, and the unread-guidance note all remain intact.
+    found_tight = "Found: " + ("queue stall detail " * 72)
+    handover_tight = f"{found_tight}\n{done_marker}\n{left_marker}"
+    assert len(handover_tight) >= 1480
+    tight_collector = WorkerHandoverCollector()
+    tight_collector.mark_handover_requested()
+    tight_collector(message={"role": "assistant", "content": [{"text": handover_tight}]})
+
+    tight_resolved = resolve_worker_limit_handover(
+        collector=tight_collector,
+        task=manager.get_task("child_guidance_limit"),
+        unread_guidance=long_guidance,
+        max_chars=1500,
+    )
+    assert len(tight_resolved) <= 1500
+    assert tight_resolved.startswith("Found: queue stall detail")
+    assert done_marker in tight_resolved
+    assert left_marker in tight_resolved
+    assert "Unread guidance arrived after tool limit (not acted on):" in tight_resolved
+    assert "Prioritize the billing worker lock timeout" in tight_resolved
+
+
+@pytest.mark.asyncio
+async def test_prepare_invocation_wires_turn_limit_for_non_delegated_partial_and_objective_work_turns(
+    tmp_path,
+) -> None:
+    """Real _prepare_invocation passes TOOL_CALL_LIMIT_HANDLER_KEY for partial-limit and Objective work turns."""
+
+    from custom_agents.sdk.strands.turn import _TurnState
+    from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
+
+    def _wire_lead_executor(sdk: Agent, *, static_limit: int, partial_limit: int | None):
+        manager, _info, executor, _paused_calls = _make_worker_executor(tmp_path)
+        executor.read_settings = lambda: SimpleNamespace(
+            id="lead_1",
+            name="Lead",
+            team_id="team_1",
+            named_agent_type="TeamArchitect",
+            model_provider="openai",
+            model_id="test-model",
+            stream=True,
+            reasoning_effort=None,
+            reasoning_summary=None,
+            litellm_api_mode=None,
+            litellm_api_base=None,
+            otel_enabled=False,
+            otel_enable_traces=False,
+            supports_image_input=False,
+            is_team_lead=True,
+            max_waits_per_task=5,
+            debug={},
+        )
+        executor.model = lambda: sdk
+        executor.tasks = replace(
+            executor.tasks,
+            read_runtime_resume_directive=lambda _tid: None,
+            read_partial_tool_call_limit=lambda _tid: partial_limit,
+        )
+        executor.effects = replace(
+            executor.effects,
+            ensure_fresh_strands_agent_for_new_turn=lambda **_kw: None,
+            reset_llm_conversation=lambda: None,
+            refresh_skills_plugins=lambda: None,
+            resolved_max_tool_calls_per_task=lambda: static_limit,
+            consume_pending_proactive_guidance_message=AsyncMock(return_value=None),
+            is_steering_hold_timed_out_locally=lambda _tid: False,
+            build_lead_steering_context=AsyncMock(return_value=None),
+            build_worker_intent_context=AsyncMock(return_value=None),
+            emit_activity_event=lambda **_kw: None,
+            resolve_telemetry_context=lambda **_kw: None,
+        )
+        executor._take_optional_strands_snapshot = lambda: None
+        executor._terminal_reasoning_enabled = lambda: False
+        executor._terminal_reasoning_model_diagnostics = lambda: {}
+        return executor
+
+    # 1. Non-delegated lead turn with partial_tool_call_limit=15 (static agent limit is 10).
+    #    No WorkerHandoverCollector is attached; only _prepare_invocation's TOOL_CALL_LIMIT_HANDLER_KEY wires the limit.
+    model_partial = _ParallelBatchModel([10, 4])
+    sdk_partial = Agent(
+        model=model_partial,
+        tools=[probe_step],
+        hooks=[RuntimeGuardrailsPlugin(max_tool_calls=10)],
+        callback_handler=None,
+    )
+    executor_partial = _wire_lead_executor(sdk_partial, static_limit=10, partial_limit=15)
+    partial_task = Task(
+        task_id="lead_partial_limit_wiring",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Return best partial result.",
+    )
+    partial_turn = _TurnState(
+        msg_content=partial_task,
+        msg_header=MessageHeader(from_agent_id="user", to_routing_path="lead_1"),
+        msg_meta=MessageMeta(conversation_id="conv_partial_limit_wiring"),
+    )
+    partial_turn.active_task_id = partial_task.task_id
+    partial_turn.work_coordinator = None
+    partial_turn.work_session = None
+    partial_turn.turn_decision_model = StructuredAgentTurnDecision
+    partial_turn.turn_decision_tool_name = StructuredAgentTurnDecision.__name__
+    partial_turn.context_request = SimpleNamespace(incoming_content=partial_task)
+    partial_turn.assembly = SimpleNamespace(prompt="Return best partial result.", sections=(), total_tokens=0)
+    partial_turn.full_prompt = "Return best partial result."
+    executor_partial._append_provider_prompt_suffix = lambda assembly, **_kw: assembly
+
+    await executor_partial._prepare_invocation(partial_turn)
+    assert partial_turn.worker_handover_collector is None
+
+    # Run the real model invocation using ONLY what _prepare_invocation wired (no manual key setup).
+    partial_invoke_kwargs = {"invocation_state": partial_turn.invoke_kwargs["invocation_state"]}
+    await invoke_with_tool_stop(
+        sdk_partial,
+        partial_turn.full_prompt,
+        tool_stop=ToolStop(agent_id="lead_1", task_id=partial_task.task_id),
+        invoke_kwargs=partial_invoke_kwargs,
+        callback_handler=partial_turn.callback_handler,
+        logger=executor_partial.logger,
+    )
+    assert len(model_partial.seen_budget_warnings) == 1
+    assert model_partial.seen_budget_warnings[0]["max_tool_calls"] == 15
+    assert model_partial.seen_budget_warnings[0]["observed_tool_calls"] == 14
+    assert model_partial.seen_budget_warnings[0]["warning_level"] == 90
+
+    # 2. Non-delegated Objective work session turn with remaining_work_tool_calls=5 (static limit is 150).
+    model_obj = _ParallelBatchModel([5])
+    sdk_obj = Agent(
+        model=model_obj,
+        tools=[probe_step],
+        hooks=[RuntimeGuardrailsPlugin(max_tool_calls=150)],
+        callback_handler=None,
+    )
+    executor_obj = _wire_lead_executor(sdk_obj, static_limit=150, partial_limit=None)
+    obj_task = Task(
+        task_id="lead_obj_limit_wiring",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Execute Objective work slice.",
+    )
+    obj_turn = _TurnState(
+        msg_content=obj_task,
+        msg_header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
+        msg_meta=MessageMeta(conversation_id="conv_obj_limit_wiring"),
+    )
+    obj_turn.active_task_id = obj_task.task_id
+    obj_turn.work_session = SimpleNamespace(
+        session_id="sess_limit_wiring",
+        objective_id="obj_limit_wiring",
+    )
+    obj_turn.work_coordinator = SimpleNamespace(
+        prompt_context=lambda _s: "Objective work slice context.",
+        invocation_limits=lambda _s: None,
+        remaining_work_tool_calls=lambda _s: 5,
+    )
+    obj_turn.turn_decision_model = StructuredAgentTurnDecision
+    obj_turn.turn_decision_tool_name = StructuredAgentTurnDecision.__name__
+    obj_turn.context_request = SimpleNamespace(incoming_content=obj_task)
+    obj_turn.assembly = SimpleNamespace(prompt="Execute Objective work slice.", sections=(), total_tokens=0)
+    obj_turn.full_prompt = "Execute Objective work slice."
+    executor_obj._append_provider_prompt_suffix = lambda assembly, **_kw: assembly
+
+    await executor_obj._prepare_invocation(obj_turn)
+    assert obj_turn.worker_handover_collector is None
+
+    obj_invoke_kwargs = {"invocation_state": obj_turn.invoke_kwargs["invocation_state"]}
+    await invoke_with_tool_stop(
+        sdk_obj,
+        obj_turn.full_prompt,
+        tool_stop=ToolStop(agent_id="lead_1", task_id=obj_task.task_id),
+        invoke_kwargs=obj_invoke_kwargs,
+        callback_handler=obj_turn.callback_handler,
+        logger=executor_obj.logger,
+    )
+    assert len(model_obj.seen_budget_warnings) == 1
+    assert model_obj.seen_budget_warnings[0]["max_tool_calls"] == 5
+    assert model_obj.seen_budget_warnings[0]["observed_tool_calls"] == 5
+    assert model_obj.seen_budget_warnings[0]["warning_level"] == 95
+
+
+@pytest.mark.asyncio
+async def test_finalize_objective_work_invocation_wires_checkpoint_handler_for_budget_warnings(
+    tmp_path,
+) -> None:
+    """Real _finalize_objective_work_invocation replaces invocation_state's limit handler for the checkpoint pass."""
+
+    from custom_agents.sdk.strands.turn import _finalize_objective_work_invocation
+    from custom_agents.worker_limit_handover import TOOL_CALL_LIMIT_HANDLER_KEY
+    from custom_messages.enums import ObjectiveWorkSessionStatus
+
+    @tool
+    def record_objective_work_checkpoint(summary: str) -> str:
+        """Record a bounded Objective work checkpoint."""
+        return f"checkpoint-saved:{summary}"
+
+    class _CheckpointOnlyModel(_BaseScriptedModel):
+        def __init__(self) -> None:
+            self.step = 0
+            self.seen_budget_warnings: list[dict[str, Any]] = []
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            for msg in reversed(messages or []):
+                if not isinstance(msg, dict) or msg.get("role") != "user":
+                    continue
+                for block in msg.get("content") or []:
+                    tr = block.get("toolResult") if isinstance(block, dict) else None
+                    if not isinstance(tr, dict):
+                        continue
+                    for item in tr.get("content") or []:
+                        text = item.get("text") if isinstance(item, dict) else None
+                        if isinstance(text, str) and "tool_call_budget_pressure" in text:
+                            self.seen_budget_warnings.append(json.loads(text))
+                break
+
+            self.step += 1
+            yield {"messageStart": {"role": "assistant"}}
+            if self.step == 1:
+                yield {
+                    "contentBlockStart": {
+                        "start": {
+                            "toolUse": {
+                                "toolUseId": "tu_ckpt_1",
+                                "name": "record_objective_work_checkpoint",
+                            }
+                        }
+                    }
+                }
+                yield {
+                    "contentBlockDelta": {
+                        "delta": {"toolUse": {"input": '{"summary": "saved OODA state"}'}}
+                    }
+                }
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+            yield {"contentBlockStart": {"start": {}}}
+            yield {"contentBlockDelta": {"delta": {"text": "Checkpoint recorded."}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    manager = _manager(tmp_path)
+    executor = _executor(manager, 5)
+    model = _CheckpointOnlyModel()
+    sdk = Agent(
+        model=model,
+        tools=[record_objective_work_checkpoint],
+        hooks=[RuntimeGuardrailsPlugin(max_tool_calls=150)],
+        callback_handler=None,
+    )
+
+    saved_checkpoint = SimpleNamespace(checkpoint_id="ckpt_wiring_1")
+    session = SimpleNamespace(
+        session_id="sess_ckpt_wiring",
+        objective_id="obj_ckpt_wiring",
+        owner_agent_id="lead_1",
+        checkpoint_id=None,
+        status=ObjectiveWorkSessionStatus.YIELD_REQUESTED,
+        yield_reason="Tool budget slice reached.",
+        budget=SimpleNamespace(checkpoint_reserve_tool_calls=1),
+    )
+
+    def _account_invocation(sess, **_kwargs):
+        return sess
+
+    coordinator = SimpleNamespace(
+        account_invocation=_account_invocation,
+        missing_required_skills=lambda _s: [],
+        checkpoint_invocation_limits=lambda _s: None,
+        objective_work_repository=SimpleNamespace(
+            list_checkpoints=lambda _oid, owner_agent_id=None, limit=1: [saved_checkpoint]
+        ),
+        degraded_checkpoint=lambda _s, reason="": saved_checkpoint,
+    )
+
+    # Outer turn carried a much higher limit handler (max=100); the checkpoint-only pass
+    # must replace TOOL_CALL_LIMIT_HANDLER_KEY with its own reserve=1 handler so the warning names 1.
+    outer_limit_handler = ToolCallLimitCallbackHandler(max_tool_calls=100, raise_on_exceeded=False)
+    task_msg = Task(
+        task_id="lead_ckpt_limit_wiring",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Run objective work slice.",
+    )
+    outer_result = SimpleNamespace(stop_reason="end_turn", metrics=None)
+
+    yield_task = await _finalize_objective_work_invocation(
+        model=sdk,
+        logger=executor.logger,
+        coordinator=coordinator,
+        runtime=executor.tasks.runtime,
+        session=session,
+        result=outer_result,
+        invocation_started=0.0,
+        invoke_kwargs={
+            "invocation_state": {
+                TOOL_CALL_LIMIT_HANDLER_KEY: outer_limit_handler,
+            }
+        },
+        tool_call_limit_handler=outer_limit_handler,
+        msg_content=task_msg,
+        active_task_id=task_msg.task_id,
+        tool_stop=ToolStop(agent_id="lead_1", task_id=task_msg.task_id),
+    )
+
+    assert yield_task is not None
+    assert len(model.seen_budget_warnings) == 1
+    assert model.seen_budget_warnings[0]["max_tool_calls"] == 1
+    assert model.seen_budget_warnings[0]["observed_tool_calls"] == 1
+    assert model.seen_budget_warnings[0]["warning_level"] == 95
+
 
 @pytest.mark.asyncio
 async def test_terminal_failure_wire_path_preserves_full_budget_handover_and_left_section(
@@ -2587,6 +3008,3 @@ async def test_terminal_failure_wire_path_preserves_full_budget_handover_and_lef
     # Must NOT have a duplicate timestamped copy prepended in front of the handover!
     assert not wire_message.startswith("2027-")
     assert not wire_message.startswith("Earlier transient warning")
-
-
-

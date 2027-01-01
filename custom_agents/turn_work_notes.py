@@ -54,7 +54,7 @@ from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from ua_kernel.redaction import redact_text
 
 _DEFAULT_SENSITIVE_RULES = SensitiveContentRules()
-_REDACTION_BOUNDARY_MARGIN_CHARS = 2048
+_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS = 65_536
 
 # History entry ``details["event"]`` for a saved turn note.
 TURN_WORK_EVENT = "turn_work_before_wait"
@@ -270,12 +270,24 @@ def classify_python_env_path(
     return None, cleaned
 
 
+def _drop_trailing_partial_token(text: str) -> str:
+    """Drop a trailing token that may have been cut mid-secret by a prefix slice."""
+    if not text or text[-1].isspace():
+        return text
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx].isspace() or text[idx] in ",;|&\"'":
+            return text[:idx]
+    return text
+
+
 def _preview(
     value: Any,
     max_chars: int,
     *,
     rules: Optional[SensitiveContentRules] = None,
 ) -> str:
+    if max_chars <= 0:
+        return ""
     if isinstance(value, str):
         raw_text = value
     else:
@@ -283,14 +295,18 @@ def _preview(
             raw_text = json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
         except (TypeError, ValueError):
             raw_text = str(value)
-    window_budget = max(0, int(max_chars)) + _REDACTION_BOUNDARY_MARGIN_CHARS
-    # Normalize whitespace on a bounded prefix with margin so secrets straddling
-    # max_chars are completely redacted BEFORE any length truncation (F4).
-    raw_window = raw_text[: max(window_budget * 2, 4096)]
+    # Redact the full text up to a generous bound; only when slicing a very large
+    # payload, drop any trailing partial token so a cut secret cannot slip into
+    # the visible preview after earlier redactions shrink the prefix.
+    if len(raw_text) > _PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS:
+        raw_window = raw_text[:_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS]
+        if not raw_text[_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS].isspace():
+            raw_window = _drop_trailing_partial_token(raw_window)
+    else:
+        raw_window = raw_text
     normalized = " ".join(raw_window.split())
-    bounded = normalized[:window_budget]
     active_rules = rules if isinstance(rules, SensitiveContentRules) else _DEFAULT_SENSITIVE_RULES
-    redacted_coding = redact_coding_text(bounded)
+    redacted_coding = redact_coding_text(normalized)
     text, _ = active_rules.redact(redacted_coding)
     return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
 
