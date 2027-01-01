@@ -38,10 +38,13 @@ from storage.postgres_connection import DELEGATED_TASKS_WRITE_LOCK_KEY
 from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
 
-DelegatedTaskStatus = Literal["queued", "running", "finished", "failed", "cancelled"]
+DelegatedTaskStatus = Literal[
+    "queued", "running", "finished", "finished_partially", "failed", "cancelled"
+]
 DELEGATED_QUEUED: DelegatedTaskStatus = "queued"
 DELEGATED_RUNNING: DelegatedTaskStatus = "running"
 DELEGATED_FINISHED: DelegatedTaskStatus = "finished"
+DELEGATED_FINISHED_PARTIALLY: DelegatedTaskStatus = "finished_partially"
 DELEGATED_FAILED: DelegatedTaskStatus = "failed"
 DELEGATED_CANCELLED: DelegatedTaskStatus = "cancelled"
 OPEN_DELEGATED_STATUSES = frozenset({DELEGATED_QUEUED, DELEGATED_RUNNING})
@@ -657,9 +660,12 @@ class DelegatedTaskRepository(DualBackendStore):
 
 
 def status_counts(records: tuple[DelegatedTaskRecordV1, ...] | list[DelegatedTaskRecordV1]) -> dict[str, int]:
-    """How many delegated tasks are in each status (all five keys present)."""
+    """How many delegated tasks are in each status (all six keys present)."""
 
-    counts = {status: 0 for status in ("queued", "running", "finished", "failed", "cancelled")}
+    counts = {
+        status: 0
+        for status in ("queued", "running", "finished", "finished_partially", "failed", "cancelled")
+    }
     for record in records:
         counts[record.status] = counts.get(record.status, 0) + 1
     return counts
@@ -670,6 +676,7 @@ __all__ = [
     "DELEGATED_CANCELLED",
     "DELEGATED_FAILED",
     "DELEGATED_FINISHED",
+    "DELEGATED_FINISHED_PARTIALLY",
     "DELEGATED_QUEUED",
     "DELEGATED_RUNNING",
     "DelegatedTaskRecordV1",

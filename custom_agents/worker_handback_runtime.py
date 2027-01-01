@@ -1047,15 +1047,40 @@ async def _process_handback(
     # before the publish call returns, and that claim must stay recorded.
     if delegated_already_requeued:
         requeued = True
-        update_state_fn = getattr(agent.task_manager, "update_main_task_state", None)
-        if callable(update_state_fn):
-            await run_tm_op(
-                agent.task_manager,
-                update_state_fn,
-                task_id,
+        ops = getattr(agent.task_manager, "runtime_operations_coordinator", None)
+        try_transition = getattr(ops, "try_transition_task_state", None)
+        if callable(try_transition):
+            allowed_from = {
                 ProgressState.ACCEPTED,
-                datetime.now(timezone.utc).isoformat(),
+                ProgressState.IN_PROGRESS,
+                ProgressState.WAITING,
+                ProgressState.PAUSED,
+                ProgressState.PREPARING,
+                ProgressState.NOT_STARTED,
+                ProgressState.RETRYING,
+                ProgressState.UNDEFINED,
+            }
+            if not is_subtask:
+                allowed_from.add(ProgressState.PARTIAL)
+            transitioned = await run_tm_op(
+                agent.task_manager,
+                partial(
+                    try_transition,
+                    task_id,
+                    allowed_from=allowed_from,
+                    to_state=ProgressState.ACCEPTED,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    reason="Task handed back and requeued for redispatch.",
+                    source="worker_handback_runtime",
+                ),
             )
+            if not transitioned:
+                settled = await run_tm_op(
+                    agent.task_manager, partial(_settled_status, agent.task_manager), task_id
+                )
+                if settled is not None:
+                    await _settle(agent, repository, effective_handback, settled)
+                    return
     else:
         requeued = await run_tm_op(
             agent.task_manager, partial(_requeue_lead_subtask, agent, handback.worker_agent_id), task_id
@@ -1670,13 +1695,29 @@ async def handle_protocol1_confirmation_timeout_handback(
         return "ignored"
 
     if already_requeued:
-        await run_tm_op(
+        transitioned = await run_tm_op(
             task_manager,
-            task_manager.update_main_task_state,
-            task_id,
-            ProgressState.ACCEPTED,
-            datetime.now(timezone.utc).isoformat(),
+            partial(
+                task_manager.runtime_operations_coordinator.try_transition_task_state,
+                task_id,
+                allowed_from={
+                    ProgressState.ACCEPTED,
+                    ProgressState.IN_PROGRESS,
+                    ProgressState.WAITING,
+                    ProgressState.PAUSED,
+                    ProgressState.PREPARING,
+                    ProgressState.NOT_STARTED,
+                    ProgressState.RETRYING,
+                    ProgressState.UNDEFINED,
+                },
+                to_state=ProgressState.ACCEPTED,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                reason="Delegated task timed out waiting for custody confirmation; requeued.",
+                source="worker_handback_runtime",
+            ),
         )
+        if not transitioned:
+            return "ignored"
     else:
         requeued = await run_tm_op(
             task_manager, _requeue_lead_subtask, agent, prior_holder_agent_id, task_id

@@ -57,6 +57,8 @@ from storage.delegated_task_repository import (
     DELEGATED_CANCELLED,
     DELEGATED_FAILED,
     DELEGATED_FINISHED,
+    DELEGATED_FINISHED_PARTIALLY,
+    OPEN_DELEGATED_STATUSES,
     DelegatedTaskRecordV1,
     DelegatedTaskRepository,
     DelegationWaitV1,
@@ -82,7 +84,7 @@ _OPEN_SUBTASK_STATES = frozenset({
 })
 _TERMINAL_TO_STATUS = {
     ProgressState.COMPLETED: DELEGATED_FINISHED,
-    ProgressState.PARTIAL: DELEGATED_FINISHED,
+    ProgressState.PARTIAL: DELEGATED_FINISHED_PARTIALLY,
     ProgressState.FAILED: DELEGATED_FAILED,
     ProgressState.CANCELLED: DELEGATED_CANCELLED,
     ProgressState.ABANDONED: DELEGATED_CANCELLED,
@@ -326,8 +328,40 @@ def register_delegated_task_endings(agent: Any) -> None:
                 failure_category=getattr(getattr(failure, "category", None), "value", None),
             )
 
+        def archive_callback(parent_task_id: str, _status: str) -> None:
+            manager = agent.task_manager
+            team_id = getattr(agent, "team_id", None)
+            if not team_id or getattr(manager, "storage_settings", None) is None:
+                return
+            repo = delegated_tasks(agent)
+            open_records = repo.list_open_for_parents(str(team_id), (parent_task_id,))
+            for record in open_records:
+                if record.status not in OPEN_DELEGATED_STATUSES:
+                    continue
+                subtask_info = manager.get_task_info(record.task_id)
+                subtask_state = getattr(subtask_info, "state", None) if subtask_info is not None else None
+                mapped = (
+                    _TERMINAL_TO_STATUS.get(subtask_state)
+                    if isinstance(subtask_state, ProgressState)
+                    else None
+                )
+                closing_status = mapped or DELEGATED_CANCELLED
+                failure = getattr(getattr(subtask_info, "task", None), "failure", None)
+                repo.mark_closed(
+                    team_id=str(team_id),
+                    task_id=record.task_id,
+                    status=closing_status,
+                    failure_category=getattr(getattr(failure, "category", None), "value", None),
+                )
+
+        setattr(callback, "_archive_callback", archive_callback)
         agent._delegated_task_end_callback = callback
     agent.task_manager.add_task_terminal_callback(callback)
+    archive_cb = getattr(callback, "_archive_callback", None)
+    if callable(archive_cb):
+        from storage.task_manager_ports import add_task_archive_callback
+
+        add_task_archive_callback(agent.task_manager, archive_cb)
 
 
 @dataclass(frozen=True)

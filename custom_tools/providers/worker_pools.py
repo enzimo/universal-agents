@@ -302,7 +302,7 @@ async def inspect_delegated_work(task_id: str = "") -> str:
     """
 
     from custom_agents.delegated_work_runtime import delegated_tasks
-    from storage.delegated_task_repository import status_counts
+    from storage.delegated_task_repository import DELEGATED_FINISHED_PARTIALLY, status_counts
 
     agent = _agent()
     root, error = await _current_request(agent)
@@ -319,11 +319,16 @@ async def inspect_delegated_work(task_id: str = "") -> str:
     for record in records:
         info = await run(manager.get_task_info, record.task_id)
         statement = str(getattr(getattr(info, "task", None), "problem_statement", "") or "")
+        display_status = (
+            "finished partially"
+            if record.status == DELEGATED_FINISHED_PARTIALLY
+            else record.status
+        )
         rows.append(
             {
                 "task_id": record.task_id,
                 "worker_type": record.named_agent_type,
-                "status": record.status,
+                "status": display_status,
                 "worker": record.holder_agent_name or record.holder_agent_id,
                 "taken_at": record.claimed_at_utc.isoformat() if record.claimed_at_utc else None,
                 "published_at": record.published_at_utc.isoformat(),
@@ -388,18 +393,7 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
     now = datetime.now(timezone.utc).isoformat()
     from custom_agents.access_runtime import verified_person_id
 
-    await run(
-        partial(
-            manager.record_execution_graph_cancelled,
-            root_task_id=root,
-            task_ids=[task_id],
-            canonical_user_id=verified_person_id(agent),
-            command_id=f"cancel_delegated:{task_id}",
-            reason=reason.strip(),
-            cancelled_at=now,
-        )
-    )
-    await run(
+    transitioned = await run(
         partial(
             manager.runtime_operations_coordinator.try_transition_task_state,
             task_id,
@@ -415,6 +409,21 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
             timestamp=now,
             reason=reason.strip(),
             source="cancel_delegated_task",
+        )
+    )
+    if not transitioned:
+        latest_info = await run(manager.get_task_info, task_id)
+        latest_state = latest_info.state.value if latest_info is not None else info.state.value
+        return json.dumps({"task_id": task_id, "status": latest_state, "note": "Already ended."})
+    await run(
+        partial(
+            manager.record_execution_graph_cancelled,
+            root_task_id=root,
+            task_ids=[task_id],
+            canonical_user_id=verified_person_id(agent),
+            command_id=f"cancel_delegated:{task_id}",
+            reason=reason.strip(),
+            cancelled_at=now,
         )
     )
     await run(manager.bubble_subtask_result, parent_id, task_id)

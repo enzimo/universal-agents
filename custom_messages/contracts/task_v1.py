@@ -71,6 +71,10 @@ class TaskAnswer(BaseModel):
         default_factory=list,
         description="Verified wire artifact attachment dicts copied verbatim from the forwarded subtask.",
     )
+    forwarded_missing: Optional[str] = Field(
+        default=None,
+        description="Verified missing detail copied verbatim from a forwarded partial subtask.",
+    )
 
 
 # History entry ``details`` key set by ``TaskManager._bubble_subtask_entries``

@@ -3063,9 +3063,15 @@ class TaskManager(
                     md += "  Answer:\n"
                     md += render_fenced_message_content(raw_sub_ans, label="SUBTASK ANSWER") + "\n"
                 if getattr(subtask, "errors", None):
-                    md += "  Errors:\n"
-                    for sub_err in subtask.errors:
-                        md += render_fenced_message_content(str(sub_err), label="SUBTASK ERROR") + "\n"
+                    heading, label = (
+                        ("Missing", "SUBTASK MISSING")
+                        if state == ProgressState.PARTIAL
+                        else ("Errors", "SUBTASK ERROR")
+                    )
+                    md += f"  {heading}:\n" + "".join(
+                        render_fenced_message_content(str(item), label=label) + "\n"
+                        for item in subtask.errors
+                    )
 
         return md
 

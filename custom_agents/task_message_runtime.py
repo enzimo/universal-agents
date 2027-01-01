@@ -2805,6 +2805,15 @@ async def apply_task_processing_result(
                         agent_id=self.id,
                         rationale="Updated from completed task result.",
                     )
+                is_partial = bool(
+                    task_result.task_state
+                    and task_result.task_state[-1][0] == ProgressState.PARTIAL
+                )
+                final_status = (
+                    ProgressState.PARTIAL.value
+                    if is_partial
+                    else ProgressState.COMPLETED.value
+                )
                 await finalize_conversation_turn(
                     conversation_store=self.stores.conversation_store,
                     conversation_compactor=self.stores.conversation_compactor,
@@ -2812,7 +2821,7 @@ async def apply_task_processing_result(
                     strands_messages=task_strands_messages(task_info.task.task_id),
                     task_manager=self.task_manager,
                     task_info=task_info,
-                    task_status=ProgressState.COMPLETED.value,
+                    task_status=final_status,
                     logger=self.logger,
                     agent_id=self.id,
                     team_id=self.team_id,
@@ -2825,9 +2834,14 @@ async def apply_task_processing_result(
                 )
                 await self.notify_context_after_turn(
                     task_info=task_info,
-                    task_status=ProgressState.COMPLETED.value,
+                    task_status=final_status,
                 )
-                await self._complete_task_and_schedule_aar_review(task_id, now_ts)
+                if is_partial:
+                    await self._complete_task_and_schedule_aar_review(
+                        task_id, now_ts, partial=True
+                    )
+                else:
+                    await self._complete_task_and_schedule_aar_review(task_id, now_ts)
         elif task_result.task_type == MessageMetaType.REQUEST:
             if task_result.task_id == task_id:
                 await _keep_held_answer_state(self, task_id)

@@ -1009,13 +1009,14 @@ def _build_outcome(
             note=forward_note,
         )
     if state is ProgressState.PARTIAL:
+        effective_missing = missing or getattr(task_answer, "forwarded_missing", None)
         return _partial_outcome(
             task,
             text,
             custody_token,
             effective_blob,
             effective_artifacts,
-            missing,
+            effective_missing,
             forwarded_from_task_id=forwarded_from,
             note=forward_note,
         )
@@ -4764,6 +4765,11 @@ class AgentProtocol1WorkBridge:
             resolved_answer_blob = answer_text_blob
             resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
             if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
+                if isinstance(task.answer, TaskAnswer):
+                    if resolved_answer_blob is None and isinstance(task.answer.forwarded_text_file, Mapping):
+                        resolved_answer_blob = dict(task.answer.forwarded_text_file)
+                    if not resolved_artifacts and task.answer.forwarded_artifacts:
+                        resolved_artifacts = [dict(item) for item in task.answer.forwarded_artifacts]
                 if not resolved_artifacts:
                     encoded_artifacts: list[dict[str, Any]] = []
                     if task.attachments:

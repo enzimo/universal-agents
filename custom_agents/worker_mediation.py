@@ -2184,14 +2184,16 @@ def resolve_forwarded_subtask_answer(
         else []
     )
     cleaned_note = str(note or "").strip()[:1000] or None
+    resolved_state = "partial" if outcome_state == "partial" else "completed"
+    raw_missing = str(s_meta.get("result_missing") or "").strip() or None
     task_answer = TaskAnswer(
         answer=answer_text,
         forwarded_from_task_id=subtask_id,
         forward_note=cleaned_note,
         forwarded_text_file=dict(raw_text_file) if raw_text_file is not None else None,
         forwarded_artifacts=forwarded_artifacts,
+        forwarded_missing=raw_missing if resolved_state == "partial" else None,
     )
-    resolved_state = "partial" if outcome_state == "partial" else "completed"
     return task_answer, resolved_state
 
 

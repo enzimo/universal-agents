@@ -557,6 +557,11 @@ async def evaluate_subtask_standins(
     )
 
 
+def _task_response_is_partial(task: Task) -> bool:
+    """Whether ``task`` carries ``ProgressState.PARTIAL`` as its latest state."""
+    return bool(task.task_state and task.task_state[-1][0] == ProgressState.PARTIAL)
+
+
 async def resume_parent_task_if_ready(self: Any, parent_task_id: str) -> None:
     """Resume the parent once its subtasks finished, as that task's handling (``runtime_context.task_work``)."""
 
@@ -672,6 +677,12 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
                         rationale="Updated from resumed parent-task execution result.",
                     )
                 now_ts = datetime.now(timezone.utc).isoformat()
+                is_partial = _task_response_is_partial(result)
+                final_status = (
+                    ProgressState.PARTIAL.value
+                    if is_partial
+                    else ProgressState.COMPLETED.value
+                )
                 await finalize_conversation_turn(
                     conversation_store=self.stores.conversation_store,
                     conversation_compactor=self.stores.conversation_compactor,
@@ -679,7 +690,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
                     strands_messages=task_strands_messages(parent_task_info.task.task_id),
                     task_manager=self.task_manager,
                     task_info=parent_task_info,
-                    task_status=ProgressState.COMPLETED.value,
+                    task_status=final_status,
                     logger=self.logger,
                     agent_id=self.id,
                     team_id=self.team_id,
@@ -692,11 +703,16 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
                 )
                 await self.notify_context_after_turn(
                     task_info=parent_task_info,
-                    task_status=ProgressState.COMPLETED.value,
+                    task_status=final_status,
                 )
-                await self._complete_task_and_schedule_aar_review(
-                    parent_task_id, now_ts
-                )
+                if is_partial:
+                    await self._complete_task_and_schedule_aar_review(
+                        parent_task_id, now_ts, partial=True
+                    )
+                else:
+                    await self._complete_task_and_schedule_aar_review(
+                        parent_task_id, now_ts
+                    )
     except asyncio.CancelledError:
         # Runtime shutdown cancels this owner; a user stop cancels its child turn.
         if (owner := asyncio.current_task()) is not None and owner.cancelling():
@@ -977,6 +993,10 @@ async def _prepare_local_task_finalization_before_dispatch(
             rationale="Updated from terminal task response before plan finalization.",
         )
 
+    is_partial = _task_response_is_partial(outgoing_task)
+    final_status = (
+        ProgressState.PARTIAL.value if is_partial else ProgressState.COMPLETED.value
+    )
     await finalize_conversation_turn(
         conversation_store=self.stores.conversation_store,
         conversation_compactor=self.stores.conversation_compactor,
@@ -984,7 +1004,7 @@ async def _prepare_local_task_finalization_before_dispatch(
         strands_messages=task_strands_messages(task_info.task.task_id),
         task_manager=self.task_manager,
         task_info=task_info,
-        task_status=ProgressState.COMPLETED.value,
+        task_status=final_status,
         logger=self.logger,
         agent_id=self.id,
         team_id=self.team_id,
@@ -997,7 +1017,7 @@ async def _prepare_local_task_finalization_before_dispatch(
     )
     await self.notify_context_after_turn(
         task_info=task_info,
-        task_status=ProgressState.COMPLETED.value,
+        task_status=final_status,
     )
     await self.task_manager.operations_runtime.run(
         self.task_manager.update_main_task_state,
@@ -1025,6 +1045,7 @@ async def complete_local_task_finalization_after_dispatch(
     *,
     task_id: str,
     after_action_report_sent: bool = False,
+    partial: bool = False,
 ) -> bool:
     """Public wrapper around ``_complete_local_task_finalization_after_dispatch`` for port wiring (C46)."""
 
@@ -1032,6 +1053,7 @@ async def complete_local_task_finalization_after_dispatch(
         agent,
         task_id=task_id,
         after_action_report_sent=after_action_report_sent,
+        partial=partial,
     )
 
 
@@ -1040,6 +1062,7 @@ async def _complete_local_task_finalization_after_dispatch(
     *,
     task_id: str,
     after_action_report_sent: bool = False,
+    partial: bool = False,
 ) -> bool:
     task_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, task_id
@@ -1087,7 +1110,10 @@ async def _complete_local_task_finalization_after_dispatch(
             "open_unknown_ids": open_unknowns,
         },
     )
-    await self._complete_task_and_schedule_aar_review(task_id, now_ts)
+    if partial:
+        await self._complete_task_and_schedule_aar_review(task_id, now_ts, partial=True)
+    else:
+        await self._complete_task_and_schedule_aar_review(task_id, now_ts)
     return True
 
 

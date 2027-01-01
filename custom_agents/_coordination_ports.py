@@ -472,6 +472,7 @@ class SubtaskWatchdogRuntimePort(Protocol):
         *,
         task_id: str,
         after_action_report_sent: Optional[bool] = None,
+        partial: Optional[bool] = None,
     ) -> bool: ...
 
 

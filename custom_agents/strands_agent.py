@@ -3184,7 +3184,7 @@ class UniversalAgent(BaseModel):
         return schedule_id
 
     async def _complete_task_and_schedule_aar_review(
-        self, task_id: str, timestamp: str
+        self, task_id: str, timestamp: str, *, partial: bool = False
     ) -> None:
         from custom_agents.task_terminalization_runtime import run_complete_task
 
@@ -3194,6 +3194,7 @@ class UniversalAgent(BaseModel):
             timestamp,
             post_write_event="task_complete_post_write_error",
             custody_moved_event="task_complete_custody_moved",
+            partial=partial,
         )
         for batch in outcome.aar_batches:
             await self.schedule_after_action_report_batch_review(batch)

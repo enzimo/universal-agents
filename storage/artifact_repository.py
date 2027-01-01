@@ -3479,7 +3479,7 @@ class _RelationalArtifactRepository:
         if ref_kind == REF_KIND_TASK:
             # Never treat "absent from process memory" as dead: drop a task reference ONLY
             # when durable tables prove it finished AND no active/delegated/unfinished/held record keeps it open.
-            terminal_statuses = ("completed", "failed", "cancelled", "aborted", "timed_out", "timeout")
+            terminal_statuses = ("completed", "partial", "failed", "cancelled", "aborted", "timed_out", "timeout")
             term_marks = ", ".join(b for _ in terminal_statuses)
             live_ids: set[str] = set()
             finished_ids: set[str] = set()

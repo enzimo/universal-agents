@@ -439,7 +439,7 @@ class StuckTasks:
                 )
 
         live_owners = self._owners_gone(owners, held, now, add)
-        self._handbacks(now, held, agent_ids, found)
+        self._handbacks(now, owners, held, agent_ids, found)
         waiting_requests = AccessRepository(self.agent.task_manager.storage_settings).list_requests(
             self.team_id, status=AccessRequestStatus.WAITING
         )
@@ -571,16 +571,35 @@ class StuckTasks:
     def _handbacks(
         self,
         now: datetime,
+        owners: list[OwnerWork],
         held: dict[str, HeldTask],
         agent_ids: set[str],
         found: dict[tuple[str, str], StuckFinding],
     ) -> None:
+        from storage.delegated_task_repository import (
+            OPEN_DELEGATED_STATUSES,
+            DelegatedTaskRepository,
+        )
+
         threshold = timedelta(seconds=self.settings.handback_unclaimed_after_seconds)
-        repository = WorkerHandbackRepository(self.agent.task_manager.storage_settings)
+        storage_settings = self.agent.task_manager.storage_settings
+        repository = WorkerHandbackRepository(storage_settings)
+        finished_in_saved_work = {
+            record.task_id
+            for owner in owners
+            for record in owner.snapshot.tasks
+            if self._is_record_finished(owner.snapshot, record)
+        }
+        delegated_repo: DelegatedTaskRepository | None = None
         for handback, updated in repository.list_redispatched(self.team_id, updated_before=now - threshold):
             task = handback.handed_back
-            if task.task_id in held:
-                continue  # an agent picked it up
+            if task.task_id in held or task.task_id in finished_in_saved_work:
+                continue  # an agent picked it up or it already finished
+            if delegated_repo is None:
+                delegated_repo = DelegatedTaskRepository(storage_settings)
+            delegated_row = delegated_repo.get(self.team_id, task.task_id)
+            if delegated_row is not None and delegated_row.status not in OPEN_DELEGATED_STATUSES:
+                continue  # delegated task row is already closed
             key = (task.task_id, TASK_HANDBACK_UNCLAIMED)
             found.setdefault(
                 key,

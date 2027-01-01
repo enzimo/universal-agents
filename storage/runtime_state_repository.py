@@ -1014,6 +1014,7 @@ class _RelationalRuntimeStateRepository:
                         team_id=source.team_id,
                         owner_agent_id=source.owner_agent_id,
                         records=remaining_parts.records,
+                        close_delegated_threads=True,
                     )
                 if replacement is not None and replacement_parts is not None and replacement.team_id:
                     self._close_terminal_snapshot_tasks_on_conn(
@@ -1021,6 +1022,7 @@ class _RelationalRuntimeStateRepository:
                         team_id=replacement.team_id,
                         owner_agent_id=replacement.owner_agent_id,
                         records=replacement_parts.records,
+                        close_delegated_threads=True,
                     )
                 conn.commit()
         except RuntimeCustodyLost as lost:
@@ -1166,6 +1168,7 @@ class _RelationalRuntimeStateRepository:
                         team_id=replacement.team_id,
                         owner_agent_id=replacement.owner_agent_id,
                         records=parts.records,
+                        close_delegated_threads=True,
                     )
                 retired_sources = [owner for owner in expected if owner != replacement.owner_agent_id]
                 if retired_sources:
@@ -1392,9 +1395,20 @@ class _RelationalRuntimeStateRepository:
         team_id: str,
         owner_agent_id: str,
         records: dict[tuple[str, str], str],
+        close_delegated_threads: bool = False,
     ) -> None:
-        """Close open WorkLedger entries for every task whose saved snapshot state is terminal (C08, C11)."""
+        """Close open WorkLedger entries (and on recovery/adoption, delegated thread rows) for terminal snapshot tasks."""
 
+        delegated_subtask_ids = (
+            {
+                record_key
+                for section, record_key in records
+                if section == "subtask_to_parent_map"
+            }
+            if close_delegated_threads
+            else set()
+        )
+        now_iso = datetime.now(timezone.utc).isoformat() if close_delegated_threads else ""
         terminal_by_state: dict[str, list[str]] = {}
         for section, record_key in records:
             if section != "tasks":
@@ -1403,6 +1417,31 @@ class _RelationalRuntimeStateRepository:
             effective_state = rec_state or task_state
             if effective_state in TERMINALIZED_TASK_STATES:
                 terminal_by_state.setdefault(effective_state.value, []).append(record_key)
+            if (
+                close_delegated_threads
+                and record_key in delegated_subtask_ids
+                and task_state is not None
+                and is_subtask_terminal_state(task_state)
+            ):
+                # Ensure transferred pre-upgrade or adopted finished delegated subtasks
+                # close their thread-delegation and thread-question rows under the
+                # destination owner as well as on same-owner restores.
+                close_thread_delegation_on_conn(
+                    conn,
+                    self._dialect,
+                    team_id=team_id,
+                    owner_agent_id=owner_agent_id,
+                    child_task_id=record_key,
+                    now=now_iso,
+                )
+                close_thread_question_on_conn(
+                    conn,
+                    self._dialect,
+                    team_id=team_id,
+                    owner_agent_id=owner_agent_id,
+                    question_id=record_key,
+                    now=now_iso,
+                )
         for term_state, tids in terminal_by_state.items():
             close_work_ledger_tasks_on_conn(
                 conn,
@@ -1992,6 +2031,14 @@ class _RelationalRuntimeStateRepository:
                 team_id=team_id,
                 owner_agent_id=owner_agent_id,
                 child_task_id=task.task_id,
+                now=now_iso,
+            )
+            close_thread_question_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                question_id=task.task_id,
                 now=now_iso,
             )
 

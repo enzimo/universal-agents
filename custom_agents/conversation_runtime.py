@@ -1020,6 +1020,7 @@ def _finalize_conversation_turn_storage(
 
     is_terminal_status = task_status in {
         ProgressState.COMPLETED.value,
+        ProgressState.PARTIAL.value,
         ProgressState.FAILED.value,
         ProgressState.CANCELLED.value,
     }
@@ -1029,10 +1030,11 @@ def _finalize_conversation_turn_storage(
         if task_info.task.errors:
             error_text = stringify_task_errors(task_info.task.errors)
             if error_text:
+                heading = "Missing" if task_status == ProgressState.PARTIAL.value else "Errors"
                 final_answer_text = (
-                    f"{final_answer_text}\n\nErrors:\n{error_text}".strip()
+                    f"{final_answer_text}\n\n{heading}:\n{error_text}".strip()
                     if final_answer_text
-                    else f"Errors:\n{error_text}"
+                    else f"{heading}:\n{error_text}"
                 )
         artifact_manifest = extract_conversation_tool_artifacts(
             conversation_store=conversation_store,
