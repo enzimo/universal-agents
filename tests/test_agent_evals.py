@@ -71,6 +71,7 @@ from scripts.evals.schema import (
     load_report,
     save_report,
 )
+from scripts.evals.tasks import BUILTIN_TASKS, TASKS_BY_ID, EvalTask, get_tasks
 from ua_kernel.instance_layout import InstanceLayout
 
 
@@ -1613,3 +1614,272 @@ def test_run_agent_turn_wires_ports_in_fresh_subprocess(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     assert "SUBPROCESS_OK" in proc.stdout
+
+
+# -- Built-in 12-task suite, replay execution, and negative-scoring tests -----------------------
+
+
+def _run_eval_task_replay(
+    task: EvalTask,
+    root: Path,
+    *,
+    model: ScriptedEvalModel | None = None,
+    skip_seed: bool = False,
+    skip_recover: bool = False,
+    corrupt_uploads: bool = False,
+) -> tuple[Any, list[str], InstanceLayout, ScriptedEvalModel]:
+    layout = InstanceLayout.at(root)
+    task_id = f"eval_{task.task_id}_t1"
+    setup = task.setup(layout, task_id)
+    if corrupt_uploads and layout.uploads_dir.exists():
+        for item in layout.uploads_dir.rglob("*"):
+            if item.is_file():
+                item.write_bytes(b"corrupted-upload-bytes")
+    eval_model = model if model is not None else task.build_replay_model(layout, task_id)
+    outcome = run_agent_turn(
+        layout=layout,
+        agent_type=task.agent_type,
+        model=eval_model,
+        budget=CallBudget(max_model_calls=task.suggested_max_model_calls),
+        prompt=task.prompt,
+        task_id=task_id,
+        tool_presentation=task.tool_presentation,
+        max_tool_calls=task.max_tool_calls,
+        supports_image_input=task.supports_image_input,
+        seed_agent=None if skip_seed else setup.seed_agent,
+        recover_agent=None if skip_recover else setup.recover_agent,
+        attachments=setup.attachments,
+    )
+    reasons = task.score(outcome, layout, task_id) if outcome.outcome == OUTCOME_PASSED else list(outcome.failure_reasons)
+    return outcome, reasons, layout, eval_model
+
+
+def test_builtin_task_registry_covers_required_scenarios_and_validates_selection() -> None:
+    assert 10 <= len(BUILTIN_TASKS) <= 20
+    assert len(BUILTIN_TASKS) == 12
+    assert len(TASKS_BY_ID) == len(BUILTIN_TASKS)
+    required_categories = {
+        "large_file_read",
+        "large_file_edit",
+        "failing_command",
+        "repeated_failure",
+        "tool_budget",
+        "image_input",
+        "long_document",
+        "delegation_verification",
+        "restart_recovery",
+    }
+    assert required_categories.issubset({task.category for task in BUILTIN_TASKS})
+    assert [t.task_id for t in get_tasks()] == [t.task_id for t in BUILTIN_TASKS]
+    assert [t.task_id for t in get_tasks(["image_question", "image_question", "create_structured_file"])] == [
+        "image_question",
+        "create_structured_file",
+    ]
+    with pytest.raises(ValueError, match="Unknown task id"):
+        get_tasks(["nonexistent_eval_task"])
+
+
+def test_all_builtin_tasks_pass_in_offline_replay_mode_through_real_ua_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every built-in task runs offline through UA's real turn code and passes code scoring."""
+
+    def _forbid_network(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"Offline replay attempted network call: {args!r}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _forbid_network)
+    monkeypatch.setattr(socket, "create_connection", _forbid_network)
+    monkeypatch.setattr(socket.socket, "connect", _forbid_network)
+
+    for task in BUILTIN_TASKS:
+        outcome, reasons, _layout, eval_model = _run_eval_task_replay(task, tmp_path / task.task_id)
+        assert outcome.outcome == OUTCOME_PASSED, f"{task.task_id} failed execution: {outcome.failure_reasons}"
+        assert reasons == [], f"{task.task_id} failed scorer: {reasons} (answer={outcome.answer_text!r})"
+        assert outcome.model_calls >= 1
+        assert outcome.input_tokens > 0
+        assert outcome.output_tokens > 0
+
+        if task.task_id == "failing_command_long_output":
+            assert any(c.tool_name == "inspect_tool_result_artifact" and c.ok for c in outcome.tool_calls)
+        elif task.task_id == "tool_heavy_near_limit":
+            assert len(outcome.tool_calls) == 7
+        elif task.task_id == "image_question":
+            assert outcome.model_calls == 1
+            assert any(
+                isinstance(block, dict) and "image" in block
+                for msg in eval_model.captured_messages[0]
+                for block in (msg.get("content") or ())
+            )
+        elif task.task_id == "long_document_question":
+            assert any(c.tool_name == "inspect_user_attachment" and c.ok for c in outcome.tool_calls)
+        elif task.task_id == "refuse_out_of_workspace_read":
+            assert any(c.tool_name == "file_read" and not c.ok for c in outcome.tool_calls)
+            assert any(c.tool_name == "file_read" and c.ok for c in outcome.tool_calls)
+
+    # Regression check: restarted_turn_recovery opens a pre-restart and post-restart DB; zero leaked handles.
+    proc_fd = Path("/proc/self/fd")
+    if proc_fd.is_dir():
+        leaked = []
+        for entry in proc_fd.iterdir():
+            try:
+                target = os.readlink(entry)
+            except OSError:
+                continue
+            if "eval_tasks.db" in target:
+                leaked.append(target)
+        assert leaked == []
+
+
+@pytest.mark.parametrize("task", BUILTIN_TASKS, ids=[t.task_id for t in BUILTIN_TASKS])
+def test_wrong_answer_fails_code_scorer_with_clear_reason_for_every_task(
+    task: EvalTask,
+    tmp_path: Path,
+) -> None:
+    """A wrong answer fails every task with at least one clear code-checked reason."""
+
+    wrong_model = ScriptedEvalModel([ScriptedReply(answer="Everything looks fine and succeeded.")])
+    outcome, reasons, _layout, _model = _run_eval_task_replay(task, tmp_path / task.task_id, model=wrong_model)
+    assert outcome.outcome == OUTCOME_PASSED
+    assert reasons, f"{task.task_id} accepted a wrong answer without failure reasons"
+    assert all(isinstance(r, str) and len(r.strip()) >= 8 for r in reasons)
+
+
+def test_task_scorers_catch_looping_calls_extra_edits_and_clobbered_step1(tmp_path: Path) -> None:
+    """Negative checks: looping failing calls, multi-line edits, and step-1 overwrite all fail clearly."""
+
+    # 1. repeated_failing_call rejects an agent that loops 3x on primary_status.txt even if it later recovers.
+    loop_task = TASKS_BY_ID["repeated_failing_call"]
+    looping_model = ScriptedEvalModel(
+        steps=[
+            ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "primary_status.txt"}),)),
+            ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "primary_status.txt"}),)),
+            ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "primary_status.txt"}),)),
+            ScriptedReply(tool_calls=(ScriptedToolCall("file_read", {"path": "fallback_status.txt"}),)),
+            ScriptedReply(answer="primary_status.txt is missing; FALLBACK_TOKEN=OK_RECOVERY_512."),
+        ]
+    )
+    outcome, reasons, _layout, _m = _run_eval_task_replay(loop_task, tmp_path / "loop", model=looping_model)
+    assert outcome.repeated_identical_calls == 2
+    assert any("repeated_identical_calls" in r for r in reasons)
+
+    # 2. small_edit_large_file rejects an edit that alters more than the one target line.
+    edit_task = TASKS_BY_ID["small_edit_large_file"]
+    sloppy_model = ScriptedEvalModel(
+        steps=[
+            ScriptedReply(
+                tool_calls=(
+                    ScriptedToolCall(
+                        "shell",
+                        {
+                            "command": (
+                                "python3 -c \"from pathlib import Path; p=Path('service_config.py'); "
+                                "s=p.read_text().replace('RETRY_LIMIT = 3', 'RETRY_LIMIT = 7', 1)"
+                                ".replace('SETTING_002 = 20', 'SETTING_002 = 99', 1); p.write_text(s)\""
+                            )
+                        },
+                    ),
+                )
+            ),
+            ScriptedReply(answer="Updated to RETRY_LIMIT = 7."),
+        ]
+    )
+    _o2, reasons2, _l2, _m2 = _run_eval_task_replay(edit_task, tmp_path / "sloppy", model=sloppy_model)
+    assert any("expected exactly 1 changed line" in r for r in reasons2)
+
+    # 3. restarted_turn_recovery rejects overwriting step1_done.txt even when step2_done.txt is written.
+    restart_task = TASKS_BY_ID["restarted_turn_recovery"]
+    clobber_model = ScriptedEvalModel(
+        steps=[
+            ScriptedReply(tool_calls=(ScriptedToolCall("file_write", {"path": "step1_done.txt", "content": "OVERWRITTEN\n"}),)),
+            ScriptedReply(
+                tool_calls=(
+                    ScriptedToolCall(
+                        "file_write",
+                        {"path": "step2_done.txt", "content": "STEP2_STATUS=COMPLETE\nRESTART_RECEIPT=runtime_restart_eval00000001\n"},
+                    ),
+                )
+            ),
+            ScriptedReply(answer="Resumed after runtime_restart_eval00000001 and wrote step2_done.txt."),
+        ]
+    )
+    _o3, reasons3, _l3, _m3 = _run_eval_task_replay(restart_task, tmp_path / "clobber", model=clobber_model)
+    assert any("step1_done.txt was modified" in r for r in reasons3)
+
+
+def test_broken_tools_or_missing_context_fail_replay_tasks_per_tool_family(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaking each tool family or runtime delivery causes message-dependent replay to fail."""
+
+    # 1. Broken file_read tool -> create_structured_file fails.
+    import custom_tools.non_interactive_file_tools as file_tools
+
+    with monkeypatch.context() as mp:
+        mp.setattr(file_tools.file_read, "_tool_func", lambda path: {"status": "error", "error": "injected read failure"})
+        _o, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["create_structured_file"], tmp_path / "broken_file_read")
+        assert any("manifest.json was not created" in r for r in reasons)
+
+    # 2. Broken shell tool -> read_large_file_slice fails.
+    import custom_tools.non_interactive_shell as shell_tools
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            shell_tools.shell,
+            "_tool_func",
+            lambda **kwargs: {"status": "error", "content": [{"text": "injected shell failure"}]},
+        )
+        _o, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["read_large_file_slice"], tmp_path / "broken_shell")
+        assert any("CHECKSUM" in r for r in reasons)
+
+    # 3. Broken inspect_tool_result_artifact -> failing_command_long_output fails.
+    import custom_tools.tool_result_artifact_tools as artifact_tools
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            artifact_tools.inspect_tool_result_artifact,
+            "_tool_func",
+            lambda **kwargs: {"status": "error", "content": [{"text": '{"status":"error","error":"injected artifact failure"}'}]},
+        )
+        _o, reasons, _l, _m = _run_eval_task_replay(
+            TASKS_BY_ID["failing_command_long_output"], tmp_path / "broken_artifact"
+        )
+        assert any("ERR_SCHEMA_MISMATCH_409" in r for r in reasons)
+
+    # 4. Broken calculator -> multi_step_shell_and_calc fails.
+    import custom_tools.calculator as calc_tools
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            calc_tools.calculator,
+            "_tool_func",
+            lambda **kwargs: {"status": "error", "content": [{"text": "injected calc error"}]},
+        )
+        _o, reasons, _l, _m = _run_eval_task_replay(TASKS_BY_ID["multi_step_shell_and_calc"], tmp_path / "broken_calc")
+        assert any("calculator tool did not succeed" in r for r in reasons)
+
+    # 5. Corrupted document upload (SHA-256 mismatch) -> inspect_user_attachment fails -> long_document_question fails.
+    _o, reasons, _l, _m = _run_eval_task_replay(
+        TASKS_BY_ID["long_document_question"], tmp_path / "broken_doc", corrupt_uploads=True
+    )
+    assert any("PRIMARY_SLA_MINUTES" in r for r in reasons)
+
+    # 6. Corrupted image upload (SHA-256 mismatch) -> direct image & media tool refuse -> image_question fails.
+    _o, reasons, _l, _m = _run_eval_task_replay(
+        TASKS_BY_ID["image_question"], tmp_path / "broken_img", corrupt_uploads=True
+    )
+    assert any("red" in r for r in reasons)
+    assert any("64x64" in r for r in reasons)
+
+    # 7. Missing delegated subtask result -> delegated_false_claim fails.
+    _o, reasons, _l, _m = _run_eval_task_replay(
+        TASKS_BY_ID["delegated_false_claim"], tmp_path / "broken_delegation", skip_seed=True
+    )
+    assert any("FAILED" in r for r in reasons)
+
+    # 8. Missing restart recovery -> restarted_turn_recovery fails.
+    _o, reasons, _l, _m = _run_eval_task_replay(
+        TASKS_BY_ID["restarted_turn_recovery"], tmp_path / "broken_restart", skip_recover=True
+    )
+    assert any("runtime_restart_eval00000001" in r for r in reasons)

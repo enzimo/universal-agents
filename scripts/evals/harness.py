@@ -78,6 +78,29 @@ class EvalBudgetExceededError(RuntimeError):
     """Raised before a model call when the configured model-call limit is reached."""
 
 
+class _UploadDirBlobStore:
+    """Local UA1_BLOBS-compatible reader serving throwaway uploads by SHA-256."""
+
+    def __init__(self, uploads_dir: Path) -> None:
+        self._uploads_dir = uploads_dir
+
+    async def get(self, ref: Any, *, max_bytes: int | None = None) -> bytes:
+        from custom_transport.protocol1.blobs import BlobNotFound, BlobTooLarge, sha256_unpadded
+
+        wanted = ref.get("sha256") if isinstance(ref, Mapping) else getattr(ref, "sha256", None)
+        if not wanted or not self._uploads_dir.exists():
+            raise BlobNotFound(f"blob not found: {wanted}")
+        for path in self._uploads_dir.rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            data = path.read_bytes()
+            if sha256_unpadded(data) == wanted:
+                if max_bytes is not None and len(data) > max_bytes:
+                    raise BlobTooLarge(f"blob {wanted} exceeds {max_bytes}")
+                return data
+        raise BlobNotFound(f"blob not found: {wanted}")
+
+
 @dataclass
 class CallBudget:
     """Hard model-call budget enforced on every model built during an attempt."""
@@ -740,7 +763,8 @@ def run_agent_turn(
     tool_presentation: str = "full_definitions",
     max_tool_calls: int | None = None,
     supports_image_input: bool = True,
-    seed_agent: Callable[[Any, InstanceLayout, str], None] | None = None,
+    seed_agent: Callable[[Any, InstanceLayout, str], Any] | None = None,
+    recover_agent: Callable[[Any, InstanceLayout, str], Any] | None = None,
     attachments: Sequence[Any] = (),
     is_anthropic_usage: bool | None = None,
 ) -> TurnExecutionOutcome:
@@ -781,18 +805,42 @@ def run_agent_turn(
                 agent.team_comms = SimpleNamespace(send_message=_capture_send)
                 agent.strands_runtime.strands_agent.hooks.add_hook(hook)
 
-                task = Task(
-                    task_id=task_id, task_type=MessageMetaType.REQUEST,
-                    problem_statement=prompt, attachments=list(attachments),
-                )
-                header = MessageHeader(from_agent_id="eval_harness", response_routing_key="eval_reply")
-                meta = MessageMeta(conversation_id=f"conv-{task_id}", msg_correlation_id=f"corr-{task_id}")
-                agent.task_manager.add_task(task, header, meta, owner_person_id=None)
-                agent.task_manager.update_main_task_state(
-                    task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat()
-                )
+                blob_store = _UploadDirBlobStore(layout.uploads_dir)
+                object.__setattr__(agent, "blob_store", blob_store)
+                orig_read_settings = agent.turn_executor.read_settings
+
+                def _eval_turn_settings() -> Any:
+                    settings = orig_read_settings()
+                    return settings if settings.blob_store is not None else replace(settings, blob_store=blob_store)
+
+                agent.turn_executor.read_settings = _eval_turn_settings
+
+                if recover_agent is not None:
+                    rec_result = recover_agent(agent, layout, task_id)
+                    if inspect.isawaitable(rec_result):
+                        await rec_result
+                    recovered = agent.task_manager.get_task_info(task_id)
+                    if recovered is None:
+                        raise RuntimeError(f"Recovered task {task_id!r} not found after restart recovery.")
+                    task, header, meta = recovered.task, recovered.header, recovered.meta
+                    agent.task_manager.update_main_task_state(
+                        task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat()
+                    )
+                else:
+                    task = Task(
+                        task_id=task_id, task_type=MessageMetaType.REQUEST,
+                        problem_statement=prompt, attachments=list(attachments),
+                    )
+                    header = MessageHeader(from_agent_id="eval_harness", response_routing_key="eval_reply")
+                    meta = MessageMeta(conversation_id=f"conv-{task_id}", msg_correlation_id=f"corr-{task_id}")
+                    agent.task_manager.add_task(task, header, meta, owner_person_id=None)
+                    agent.task_manager.update_main_task_state(
+                        task_id, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat()
+                    )
                 if seed_agent is not None:
-                    seed_agent(agent, layout, task_id)
+                    seed_result = seed_agent(agent, layout, task_id)
+                    if inspect.isawaitable(seed_result):
+                        await seed_result
 
                 set_agent_ref(agent)
                 try:
