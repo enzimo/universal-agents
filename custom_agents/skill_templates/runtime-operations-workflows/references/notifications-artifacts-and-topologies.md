@@ -112,7 +112,10 @@ you need the model itself to directly examine an uploaded image or supported
 document (by `attachment_id`) or one in this task's folders (by path), use
 `load_local_media_for_model_context`; that tool inserts native content blocks
 into the next inner-loop LLM input and should be used only for direct
-model-visible inspection. A file that cannot be opened says why:
+model-visible inspection. When a turn loads many images, older already-seen
+tool-loaded images are replaced in batches with short text references so active
+requests stay within the image limit; you can load any replaced image again
+using the `load_local_media_for_model_context` call named in its reference. A file that cannot be opened says why:
 `unknown_attachment_id` lists the files the task may use;
 `upload_unavailable` means it was deleted or cannot be read here, so ask the
 person to send it again, as for a file the list says was not recorded or not

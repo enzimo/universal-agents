@@ -385,6 +385,7 @@ agent:
     preserve_recent_messages: 8                 # Preserve recent messages from aggressive reduction where possible.
     preserve_head_tokens: 1000                  # Head excerpt tokens retained for filtered noisy results.
     preserve_tail_tokens: 1000                  # Tail excerpt tokens retained for filtered noisy results.
+    max_images_per_request: 4                   # Max tool-loaded images per model call before older seen ones become reloadable text references (0 or null disables; person's direct images not counted).
 
     # Proactive pressure handling when Strands exposes projected input tokens.
     projected_token_pressure:

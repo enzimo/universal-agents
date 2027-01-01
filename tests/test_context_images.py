@@ -8,26 +8,27 @@ import copy
 import hashlib
 import json
 import logging
+import random
 import re
 import struct
-import zlib
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 from strands.hooks import AfterModelCallEvent, AfterToolCallEvent, BeforeModelCallEvent
 from strands.models.model import CacheConfig, Model
 
 from custom_agents.context_engine.base import ContextAssemblyRequest, ContextBudgetExceededError
 from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
 from custom_agents.context_images import (
-    PDF_UNREADABLE_FALLBACK_PAGES,
+    BINARY_DOCUMENT_ESTIMATE_TOKENS,
     detect_provider_family,
     estimate_document_tokens,
     estimate_image_tokens,
     estimate_messages_media_tokens,
-    estimate_pdf_page_count,
     install_media_token_counting,
     parse_image_dimensions,
     rebind_media_token_counting,
@@ -49,6 +50,8 @@ from custom_messages.enums import MessageMetaType
 from custom_tools.local_media_context_tool import load_local_media_for_model_context
 from custom_tools.task_uploads import TaskUpload
 from default_values import AGENT_DEFAULTS
+from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
+from runtime_settings.instance_config import _INSTANCE_CONFIG_COMMENTS
 
 
 # ---------------------------------------------------------------------------
@@ -102,17 +105,6 @@ def make_jpeg_bytes(
     parts.append(bytes([0xFF, sof_marker]) + struct.pack(">H", len(sof_body) + 2) + sof_body)
     parts.append(b"\xff\xd9")
     return b"".join(parts)
-
-
-def make_compressed_objstm_pdf(inner_objects: bytes, *, filler_bytes: int = 0) -> bytes:
-    compressed = zlib.compress(inner_objects)
-    filler = (b"5 0 obj << /Length %d >> stream\n" % filler_bytes) + (b"\x00" * filler_bytes) + b"\nendstream endobj\n" if filler_bytes else b""
-    objstm = (
-        b"10 0 obj << /Type /ObjStm /N 1 /First 0 /Filter /FlateDecode /Length %d >> stream\n" % len(compressed)
-        + compressed
-        + b"\nendstream endobj\n"
-    )
-    return b"%PDF-1.5\n" + filler + objstm + b"%%EOF\n"
 
 
 class _DummyStrandsModel(Model):
@@ -264,7 +256,7 @@ def _parse_suggested_load_call(text: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# A1: Bounded header parsing (PNG, GIF, WebP, JPEG + corrupt/large metadata)
+# Bounded header parsing (PNG, GIF, WebP, JPEG + corrupt/large metadata)
 # ---------------------------------------------------------------------------
 
 
@@ -312,7 +304,7 @@ def test_parse_image_dimensions_malformed_returns_none_without_raising(bad_input
 
 
 # ---------------------------------------------------------------------------
-# A1 + C02 + C09: Provider-family detection on real built models & token rules
+# Provider-family detection on real built models & token rules
 # ---------------------------------------------------------------------------
 
 
@@ -377,7 +369,8 @@ def test_detect_provider_family_on_real_built_models() -> None:
         model = build_strands_model(cfg)
         assert detect_provider_family(model) == expected_family, (cfg.provider, cfg.model_id, cfg.litellm_api_mode)
 
-    # C09 regression: Claude behind LiteLLM Responses counts 10-page PDF as Anthropic (46,000), not OpenAI (25,000).
+    # Claude behind LiteLLM Responses counts a 4032x3024 photo as Anthropic (4,784),
+    # while an unrecognised alias on LiteLLM Responses falls back to 'unknown' (14,364).
     litellm_claude_responses = build_strands_model(
         StrandsModelFactoryConfig(
             provider="litellm",
@@ -386,9 +379,18 @@ def test_detect_provider_family_on_real_built_models() -> None:
             litellm_api_base="http://127.0.0.1:4000/v1",
         )
     )
-    pdf_10 = b"%PDF-1.4\n<< /Type /Pages /Count 10 >>\n%%EOF"
-    msgs = [{"role": "user", "content": [{"document": {"format": "pdf", "name": "doc", "source": {"bytes": pdf_10}}}]}]
-    assert estimate_messages_media_tokens(msgs, model=litellm_claude_responses) == 46_000
+    litellm_alias_responses = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="litellm",
+            model_id="team-vision",
+            litellm_api_mode="responses",
+            litellm_api_base="http://127.0.0.1:4000/v1",
+        )
+    )
+    photo = make_jpeg_bytes(4032, 3024)
+    msgs = [{"role": "user", "content": [{"image": {"format": "jpeg", "source": {"bytes": photo}}}]}]
+    assert estimate_messages_media_tokens(msgs, model=litellm_claude_responses) == 4_784
+    assert estimate_messages_media_tokens(msgs, model=litellm_alias_responses) == 14_364
 
 
 def test_provider_image_rules_match_documented_example_sizes() -> None:
@@ -418,61 +420,11 @@ def test_provider_image_rules_match_documented_example_sizes() -> None:
 
 
 # ---------------------------------------------------------------------------
-# A1 + C08: PDF page counting (Outlines, ObjStm scans, middle trees, zip bombs)
+# Fixed binary document estimate, bounded fuzzing, and safe fallback
 # ---------------------------------------------------------------------------
 
 
-def test_pdf_page_count_reads_plain_middle_and_objstm_trees_and_bounds_bombs() -> None:
-    pdf_with_outlines = (
-        b"%PDF-1.4\n"
-        b"1 0 obj << /Type /Outlines /Count 50 >> endobj\n"
-        b"2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >> endobj\n"
-        b"%%EOF\n"
-    )
-    assert estimate_pdf_page_count(pdf_with_outlines) == 3
-
-    # 1. 1-page 4 MB scan with compressed /ObjStm page tree -> exact 1 page (not 123!).
-    scan_4mb = make_compressed_objstm_pdf(
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >> << /Type /Page /Parent 2 0 R >>",
-        filler_bytes=4 * 1024 * 1024,
-    )
-    assert len(scan_4mb) > 4 * 1024 * 1024
-    assert estimate_pdf_page_count(scan_4mb) == 1
-
-    # 2. Page tree in the middle of a file well past 320 KiB -> exact 200 pages.
-    pad = b"%" + (b"x" * (300 * 1024)) + b"\n"
-    middle_tree_pdf = (
-        b"%PDF-1.4\n"
-        + pad
-        + b"1 0 obj << /Type /Pages /Kids [2 0 R] /Count 200 >> endobj\n"
-        + pad
-        + b"2 0 obj << /Type /Page >> endobj\n%%EOF\n"
-    )
-    assert len(middle_tree_pdf) > 600 * 1024
-    assert estimate_pdf_page_count(middle_tree_pdf) == 200
-
-    # 3. Nested page tree with root in middle (300) and intermediate nodes (10) -> 300.
-    nested_tree_pdf = (
-        b"%PDF-1.4\n<< /Type /Pages /Count 10 >>\n"
-        + pad
-        + b"<< /Type /Pages /Count 300 >>\n"
-        + pad
-        + b"<< /Type /Pages /Count 10 >>\n%%EOF\n"
-    )
-    assert estimate_pdf_page_count(nested_tree_pdf) == 300
-
-    # 4. /ObjStm zip bomb inflating past 256 KiB limit -> bounded, no raise, fixed fallback.
-    bomb_pdf = make_compressed_objstm_pdf(b"A" * (2 * 1024 * 1024))
-    assert estimate_pdf_page_count(bomb_pdf) == PDF_UNREADABLE_FALLBACK_PAGES
-
-    # 5. Corrupt zlib stream or encrypted PDF -> small fixed fallback independent of size.
-    corrupt_objstm = b"%PDF-1.5\n1 0 obj << /Type /ObjStm /Filter /FlateDecode /Length 16 >> stream\n" + (b"\xff" * 16) + b"\nendstream endobj\n"
-    assert estimate_pdf_page_count(corrupt_objstm) == PDF_UNREADABLE_FALLBACK_PAGES
-    encrypted_4mb = b"%PDF-1.5\n" + (b"\x00" * (4 * 1024 * 1024))
-    assert estimate_pdf_page_count(encrypted_4mb) == PDF_UNREADABLE_FALLBACK_PAGES
-
-
-def test_manager_keeps_older_text_results_after_4mb_compressed_scan_loaded(tmp_path: Path) -> None:
+def test_manager_keeps_older_text_results_after_4mb_scanned_pdf_loaded(tmp_path: Path) -> None:
     model = install_media_token_counting(_DummyStrandsModel("claude-sonnet-4-7", context_window_limit=200_000))
     manager = FilteredToolResultConversationManager(
         storage=_make_storage(tmp_path),
@@ -486,10 +438,7 @@ def test_manager_keeps_older_text_results_after_4mb_compressed_scan_loaded(tmp_p
         messages.append({"role": "assistant", "content": [{"toolUse": {"toolUseId": f"t-{idx}", "name": "read", "input": {}}}]})
         messages.append({"role": "user", "content": [{"toolResult": {"toolUseId": f"t-{idx}", "status": "success", "content": [{"text": text}]}}]})
     messages.append({"role": "assistant", "content": [{"toolUse": {"toolUseId": "t-scan", "name": "load_local_media_for_model_context", "input": {}}}]})
-    scan_4mb = make_compressed_objstm_pdf(
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        filler_bytes=4 * 1024 * 1024,
-    )
+    scan_4mb = b"%PDF-1.5\n5 0 obj << /Length 4194304 >> stream\n" + (b"\x00" * (4 * 1024 * 1024)) + b"\nendstream endobj\n%%EOF\n"
     messages.append(
         {
             "role": "user",
@@ -522,19 +471,115 @@ def test_manager_keeps_older_text_results_after_4mb_compressed_scan_loaded(tmp_p
     assert kept_texts == original_texts
 
 
-def test_estimate_document_tokens_pdf_text_and_unsupported_office() -> None:
-    pdf_3_pages = b"%PDF-1.4\n<< /Type /Pages /Count 3 >>\n%%EOF"
-    pdf_block = {"format": "pdf", "name": "report", "source": {"bytes": pdf_3_pages}}
-    assert estimate_document_tokens(pdf_block, family="anthropic") == 3 * 4_600
-    assert estimate_document_tokens(pdf_block, family="openai") == 3 * 2_500
-    assert estimate_document_tokens(pdf_block, family="gemini") == 3 * 1_120
-    assert estimate_document_tokens(pdf_block, family="unknown") == 3 * 4_600
+def test_estimate_document_tokens_binary_fixed_and_text_by_length() -> None:
+    pdf_small = b"%PDF-1.4\n<< /Type /Pages /Count 3 >>\n%%EOF"
+    pdf_large = b"%PDF-1.5\n" + (b"\x00" * (4 * 1024 * 1024)) + b"\n%%EOF"
+    for family in ("anthropic", "openai", "gemini", "unknown"):
+        assert estimate_document_tokens({"format": "pdf", "name": "small", "source": {"bytes": pdf_small}}, family=family) == BINARY_DOCUMENT_ESTIMATE_TOKENS
+        assert estimate_document_tokens({"format": "pdf", "name": "large", "source": {"bytes": pdf_large}}, family=family) == BINARY_DOCUMENT_ESTIMATE_TOKENS
+        assert estimate_document_tokens({"format": "docx", "source": {"bytes": b"PK\x03\x04" + b"0" * 5000}}, family=family) == BINARY_DOCUMENT_ESTIMATE_TOKENS
+        assert estimate_document_tokens({"format": "xlsx", "source": {"bytes": b"PK\x03\x04"}}, family=family) == BINARY_DOCUMENT_ESTIMATE_TOKENS
     assert estimate_document_tokens({"format": "txt", "source": {"bytes": b"a" * 400}}, family="anthropic") == 100
-    assert estimate_document_tokens({"format": "docx", "source": {"bytes": b"PK\x03\x04" + b"0" * 5000}}, family="anthropic") == 0
+    assert estimate_document_tokens({"format": "md", "source": {"bytes": b"# title\n"}}, family="openai") == 2
+    assert estimate_document_tokens({"format": "csv", "source": {"bytes": b""}}, family="gemini") == 0
+
+
+def test_fuzz_crafted_headers_and_adversarial_pdfs_through_before_model_call(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Fuzz random and crafted image/PDF bytes and faulty blocks through _on_before_model_call."""
+    model = install_media_token_counting(_DummyStrandsModel("claude-sonnet-4-7", context_window_limit=200_000))
+    manager = FilteredToolResultConversationManager(storage=_make_storage(tmp_path), model=model)
+    rng = random.Random(20270101)
+
+    crafted_images: list[bytes] = [
+        b"",
+        b"\xff\xd8",
+        b"\x89PNG\r\n\x1a\n" + b"\x00" * 40,
+        b"GIF89a\x00\x00\x00\x00",
+        b"RIFF\xff\xff\xff\xffWEBPVP8 " + b"\x00" * 40,
+        b"RIFF\xff\xff\xff\xffWEBPVP8L\x2f" + b"\xff" * 40,
+        b"RIFF\xff\xff\xff\xffWEBPVP8X" + b"\xff" * 40,
+        # Adversarial JPEG: 500 APP1 segments, 1000 0xFF fill bytes, zero/1/65535 lengths.
+        b"\xff\xd8" + (b"\xff\xe1\x00\x04ab" * 500) + b"\xff\xd9",
+        b"\xff\xd8" + (b"\xff" * 1000) + b"\xc0\x00\x0b\x08\x00\x10\x00\x10\x03",
+        b"\xff\xd8\xff\xe1\x00\x00" + b"\x00" * 64,
+        b"\xff\xd8\xff\xe1\x00\x01" + b"\x00" * 64,
+        b"\xff\xd8\xff\xe1\xff\xff" + b"\x00" * 64,
+        b"\xff\xd8" + (b"\xff\x00" * 300) + (b"\xff\xd0" * 300),
+        make_jpeg_bytes(4032, 3024, app_segments=[(0xE1, b"A" * 1000) for _ in range(300)]),
+    ]
+    prefixes = (b"", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"RIFF", b"\xff\xd8")
+    for idx in range(120):
+        prefix = prefixes[idx % len(prefixes)]
+        size = rng.choice((0, 1, 8, 12, 24, 30, 64, 512, 4096))
+        crafted_images.append(prefix + rng.randbytes(size))
+
+    # Adversarial PDFs: 5,000-digit /Count and 32,000 '>>' + 1,024 '/Type /Pages'.
+    adversarial_pdfs = [
+        b"%PDF-1.4\n<< /Type /Pages /Count " + (b"9" * 5000) + b" >>\n%%EOF\n",
+        b"%PDF-1.4\n<<" + (b">>" * 32_000) + (b"/Type /Pages " * 1024) + b"\n%%EOF\n",
+        b"%PDF-1.5\n<< /Type /ObjStm /Length " + (b"9" * 5000) + b" >> stream\n" + rng.randbytes(256) + b"\nendstream\n",
+    ]
+
+    started = time.monotonic()
+    for idx, payload in enumerate(crafted_images):
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"text": f"fuzz-{idx}"},
+                    {"image": {"format": "jpeg", "source": {"bytes": payload}}},
+                ],
+            }
+        ]
+        agent = SimpleNamespace(model=model, messages=messages)
+        manager._on_before_model_call(BeforeModelCallEvent(agent=agent, invocation_state={}))
+        assert count_message_tokens(model, messages) > 0
+
+    for idx, pdf_bytes in enumerate(adversarial_pdfs):
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"text": f"pdf-{idx}"},
+                    {"document": {"format": "pdf", "name": f"bad-{idx}", "source": {"bytes": pdf_bytes}}},
+                ],
+            }
+        ]
+        agent = SimpleNamespace(model=model, messages=messages)
+        manager._on_before_model_call(BeforeModelCallEvent(agent=agent, invocation_state={}))
+        assert estimate_messages_media_tokens(messages, model=model) == BINARY_DOCUMENT_ESTIMATE_TOKENS
+
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0, f"Fuzzing 130+ crafted payloads took too long: {elapsed:.2f}s"
+
+    # Faulty mapping raising inside media estimation must fall back and log at DEBUG, never failing a turn.
+    class _ExplodingSource(dict):
+        def get(self, key: str, default: Any = None) -> Any:
+            raise RuntimeError("boom in source")
+
+    faulty_messages = [
+        {
+            "role": "user",
+            "content": [
+                {"image": {"format": "png", "source": _ExplodingSource()}},
+                {"document": {"format": "pdf", "source": _ExplodingSource()}},
+            ],
+        }
+    ]
+    agent = SimpleNamespace(model=model, messages=faulty_messages)
+    with caplog.at_level(logging.DEBUG, logger="custom_agents.context_images"):
+        manager._on_before_model_call(BeforeModelCallEvent(agent=agent, invocation_state={}))
+        tokens = estimate_messages_media_tokens(faulty_messages, model=model)
+    assert tokens == 4_784 + BINARY_DOCUMENT_ESTIMATE_TOKENS
+    assert any("Falling back to default image token estimate" in rec.message for rec in caplog.records)
+    assert any("Falling back to default document token estimate" in rec.message for rec in caplog.records)
 
 
 # ---------------------------------------------------------------------------
-# A1 + C07: Wrapper, factory wiring, clone rebinding, native count skip
+# Wrapper, factory wiring, clone rebinding, native count skip
 # ---------------------------------------------------------------------------
 
 
@@ -583,7 +628,7 @@ def test_build_strands_model_and_cache_clone_preserve_media_counting() -> None:
 
 
 # ---------------------------------------------------------------------------
-# C01: Offloader preserves media under default 9,000 cap
+# Offloader preserves media under default 9,000 cap
 # ---------------------------------------------------------------------------
 
 
@@ -661,7 +706,7 @@ def test_tool_result_offloader_keeps_media_intact_under_default_cap(
 
 
 # ---------------------------------------------------------------------------
-# A2 + C03 + C04: Protection rules, direct user images, providers, BeforeModelCallEvent
+# Protection rules, direct user images, providers, BeforeModelCallEvent
 # ---------------------------------------------------------------------------
 
 
@@ -679,7 +724,8 @@ def test_direct_user_images_never_replaced_even_after_forced_structured_output_p
     ]
     summary = replace_old_context_images(messages, max_images=4, force_to_limit=True)
     assert summary.replaced_count == 0
-    assert summary.kept_count == 7
+    assert summary.total_before == 0
+    assert summary.kept_count == 0
     assert _count_live_images_and_bytes(messages)[0] == 7
 
 
@@ -782,7 +828,7 @@ def test_real_before_model_call_event_handles_readonly_projected_tokens_conserva
     # Projected pressure still fired and reduced the large seen text block.
     reduced_text = messages[2]["content"][0]["toolResult"]["content"][0]["text"]
     assert "artifact_only_context_reduction" in reduced_text
-    # A5: Structured log records event, count, and task_id.
+    # Structured log records event, count, and task_id.
     assert any(
         "event=context_images_replaced" in rec.message
         and "task_id=task-proj-42" in rec.message
@@ -792,24 +838,45 @@ def test_real_before_model_call_event_handles_readonly_projected_tokens_conserva
 
 
 # ---------------------------------------------------------------------------
-# A3 + A5: 12-image scripted turn (batched replacement, <=3 mutations, before/after report)
+# 12-image scripted turn (batched replacement, <=3 mutations, before/after report)
 # ---------------------------------------------------------------------------
+
+
+def _count_live_tool_and_direct_images(messages: list[dict[str, Any]]) -> tuple[int, int]:
+    direct = tool_imgs = 0
+    for msg in messages:
+        for block in msg.get("content", []) or []:
+            if not isinstance(block, dict):
+                continue
+            if isinstance(block.get("image"), dict):
+                direct += 1
+            if isinstance(tr := block.get("toolResult"), dict):
+                for item in tr.get("content", []) or []:
+                    if isinstance(item, dict) and isinstance(item.get("image"), dict):
+                        tool_imgs += 1
+    return direct, tool_imgs
 
 
 def test_scripted_12_image_turn_batches_replacements_and_reports_savings(tmp_path: Path) -> None:
     model = install_media_token_counting(_DummyStrandsModel("claude-sonnet-4-7", context_window_limit=200_000))
     img = make_png_bytes(1920, 1080, pad_bytes=100_000)
 
-    def run_scripted_turn(*, max_images_per_request: int | None) -> tuple[list[tuple[int, int]], int]:
+    def run_scripted_turn(
+        *,
+        max_images_per_request: int | None,
+        direct_user_images: int = 0,
+    ) -> tuple[list[tuple[int, int, int]], int]:
         manager = FilteredToolResultConversationManager(
             config={"max_images_per_request": max_images_per_request},
             storage=_make_storage(tmp_path),
             model=model,
         )
-        messages: list[dict[str, Any]] = [{"role": "user", "content": [{"text": "Inspect 12 screenshots."}]}]
+        initial_content: list[dict[str, Any]] = [{"text": "Inspect 12 screenshots."}] + [
+            {"image": {"format": "png", "source": {"bytes": img}}} for _ in range(direct_user_images)
+        ]
+        messages: list[dict[str, Any]] = [{"role": "user", "content": initial_content}]
         agent = SimpleNamespace(model=model, messages=messages)
-        per_step: list[tuple[int, int]] = []
-        prior_prefix_snapshots: list[str] = []
+        per_step: list[tuple[int, int, int]] = []
         prefix_changes = 0
         for step in range(1, 13):
             a_msg, u_msg = _tool_image_pair(f"tu-{step}", img, path=f"screens/s{step}.png")
@@ -820,9 +887,9 @@ def test_scripted_12_image_turn_batches_replacements_and_reports_savings(tmp_pat
             after_prefix = [json.dumps(m, sort_keys=True, default=str) for m in messages[:-2]]
             if before_prefix != after_prefix:
                 prefix_changes += 1
-            prior_prefix_snapshots.append(after_prefix[-1] if after_prefix else "")
-            live_images, live_bytes = _count_live_images_and_bytes(messages)
-            per_step.append((live_images, live_bytes))
+            live_direct, live_tool = _count_live_tool_and_direct_images(messages)
+            _, live_bytes = _count_live_images_and_bytes(messages)
+            per_step.append((live_direct, live_tool, live_bytes))
             manager._on_after_model_call(
                 AfterModelCallEvent(agent=agent, invocation_state={}, stop_response=SimpleNamespace(stop_reason="tool_use"))
             )
@@ -830,30 +897,38 @@ def test_scripted_12_image_turn_batches_replacements_and_reports_savings(tmp_pat
 
     before_steps, before_changes = run_scripted_turn(max_images_per_request=None)
     after_steps, after_changes = run_scripted_turn(max_images_per_request=4)
+    with_direct_steps, with_direct_changes = run_scripted_turn(max_images_per_request=4, direct_user_images=6)
 
-    # A5: Disabled mode sends all 1..12 images with zero replacements.
-    assert [imgs for imgs, _ in before_steps] == list(range(1, 13))
+    # Disabled mode sends all 1..12 images with zero replacements.
+    assert [tool_i for _, tool_i, _ in before_steps] == list(range(1, 13))
     assert before_changes == 0
 
-    # A3: Default limit=4 (batch=2, trigger > 6): mutations <= 3, max images <= 6.
+    # Default limit=4 (batch=2, trigger > 6): mutations <= 3, max loaded images <= 6.
     assert after_changes == 2
     assert after_changes <= 3
-    assert [imgs for imgs, _ in after_steps] == [1, 2, 3, 4, 5, 6, 4, 5, 6, 4, 5, 6]
-    assert max(imgs for imgs, _ in after_steps) <= 4 + 2
+    assert [tool_i for _, tool_i, _ in after_steps] == [1, 2, 3, 4, 5, 6, 4, 5, 6, 4, 5, 6]
+    assert max(tool_i for _, tool_i, _ in after_steps) <= 4 + 2
+
+    # With 6 direct user images, batching still mutates earlier messages twice,
+    # keeps loaded tool images <= limit + batch, and preserves all 6 direct images.
+    assert with_direct_changes == 2
+    assert with_direct_changes <= 3
+    assert [tool_i for _, tool_i, _ in with_direct_steps] == [1, 2, 3, 4, 5, 6, 4, 5, 6, 4, 5, 6]
+    assert all(direct_i == 6 for direct_i, _, _ in with_direct_steps)
 
     # Report images and bytes sent per step before and after the change.
-    total_bytes_before = sum(b for _, b in before_steps)
-    total_bytes_after = sum(b for _, b in after_steps)
+    total_bytes_before = sum(b for _, _, b in before_steps)
+    total_bytes_after = sum(b for _, _, b in after_steps)
     report_lines = [
         f"step {i:2d}: before={b_i:2d} imgs ({b_b:,} B) -> after={a_i:2d} imgs ({a_b:,} B)"
-        for i, ((b_i, b_b), (a_i, a_b)) in enumerate(zip(before_steps, after_steps), start=1)
+        for i, ((_, b_i, b_b), (_, a_i, a_b)) in enumerate(zip(before_steps, after_steps), start=1)
     ]
     print("\n".join(report_lines))
     assert total_bytes_after < total_bytes_before * 0.70
 
 
 # ---------------------------------------------------------------------------
-# A4 + C06: Reload through existing tool, privacy guard, resume, model switch, compaction
+# Reload through existing tool, privacy guard, resume, model switch, compaction
 # ---------------------------------------------------------------------------
 
 
@@ -861,7 +936,7 @@ def test_replaced_images_reload_via_suggested_call_and_never_leak_storage_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Workspace file with NO image suffix loaded with explicit content_type='image/png' (C06).
+    # 1. Workspace file with NO image suffix loaded with explicit content_type='image/png'.
     workspace_root = tmp_path / "workspaces"
     team_dir = workspace_root / "team"
     team_dir.mkdir(parents=True)
@@ -928,11 +1003,11 @@ def test_replaced_images_reload_via_suggested_call_and_never_leak_storage_path(
     upload_replacement = messages[2]["content"][0]["toolResult"]["content"][1]["text"]
     suffixless_replacement = messages[4]["content"][0]["toolResult"]["content"][1]["text"]
 
-    # C06: Both start with an explicit override of the sibling label.
+    # Both start with an explicit override of the sibling label.
     assert upload_replacement.startswith("This image is no longer included in the conversation")
     assert suffixless_replacement.startswith("This image is no longer included in the conversation")
 
-    # A4 privacy guard: upload replacement NEVER leaks its storage path, even if a path field is present alongside attachment_id.
+    # Privacy guard: upload replacement NEVER leaks its storage path, even if a path field is present alongside attachment_id.
     assert "att-upload-42" in upload_replacement
     assert "receipt.png" in upload_replacement
     assert "secret-tenant-bucket" not in upload_replacement
@@ -967,7 +1042,7 @@ def test_replaced_images_reload_via_suggested_call_and_never_leak_storage_path(
     assert "private_blob.bin" not in priv_text
     assert "nested/dir" not in priv_text
 
-    # A4 + C06: Execute the EXACT suggested calls through the real tool and verify identical bytes!
+    # Execute the EXACT suggested calls through the real tool and verify identical bytes.
     upload_kwargs = _parse_suggested_load_call(upload_replacement)
     suffixless_kwargs = _parse_suggested_load_call(suffixless_replacement)
     assert suffixless_kwargs.get("content_type") == "image/png"
@@ -1045,9 +1120,13 @@ def test_resumed_turn_model_switching_and_overflow_reduction(tmp_path: Path) -> 
     assert _count_live_images_and_bytes(agent.messages)[0] == 4
 
 
-def test_context_engine_counts_direct_media_blocks_in_budget_and_overflow() -> None:
-    model = install_media_token_counting(_DummyStrandsModel("gpt-5.6"))
-    engine = DefaultContextEngine(
+def _make_context_engine(
+    *,
+    model: Any,
+    context_window_tokens: int,
+    reserved_output_tokens: int,
+) -> DefaultContextEngine:
+    return DefaultContextEngine(
         agent_id="agent_1",
         logger=logging.getLogger("test.context_images"),
         task_manager=SimpleNamespace(
@@ -1066,8 +1145,8 @@ def test_context_engine_counts_direct_media_blocks_in_budget_and_overflow() -> N
         ),
         conversation_compactor=None,
         system_prompt="System prompt",
-        context_window_tokens=10_000,
-        reserved_output_tokens=1_000,
+        context_window_tokens=context_window_tokens,
+        reserved_output_tokens=reserved_output_tokens,
         model=model,
         adapters=ContextEngineAdapters(
             build_request_time_context=lambda _m: "",
@@ -1076,6 +1155,13 @@ def test_context_engine_counts_direct_media_blocks_in_budget_and_overflow() -> N
             verified_person_of=lambda _m: None,
         ),
     )
+
+
+def test_context_engine_counts_direct_media_without_refusing_on_estimate_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model = install_media_token_counting(_DummyStrandsModel("gpt-5.6"))
+    engine = _make_context_engine(model=model, context_window_tokens=10_000, reserved_output_tokens=1_000)
     task = Task(task_id="t-direct-1", task_type=MessageMetaType.REQUEST, problem_statement="Inspect photo.")
     header = MessageHeader(from_agent_id="user", to_agent_id="agent_1", message_type=MessageMetaType.REQUEST)
     meta = MessageMeta(conversation_id="conv-1")
@@ -1107,9 +1193,9 @@ def test_context_engine_counts_direct_media_blocks_in_budget_and_overflow() -> N
         for entry in media_assembly.source_lengths
     )
 
-    # Oversized direct photo (4032x3024 -> 14,364 OpenAI tokens > 9,000 hard limit) triggers ContextBudgetExceededError.
+    # When direct media alone pushes the estimate past hard_limit, log a warning and send instead of raising.
     huge_img = make_jpeg_bytes(4032, 3024)
-    overflow_request = ContextAssemblyRequest(
+    media_over_request = ContextAssemblyRequest(
         incoming_content=task,
         incoming_header=header,
         incoming_meta=meta,
@@ -1118,7 +1204,83 @@ def test_context_engine_counts_direct_media_blocks_in_budget_and_overflow() -> N
         incoming_message_json='{"problem_statement":"Inspect huge photo."}',
         direct_media_blocks=({"image": {"format": "jpeg", "source": {"bytes": huge_img}}},),
     )
-    with pytest.raises(ContextBudgetExceededError) as exc_info:
-        engine.assemble(overflow_request)
-    assert exc_info.value.estimated_tokens > exc_info.value.hard_limit_tokens
-    assert any(entry["name"] == "direct_media_attachments" for entry in exc_info.value.source_lengths)
+    with caplog.at_level(logging.WARNING, logger="test.context_images"):
+        media_over_assembly = engine.assemble(media_over_request)
+    assert media_over_assembly.estimated_tokens > media_over_assembly.hard_limit_tokens
+    assert any(w["warning"] == "context_soft_limit_reached" for w in media_over_assembly.warnings)
+    assert any(w["warning"] == "context_hard_limit_exceeded_by_media_estimate" for w in media_over_assembly.warnings)
+    assert any("only because of direct media estimates" in rec.message for rec in caplog.records)
+
+    # Six-photo gpt-4o case: 128,000 window, 55,296 output reserve (hard limit 72,704),
+    # six 4032x3024 photos (~86k estimated tokens) must not be refused.
+    gpt4o_model = install_media_token_counting(_DummyStrandsModel("gpt-4o"))
+    gpt4o_engine = _make_context_engine(
+        model=gpt4o_model,
+        context_window_tokens=128_000,
+        reserved_output_tokens=55_296,
+    )
+    six_photo_request = ContextAssemblyRequest(
+        incoming_content=task,
+        incoming_header=header,
+        incoming_meta=meta,
+        identity_meta=meta,
+        execution_task_id=task.task_id,
+        incoming_message_json='{"problem_statement":"Compare all six photos."}',
+        direct_media_blocks=tuple(
+            {"image": {"format": "jpeg", "source": {"bytes": huge_img}}} for _ in range(6)
+        ),
+    )
+    six_photo_assembly = gpt4o_engine.assemble(six_photo_request)
+    assert six_photo_assembly.hard_limit_tokens == 72_704
+    assert six_photo_assembly.estimated_tokens > six_photo_assembly.hard_limit_tokens
+    assert any(w["warning"] == "context_hard_limit_exceeded_by_media_estimate" for w in six_photo_assembly.warnings)
+
+    # Text alone exceeding hard_limit still raises ContextBudgetExceededError.
+    huge_text_task = Task(
+        task_id="t-direct-2",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="x " * 25_000,
+    )
+    text_overflow_request = ContextAssemblyRequest(
+        incoming_content=huge_text_task,
+        incoming_header=header,
+        incoming_meta=meta,
+        identity_meta=meta,
+        execution_task_id=huge_text_task.task_id,
+        incoming_message_json='{"problem_statement":"huge"}',
+        direct_media_blocks=({"image": {"format": "png", "source": {"bytes": small_img}}},),
+    )
+    with pytest.raises(ContextBudgetExceededError):
+        engine.assemble(text_overflow_request)
+
+
+# ---------------------------------------------------------------------------
+# Setting default, validation, upgrades, example config, and description
+# ---------------------------------------------------------------------------
+
+
+def test_max_images_per_request_setting_defaults_validation_and_docs() -> None:
+    assert AGENT_DEFAULTS.inner_loop_context.value["max_images_per_request"] == 4
+
+    # Missing key on an older config inherits default 4; explicit 0 or null stays disabled.
+    upgraded = AgentRuntimeDefaultsSettings(inner_loop_context={"enabled": True})
+    assert upgraded.inner_loop_context["max_images_per_request"] == 4
+    assert AgentRuntimeDefaultsSettings(inner_loop_context={"max_images_per_request": 0}).inner_loop_context["max_images_per_request"] == 0
+    assert AgentRuntimeDefaultsSettings(inner_loop_context={"max_images_per_request": None}).inner_loop_context["max_images_per_request"] is None
+    assert AgentRuntimeDefaultsSettings(inner_loop_context={"max_images_per_request": 8}).inner_loop_context["max_images_per_request"] == 8
+    assert AgentRuntimeOverrideSettings(inner_loop_context={"max_images_per_request": 6}).inner_loop_context == {"max_images_per_request": 6}
+
+    for bad_value in (True, False, -1, "4", 2.5):
+        with pytest.raises(ValueError, match="max_images_per_request"):
+            AgentRuntimeDefaultsSettings(inner_loop_context={"max_images_per_request": bad_value})
+        with pytest.raises(ValueError, match="max_images_per_request"):
+            AgentRuntimeOverrideSettings(inner_loop_context={"max_images_per_request": bad_value})
+
+    description = _INSTANCE_CONFIG_COMMENTS["agent.inner_loop_context.max_images_per_request"]
+    assert "not included" in description.lower() or "not counted" in description.lower()
+
+    example_path = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    example_doc = yaml.safe_load(example_path.read_text(encoding="utf-8"))
+    assert example_doc["agent"]["inner_loop_context"]["max_images_per_request"] == 4
+    matching_lines = [line for line in example_path.read_text(encoding="utf-8").splitlines() if "max_images_per_request:" in line]
+    assert len(matching_lines) == 1 and "#" in matching_lines[0]

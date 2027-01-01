@@ -1,27 +1,27 @@
 """Media token estimation, provider rules, and batched context-image replacement.
 
 Strands' heuristic ``Model.count_tokens`` skips image and document blocks. This
-module parses PNG, GIF, WebP, and JPEG headers and PDF page trees with bounded
-stdlib work, applies documented upper-tier token rules per provider family,
-wraps ``model.count_tokens`` in ``build_strands_model`` (skipping when
-``use_native_token_count`` is ``True``), and replaces older already-seen
-tool-result images in batches with reloadable text references.
+module parses PNG, GIF, WebP, and JPEG headers with bounded stdlib work, applies
+documented upper-tier token rules per provider family, counts text documents by
+byte length and PDF/binary documents with one small fixed estimate (corrected by
+provider-reported usage after the first call), wraps ``model.count_tokens`` in
+``build_strands_model`` (skipping when ``use_native_token_count`` is ``True``),
+and replaces older already-seen tool-result images in batches with reloadable
+text references.
 
 Documented provider rules (highest active tier per family):
-- Anthropic/Claude (https://platform.claude.com/docs/en/build-with-claude/vision,
-  https://platform.claude.com/docs/en/build-with-claude/pdf-support):
-  Fit long edge to 2,576 px, ``ceil(w/28) * ceil(h/28)``, cap 4,784 (Claude 4.7+);
-  PDF 4,600 tokens/page (up to 1,568 image + 1,500-3,000 text tokens).
-- OpenAI/xAI (https://developers.openai.com/api/docs/guides/images-vision,
-  https://developers.openai.com/api/docs/guides/pdf-files):
+- Anthropic/Claude (https://platform.claude.com/docs/en/build-with-claude/vision):
+  Fit long edge to 2,576 px, ``ceil(w/28) * ceil(h/28)``, cap 4,784 (Claude 4.7+).
+- OpenAI/xAI (https://developers.openai.com/api/docs/guides/images-vision):
   ``max(tile_tokens, patch_tokens)`` for GPT-4o/4.1 tiles and GPT-5.2..GPT-6+
   32x32 patches * 1.2 up to 30,000 patches (detail="auto"/omitted; legacy
-  mini/nano higher multipliers at 1,536 patches not special-cased); PDF 2,500/page.
-- Google Gemini (https://ai.google.dev/gemini-api/docs/image-understanding,
-  https://ai.google.dev/gemini-api/docs/document-processing):
+  mini/nano higher multipliers at 1,536 patches not special-cased).
+- Google Gemini (https://ai.google.dev/gemini-api/docs/image-understanding):
   ``max(1120, tile_tokens)`` for Gemini 3/4 default (1,120) and 2.x 768 px tiles
-  (258 for <=384x384, else ``ceil(w/768)*ceil(h/768)*258``); PDF 1,120/page
-  (high-res upper value; default medium is 560).
+  (258 for <=384x384, else ``ceil(w/768)*ceil(h/768)*258``).
+- Binary documents (PDF and Office files): fixed ``BINARY_DOCUMENT_ESTIMATE_TOKENS``
+  (1,600 tokens) without parsing untrusted file bytes; text documents (txt, md,
+  csv, html) count as ``max(1, ceil(len(bytes) / 4))``.
 """
 
 from __future__ import annotations
@@ -29,16 +29,18 @@ from __future__ import annotations
 import functools
 import inspect
 import json
+import logging
 import math
 import re
 import struct
-import zlib
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from access_catalog.tool_use_unwrap import unwrap_tool_use
+
+logger = logging.getLogger(__name__)
 
 _MEDIA_COUNT_MARKER = "__ua_media_token_counter__"
 _MAX_IMAGE_DIMENSION = 100_000
@@ -46,25 +48,11 @@ _MAX_JPEG_SEGMENTS, _MAX_JPEG_FILL_BYTES = 256, 64
 # SOF markers carrying height/width (excludes DHT=0xC4, JPG=0xC8, DAC=0xCC).
 _JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
 _UNREADABLE_IMAGE_TOKENS = {"anthropic": 4784, "openai": 4916, "gemini": 2322, "unknown": 4916}
-_PDF_TOKENS_PER_PAGE = {"anthropic": 4600, "openai": 2500, "gemini": 1120, "unknown": 4600}
+# One small fixed estimate for every PDF and other binary document (roughly one
+# typical PDF page across providers). Untrusted binary documents are never parsed
+# inside the agent process; provider usage updates the running total after call 1.
+BINARY_DOCUMENT_ESTIMATE_TOKENS = 1_600
 
-# Small fixed fallback when neither plain PDF objects nor inflated /ObjStm
-# streams yield a page tree (encrypted or damaged files); avoids byte-length
-# overestimates on large multi-megabyte scans while slightly overestimating short docs.
-PDF_UNREADABLE_FALLBACK_PAGES = 4
-_PDF_MAX_DECLARED_PAGES, _PDF_MAX_DICT_SCAN_BYTES, _PDF_MAX_PAGES_MATCHES = 10_000, 65_536, 1024
-_PDF_MAX_OBJSTM_STREAMS = 128
-_PDF_MAX_OBJSTM_RAW_BYTES = 2 * 1024 * 1024
-_PDF_MAX_OBJSTM_STREAM_OUT = 256 * 1024
-_PDF_MAX_OBJSTM_TOTAL_OUT = 2 * 1024 * 1024
-
-_PDF_PAGES_TYPE_RE = re.compile(rb"/Type\s*/Pages(?![A-Za-z0-9_])")
-_PDF_PAGE_TYPE_RE = re.compile(rb"/Type\s*/Page(?![sA-Za-z0-9_])")
-_PDF_OBJSTM_RE = re.compile(rb"/Type\s*/ObjStm(?![A-Za-z0-9_])")
-_PDF_COUNT_RE = re.compile(rb"/Count\s+(\d+)")
-_PDF_LENGTH_RE = re.compile(rb"/Length\s+(\d+)(?!\s+\d+\s+R)")
-_PDF_STREAM_START_RE = re.compile(rb"\s*stream(?:\r\n|\n|\r)")
-_PDF_NESTED_DICT_RE = re.compile(rb"<<(?:(?!<<|>>).)*>>", re.DOTALL)
 _TEXT_DOCUMENT_FORMATS = frozenset({"txt", "md", "csv", "html"})
 _KNOWN_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _OPENAI_MODEL_ID_RE = re.compile(r"(?:^|[/:.])(?:gpt-|chatgpt|o[1-9](?:$|[-.])|grok|openai|xai)")
@@ -198,110 +186,18 @@ def estimate_image_tokens(dimensions: Optional[tuple[int, int]], *, family: str 
     return rule(*dimensions) if rule else max(fn(*dimensions) for fn in _IMAGE_RULES.values())
 
 
-def _pdf_dict_bounds(data: bytes, start: int, end: int) -> Optional[tuple[bytes, int]]:
-    """Return ``(top_level_bytes, close_end_pos)`` for the PDF ``<< ... >>`` enclosing ``start``."""
-    min_pos, pos, depth = max(0, start - _PDF_MAX_DICT_SCAN_BYTES), start, 0
-    while (prev_open := data.rfind(b"<<", min_pos, pos)) >= 0:
-        prev_close = data.rfind(b">>", min_pos, pos)
-        if prev_close > prev_open:
-            depth, pos = depth + 1, prev_close
-        elif depth == 0:
-            break
-        else:
-            depth, pos = depth - 1, prev_open
-    else:
-        return None
-    depth, pos, limit = 1, prev_open + 2, min(len(data), end + _PDF_MAX_DICT_SCAN_BYTES)
-    while depth > 0 and pos < limit:
-        nxt_open, nxt_close = data.find(b"<<", pos, limit), data.find(b">>", pos, limit)
-        if nxt_close < 0:
-            return None
-        depth, pos = (depth + 1, nxt_open + 2) if 0 <= nxt_open < nxt_close else (depth - 1, nxt_close + 2)
-    if depth != 0:
-        return None
-    body = data[prev_open + 2 : pos - 2]
-    for _ in range(4):
-        if (stripped := _PDF_NESTED_DICT_RE.sub(b" ", body)) == body:
-            break
-        body = stripped
-    return body, pos
-
-
-def _max_pages_count(data: bytes) -> int:
-    best = 0
-    for idx, match in enumerate(_PDF_PAGES_TYPE_RE.finditer(data)):
-        if idx >= _PDF_MAX_PAGES_MATCHES:
-            break
-        if (bounds := _pdf_dict_bounds(data, match.start(), match.end())) and (m := _PDF_COUNT_RE.search(bounds[0])):
-            best = max(best, min(_PDF_MAX_DECLARED_PAGES, int(m.group(1))))
-    return best
-
-
-def _iter_inflated_objstm(data: bytes) -> Iterator[bytes]:
-    remaining = _PDF_MAX_OBJSTM_TOTAL_OUT
-    for idx, match in enumerate(_PDF_OBJSTM_RE.finditer(data)):
-        if idx >= _PDF_MAX_OBJSTM_STREAMS or remaining <= 0:
-            break
-        bounds = _pdf_dict_bounds(data, match.start(), match.end())
-        if not bounds or (s_match := _PDF_STREAM_START_RE.match(data, bounds[1])) is None:
-            continue
-        dict_body, start = bounds[0], s_match.end()
-        raw: Optional[bytes] = None
-        if (lm := _PDF_LENGTH_RE.search(dict_body)) is not None:
-            declared = int(lm.group(1))
-            if 0 < declared <= _PDF_MAX_OBJSTM_RAW_BYTES and start + declared <= len(data):
-                raw = data[start : start + declared]
-        if raw is None:
-            end_pos = data.find(b"endstream", start, min(len(data), start + _PDF_MAX_OBJSTM_RAW_BYTES))
-            if end_pos <= start:
-                continue
-            raw = data[start:end_pos]
-        max_out = min(remaining, _PDF_MAX_OBJSTM_STREAM_OUT)
-        if b"/Filter" in dict_body:
-            if b"/FlateDecode" not in dict_body:
-                continue
-            dec = zlib.decompressobj()
-            try:
-                out = dec.decompress(raw, max_out)
-                if not dec.unconsumed_tail and len(out) < max_out:
-                    out += dec.flush(max_out - len(out))
-            except zlib.error:
-                continue
-            remaining -= len(out)
-            if dec.unconsumed_tail:
-                continue
-        else:
-            out = raw[:max_out]
-            remaining -= len(out)
-        if out:
-            yield out
-
-
-def estimate_pdf_page_count(data: Any) -> int:
-    """Estimate PDF page count from plain and inflated ``/ObjStm`` page trees, with a fixed fallback."""
-    if not isinstance(data, (bytes, bytearray)) or not data:
-        return 1
-    buf = bytes(data)
-    best, inflated = _max_pages_count(buf), []
-    if b"/ObjStm" in buf:
-        for chunk in _iter_inflated_objstm(buf):
-            inflated.append(chunk)
-            best = max(best, _max_pages_count(chunk))
-    if best > 0:
-        return best
-    page_count = len(_PDF_PAGE_TYPE_RE.findall(buf)) + sum(len(_PDF_PAGE_TYPE_RE.findall(c)) for c in inflated)
-    return min(_PDF_MAX_DECLARED_PAGES, page_count) if page_count > 0 else PDF_UNREADABLE_FALLBACK_PAGES
-
-
 def estimate_document_tokens(document_block: Mapping[str, Any], *, family: str = "unknown") -> int:
-    """Estimate input tokens for a Strands ``document`` content block."""
+    """Estimate input tokens for a Strands ``document`` content block.
+
+    Text documents are counted by byte length; PDFs and all other binary
+    documents use ``BINARY_DOCUMENT_ESTIMATE_TOKENS`` without parsing bytes.
+    """
+    _ = family
     doc_format = str(document_block.get("format") or "").strip().lower()
     raw = document_block.get("source", {}).get("bytes") if isinstance(document_block.get("source"), Mapping) else None
     if doc_format in _TEXT_DOCUMENT_FORMATS:
         return max(1, math.ceil(len(raw) / 4)) if isinstance(raw, (bytes, bytearray)) and raw else 0
-    if doc_format == "pdf":
-        return estimate_pdf_page_count(raw) * _PDF_TOKENS_PER_PAGE.get(family, _PDF_TOKENS_PER_PAGE["unknown"])
-    return 0
+    return BINARY_DOCUMENT_ESTIMATE_TOKENS
 
 
 def _block_media_tokens(block: Any, *, family: str) -> int:
@@ -309,10 +205,19 @@ def _block_media_tokens(block: Any, *, family: str) -> int:
         return 0
     total = 0
     if isinstance(image := block.get("image"), Mapping):
-        raw = image.get("source", {}).get("bytes") if isinstance(image.get("source"), Mapping) else None
-        total += estimate_image_tokens(parse_image_dimensions(raw), family=family)
+        try:
+            source = image.get("source")
+            raw = source.get("bytes") if isinstance(source, Mapping) else None
+            total += estimate_image_tokens(parse_image_dimensions(raw), family=family)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Falling back to default image token estimate after error: %s", exc)
+            total += _UNREADABLE_IMAGE_TOKENS.get(family, _UNREADABLE_IMAGE_TOKENS["unknown"])
     if isinstance(document := block.get("document"), Mapping):
-        total += estimate_document_tokens(document, family=family)
+        try:
+            total += estimate_document_tokens(document, family=family)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Falling back to default document token estimate after error: %s", exc)
+            total += BINARY_DOCUMENT_ESTIMATE_TOKENS
     if isinstance(tr := block.get("toolResult"), Mapping):
         nested = tr.get("content")
         if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes, bytearray)):
@@ -434,7 +339,12 @@ def replace_old_context_images(
     model: Any = None,
     force_to_limit: bool = False,
 ) -> ImageReplacementSummary:
-    """Replace oldest already-seen tool-result images in batches, leaving recent and user images intact."""
+    """Replace oldest already-seen tool-result images in batches.
+
+    The limit, trigger, and replacement count apply only to images loaded in
+    tool results; direct images in the person's own messages are never counted
+    toward the limit and are never replaced.
+    """
     if not isinstance(messages, list) or max_images is None or isinstance(max_images, bool) or max_images <= 0:
         return ImageReplacementSummary(0, 0, 0, 0, 0, 0, 0)
     batch_size = max(1, max_images // 2)
@@ -447,7 +357,6 @@ def replace_old_context_images(
         for block in (msg.get("content") if isinstance(msg, Mapping) and isinstance(msg.get("content"), list) else ()):
             if not isinstance(block, Mapping):
                 continue
-            total_live += int(isinstance(block.get("image"), Mapping))
             if isinstance(tr := block.get("toolResult"), dict) and isinstance(tr.get("content"), list):
                 for item_idx, item in enumerate(tr["content"]):
                     if isinstance(item, dict) and isinstance(item.get("image"), Mapping):

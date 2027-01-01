@@ -11160,6 +11160,35 @@ direct database connections or widening trust boundaries:
     remain byte-identical between batches. Native Anthropic
     `clear_tool_uses_20250919` is intentionally kept disabled because the
     installed Strands SDK strips `context_management` before requests are sent.
+  - *Image and document token counting and batched image replacement (`custom_agents/context_images.py`):*
+    `build_strands_model` wraps each model's `count_tokens` method (rebound on
+    cache clones via `rebind_media_token_counting`) so heuristic token counts
+    include images and documents while skipping extra media estimates when
+    `use_native_token_count` is `True` (preventing double-counting with
+    provider-native counts or baseline usage). Image dimensions are read with
+    bounded stdlib header parsers for PNG, GIF, WebP, and JPEG (capped segment
+    and fill-byte walks, never parsing untrusted PDF or binary document bytes),
+    scored with documented upper-tier rules per provider family (Anthropic,
+    OpenAI/xAI, Gemini, or the max across families for unrecognized model IDs
+    such as LiteLLM aliases), with a fixed `BINARY_DOCUMENT_ESTIMATE_TOKENS`
+    (1,600) estimate for PDFs and other binary documents, byte-length counting
+    for text documents, and a per-block debug-logged fallback so a malformed
+    media block can never fail or stall a turn. `DefaultContextEngine` counts
+    `direct_media_blocks` in history budgets, `source_lengths`, and soft-limit
+    warnings without refusing a turn when only the media estimate exceeds the
+    hard input limit. `TaskAwareToolResultOffloader` separates media blocks
+    before checking the per-call tool-result token cap so loaded images and
+    documents stay intact. Before each model call,
+    `FilteredToolResultConversationManager` enforces
+    `agent.inner_loop_context.max_images_per_request` (default `4`, `0` or
+    `null` disables) across tool-loaded images only (the person's own direct
+    images are not counted toward the limit and are never replaced): once live
+    tool-loaded images exceed `limit + max(1, limit // 2)`, the oldest
+    already-seen tool-result images (from messages before the last assistant
+    message) are replaced in one batch with reloadable text references naming
+    `attachment_id` (never upload storage paths) or workspace `path` (with
+    `content_type` when needed), logging `event=context_images_replaced` with
+    the `task_id` and counts.
 - **Bounded disposable-context read-only sub-agent inspection (`custom_agents/readonly_inspection_subagent.py`, `custom_tools/readonly_inspection_tools.py`, `fn:readonly_inspection`):**
   Every agent holds `inspect_with_subagent` (`fn:readonly_inspection` in
   `agent_runtime`; excluded from `run_tool_script` via `SCRIPT_EXCLUDED_TOOLS`).

@@ -1645,30 +1645,55 @@ class DefaultContextEngine:
 
         if hard_limit is not None and estimated_tokens > hard_limit:
             source_lengths = self._source_lengths(sections)
-            message = (
-                "Assembled context exceeds the hard input budget: "
-                f"estimated_tokens={estimated_tokens}, hard_limit_tokens={hard_limit}, "
-                f"max_context_tokens={max_tokens}, reserved_output_tokens={self.reserved_output_tokens}. "
-                "Reduce pinned context, lower retrieved history, or increase llm.context_window_tokens."
-            )
-            self.logger.error("[%s] %s", self.agent_id, message)
-            if self.hard_limit_behavior in {"error", "recover_then_error"}:
-                raise ContextBudgetExceededError(
-                    message,
-                    estimated_tokens=estimated_tokens,
-                    hard_limit_tokens=hard_limit,
-                    max_context_tokens=max_tokens,
-                    reserved_output_tokens=self.reserved_output_tokens,
-                    source_lengths=source_lengths,
+            estimated_without_direct_media = max(0, estimated_tokens - direct_media_tokens)
+            if estimated_without_direct_media <= hard_limit:
+                self.logger.warning(
+                    "[%s] Estimated context exceeds hard input budget only because of direct media "
+                    "estimates; sending request so the provider can decide: estimated_tokens=%s "
+                    "estimated_tokens_without_direct_media=%s direct_media_tokens=%s "
+                    "hard_limit_tokens=%s max_context_tokens=%s reserved_output_tokens=%s",
+                    self.agent_id,
+                    estimated_tokens,
+                    estimated_without_direct_media,
+                    direct_media_tokens,
+                    hard_limit,
+                    max_tokens,
+                    self.reserved_output_tokens,
                 )
-            warnings.append(
-                {
-                    "warning": "context_hard_limit_exceeded",
-                    "estimated_tokens": estimated_tokens,
-                    "hard_limit_tokens": hard_limit,
-                    "hard_limit_behavior": self.hard_limit_behavior,
-                }
-            )
+                warnings.append(
+                    {
+                        "warning": "context_hard_limit_exceeded_by_media_estimate",
+                        "estimated_tokens": estimated_tokens,
+                        "estimated_tokens_without_direct_media": estimated_without_direct_media,
+                        "direct_media_tokens": direct_media_tokens,
+                        "hard_limit_tokens": hard_limit,
+                    }
+                )
+            else:
+                message = (
+                    "Assembled context exceeds the hard input budget: "
+                    f"estimated_tokens={estimated_tokens}, hard_limit_tokens={hard_limit}, "
+                    f"max_context_tokens={max_tokens}, reserved_output_tokens={self.reserved_output_tokens}. "
+                    "Reduce pinned context, lower retrieved history, or increase llm.context_window_tokens."
+                )
+                self.logger.error("[%s] %s", self.agent_id, message)
+                if self.hard_limit_behavior in {"error", "recover_then_error"}:
+                    raise ContextBudgetExceededError(
+                        message,
+                        estimated_tokens=estimated_tokens,
+                        hard_limit_tokens=hard_limit,
+                        max_context_tokens=max_tokens,
+                        reserved_output_tokens=self.reserved_output_tokens,
+                        source_lengths=source_lengths,
+                    )
+                warnings.append(
+                    {
+                        "warning": "context_hard_limit_exceeded",
+                        "estimated_tokens": estimated_tokens,
+                        "hard_limit_tokens": hard_limit,
+                        "hard_limit_behavior": self.hard_limit_behavior,
+                    }
+                )
 
         assembly_token = uuid.uuid4().hex
         context_epoch_id = (

@@ -1094,6 +1094,7 @@ async def test_layer4_byte_stability_conditional_taint_fence_safety_and_single_c
         settings=SimpleNamespace(id="lead_amb"),
         logger=agent.logger,
         _resolve_objective_work_context=AsyncMock(return_value=(None, None)),
+        _direct_images_for_attempt=AsyncMock(return_value=([], [])),
         _turn_decision_structured_output_model=lambda: _FakeDecisionModel,
         _should_recover_context_overflow=lambda: True,
         _max_context_recovery_attempts=lambda: 2,
