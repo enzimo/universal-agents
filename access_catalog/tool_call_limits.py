@@ -147,6 +147,7 @@ class ToolCallLimitCallbackHandler:
         self._resolve_name = resolve_name
         self._unwrapper = StreamingToolUseUnwrapper(resolve_name=resolve_name)
         self.limit_error: Optional[ToolCallLimitExceeded] = None
+        self.last_budget_warning_level: int = 0
 
     @staticmethod
     def _tool_key(current_tool_use: Dict[str, Any]) -> str:

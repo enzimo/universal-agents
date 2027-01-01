@@ -39,7 +39,9 @@ from strands.handlers.callback_handler import CompositeCallbackHandler
 
 from access_catalog.tool_call_limits import ToolCallLimitCallbackHandler
 from access_catalog.tool_use_unwrap import NameResolver
+from custom_agents._ports import TOOL_CALL_SCOPE_PORT
 from custom_agents.turn_work_notes import (
+    ENDED_BY_TOOL_LIMIT,
     note_summary,
     redact_coding_text,
     tool_calls_from_messages,
@@ -48,8 +50,12 @@ from custom_agents.turn_work_notes import (
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 
-# Invocation-state key pointing to the active WorkerHandoverCollector for a delegated worker turn.
+# Invocation-state keys for the active tool-call limit handler and worker handover collector.
+TOOL_CALL_LIMIT_HANDLER_KEY = "tool_call_limit_handler"
 WORKER_HANDOVER_COLLECTOR_KEY = "worker_limit_handover_collector"
+
+# Separator shared with failure-message formatting so wire serialization can prioritize handovers.
+WORKER_HANDOVER_SEPARATOR = "\n\nWorker handover:\n"
 
 # Matches Protocol 1's ``_NOTE_TEXT_MAX = 2000`` for ``outcome.detail`` and ``failure.message``.
 WORKER_PAUSED_DETAIL_MAX_CHARS = 2000
@@ -59,26 +65,29 @@ _MAX_STREAM_BUFFER_CHARS = 16_384
 # Cap on the pause/error prefix when a handover is attached so the handover keeps most of the budget.
 _MAX_PREFIX_WITH_HANDOVER_CHARS = 450
 _MIN_STRAY_NOTE_ROOM_CHARS = 60
+_MAX_UNREAD_GUIDANCE_NOTE_CHARS = 350
 
 WORKER_HANDOVER_INSTRUCTION = (
     "You are a delegated worker nearing your tool-call limit. "
-    "If you still need tools, put a short handover note (Found: / Done: / Left:) "
-    "in the same message as your next tool call; do not send the note alone. "
+    "If you still need tools, put a short handover note with Found:, Done:, and Left: "
+    "each on its own line in the same message as your next tool call; do not send the note alone. "
     "If you have enough, give your final answer now."
 )
 
 _DEFAULT_SENSITIVE_RULES = SensitiveContentRules()
 
-# Recognize structured handover labels without matching casual prose like "I found X" or "Not found: ...".
+# Recognize structured handover labels (on separate lines or one-line formats) without matching
+# casual prose like "I found X" or "Not found: ...".
 _FOUND_LABEL_RE = re.compile(
     r"(?im)(?:^[ \t]*(?P<heading>#{1,6}[ \t]+(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:?[ \t]*)$)"
     r"|(?:^[ \t]*(?P<line>(?:[-*•][ \t]+)?(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:))"
-    r"|(?:[.;|][ \t]+(?P<sep>(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:))"
+    r"|(?:[.;|/,][ \t]*(?P<sep>(?:\*\*|__)?found(?:\*\*|__)?[ \t]*:))"
 )
 _DONE_OR_LEFT_LABEL_RE = re.compile(
     r"(?im)(?:^[ \t]*(?P<heading>#{1,6}[ \t]+(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:?[ \t]*)$)"
     r"|(?:^[ \t]*(?P<line>(?:[-*•][ \t]+)?(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:))"
-    r"|(?:[.;|][ \t]+(?P<sep>(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:))"
+    r"|(?:[.;|/,][ \t]*(?P<sep>(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:))"
+    r"|(?:[ \t]+(?P<inline>(?:\*\*|__)?(?:done|left)(?:\*\*|__)?[ \t]*:))"
 )
 
 
@@ -89,31 +98,45 @@ def build_worker_budget_handover_instruction() -> str:
 
 
 def _label_match_start(match: re.Match[str]) -> int:
-    for group_name in ("heading", "line", "sep"):
-        start = match.start(group_name)
-        if start >= 0:
-            return start
+    for group_name in ("heading", "line", "sep", "inline"):
+        if group_name in match.re.groupindex:
+            start = match.start(group_name)
+            if start >= 0:
+                return start
     return match.start()
 
 
 def extract_structured_handover(text: str) -> Optional[str]:
-    """Return the handover starting at the earliest ``Found``/``Done``/``Left`` label, or ``None``.
+    """Return the last labelled handover starting at its earliest label, or ``None``.
 
-    Slicing at the first label ensures a long preamble before ``Found:`` / ``Done:`` / ``Left:``
-    cannot push the handover itself past the 1,500-character truncation limit.
+    Accepts ``Found:`` / ``Done:`` / ``Left:`` on separate lines or on one line
+    (separated by ``/``, ``,``, ``;``, ``|``, or spaces once a ``Found`` label
+    matched). When a message contains more than one labelled handover, returns
+    the last one.
     """
 
     cleaned = str(text or "").strip()
     if not cleaned:
         return None
-    found_match = _FOUND_LABEL_RE.search(cleaned)
-    if found_match is None:
+    found_matches = list(_FOUND_LABEL_RE.finditer(cleaned))
+    if not found_matches:
         return None
-    done_or_left_match = _DONE_OR_LEFT_LABEL_RE.search(cleaned)
-    if done_or_left_match is None:
+    dl_matches = list(_DONE_OR_LEFT_LABEL_RE.finditer(cleaned))
+    if not dl_matches:
         return None
-    start = min(_label_match_start(found_match), _label_match_start(done_or_left_match))
-    return cleaned[start:].strip() or None
+    if len(found_matches) == 1:
+        start = min(_label_match_start(found_matches[0]), _label_match_start(dl_matches[0]))
+        return cleaned[start:].strip() or None
+    for idx in range(len(found_matches) - 1, -1, -1):
+        found_match = found_matches[idx]
+        found_start = _label_match_start(found_match)
+        if any(_label_match_start(m) >= found_match.end() for m in dl_matches):
+            return cleaned[found_start:].strip() or None
+        prev_end = found_matches[idx - 1].end() if idx > 0 else 0
+        preceding = [m for m in dl_matches if prev_end <= _label_match_start(m) < found_start]
+        if preceding:
+            return cleaned[_label_match_start(preceding[-1]) :].strip() or None
+    return None
 
 
 def is_structured_handover(text: str) -> bool:
@@ -149,26 +172,16 @@ class WorkerHandoverCollector:
         self._current_chars = 0
         self._latest_handover: Optional[str] = None
         self._latest_post_warning_text: Optional[str] = None
-        self._completed_tool_keys: set[str] = set()
         self._tool_call_limit_handler = tool_call_limit_handler
+
+    @property
+    def tool_call_limit_handler(self) -> Optional[ToolCallLimitCallbackHandler]:
+        return self._tool_call_limit_handler
 
     @property
     def handover_requested(self) -> bool:
         with self._lock:
             return self._handover_requested
-
-    @property
-    def observed_tool_calls(self) -> int:
-        with self._lock:
-            return len(self._completed_tool_keys)
-
-    def record_finished_tool_call(self, tool_key: str) -> int:
-        """Record one completed tool call key across interrupt pauses and return the total."""
-
-        with self._lock:
-            if tool_key:
-                self._completed_tool_keys.add(tool_key)
-            return len(self._completed_tool_keys)
 
     def mark_handover_requested(self) -> None:
         """Enable handover capture once the 90% tool-call budget warning fires."""
@@ -282,22 +295,34 @@ def find_worker_handover_collector(callback_handler: Any) -> Optional[WorkerHand
     return None
 
 
-def resolve_budget_observed_count(
-    observed: int,
+def in_tool_script_scope() -> bool:
+    """Return True when the current tool call is running inside ``run_tool_script``."""
+
+    return TOOL_CALL_SCOPE_PORT.is_bound() and bool(TOOL_CALL_SCOPE_PORT.require().in_tool_script())
+
+
+def resolve_turn_tool_call_limit_handler(
     invocation_state: Optional[Mapping[str, Any]],
-    *,
-    tool_key: Optional[str] = None,
-) -> int:
-    """Keep the budget warning count in sync with completed tool calls across interrupt pauses."""
+) -> tuple[Optional[ToolCallLimitCallbackHandler], bool]:
+    """Return ``(limit_handler, has_turn_override)`` from ``invocation_state``.
+
+    When ``TOOL_CALL_LIMIT_HANDLER_KEY`` is present in ``invocation_state``, the turn
+    explicitly supplies its authoritative enforced ``ToolCallLimitCallbackHandler`` (or
+    ``None`` when no tool-call limit applies to this turn). Otherwise falls back to a
+    ``WorkerHandoverCollector``'s attached handler when present.
+    """
 
     if not isinstance(invocation_state, Mapping):
-        return observed
+        return None, False
+    if TOOL_CALL_LIMIT_HANDLER_KEY in invocation_state:
+        candidate = invocation_state.get(TOOL_CALL_LIMIT_HANDLER_KEY)
+        if isinstance(candidate, ToolCallLimitCallbackHandler):
+            return candidate, True
+        return None, True
     collector = invocation_state.get(WORKER_HANDOVER_COLLECTOR_KEY)
-    if isinstance(collector, WorkerHandoverCollector):
-        if tool_key:
-            return max(observed, collector.record_finished_tool_call(tool_key))
-        return max(observed, collector.observed_tool_calls)
-    return observed
+    if isinstance(collector, WorkerHandoverCollector) and collector.tool_call_limit_handler is not None:
+        return collector.tool_call_limit_handler, True
+    return None, False
 
 
 def apply_worker_handover_to_budget_warning(
@@ -372,75 +397,222 @@ def _format_tool_call_bullet(call: Mapping[str, Any]) -> str:
     return line
 
 
+def _select_newest_lines_within_budget(
+    lines: Sequence[str],
+    *,
+    budget: int,
+    total_calls: int,
+) -> list[str]:
+    """Keep the newest tool-call lines within ``budget`` (trimming oldest first, F5)."""
+
+    if not lines or budget <= 0:
+        return []
+    selected_rev: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        sep_cost = 1 if selected_rev else 0
+        if used + sep_cost + len(line) <= budget:
+            selected_rev.append(line)
+            used += sep_cost + len(line)
+        else:
+            break
+    if not selected_rev:
+        newest = _trim_text(lines[-1], budget)
+        selected = [newest] if newest else []
+    else:
+        selected = list(reversed(selected_rev))
+
+    omitted = max(0, total_calls - len(selected))
+    if omitted > 0:
+        omitted_line = f"- ({omitted} earlier tool call(s) omitted)"
+        total_len = sum(len(item) for item in selected) + max(0, len(selected) - 1)
+        while len(selected) > 1 and total_len + 1 + len(omitted_line) > budget:
+            removed = selected.pop(0)
+            total_len -= len(removed) + 1
+            omitted = max(0, total_calls - len(selected))
+            omitted_line = f"- ({omitted} earlier tool call(s) omitted)"
+        if total_len + 1 + len(omitted_line) <= budget:
+            return [omitted_line, *selected]
+    return selected
+
+
+def _format_unread_guidance_note(
+    unread_guidance: Optional[str],
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> str:
+    """Format unread guidance received after the tool-call limit into a compact, redacted note (F1)."""
+
+    raw = str(unread_guidance or "").strip()
+    if not raw:
+        return ""
+    cleaned_lines: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("<<<") and stripped.endswith(">>>"):
+            continue
+        if stripped.startswith("> "):
+            stripped = stripped[2:].strip()
+        elif stripped == ">":
+            continue
+        if stripped:
+            cleaned_lines.append(stripped)
+    body = redact_handover_text(" ".join(cleaned_lines) if cleaned_lines else raw, rules=rules)
+    if not body:
+        return ""
+    return f"Unread guidance arrived after tool limit (not acted on): {body}"
+
+
+def _attach_unread_guidance(
+    handover_text: str,
+    *,
+    unread_guidance: Optional[str],
+    max_chars: int,
+    rules: Optional[SensitiveContentRules] = None,
+) -> str:
+    guidance_note = _format_unread_guidance_note(unread_guidance, rules=rules)
+    if not guidance_note:
+        return _trim_text(handover_text, max_chars)
+    note_budget = min(_MAX_UNREAD_GUIDANCE_NOTE_CHARS, max(80, max_chars // 3))
+    bounded_note = _trim_text(guidance_note, note_budget)
+    if not handover_text:
+        return _trim_text(bounded_note, max_chars)
+    sep = "\n"
+    main_budget = max_chars - len(sep) - len(bounded_note)
+    if main_budget <= 24:
+        return _trim_text(bounded_note, max_chars)
+    return f"{_trim_text(handover_text, main_budget)}{sep}{bounded_note}"
+
+
 def summarize_saved_work_notes(
     notes: Sequence[TaskHistoryEntry],
     *,
+    current_turn_calls: Sequence[Mapping[str, Any]] = (),
     fallback_tool_calls: Sequence[Mapping[str, Any]] = (),
     tool_sequence: Sequence[str] = (),
     stray_text: Optional[str] = None,
     max_chars: int = 1400,
     rules: Optional[SensitiveContentRules] = None,
 ) -> str:
-    """Build a concise, bounded, redacted summary from saved ``turn_work_notes``."""
+    """Build a concise, bounded, redacted summary from saved ``turn_work_notes`` and current turn calls."""
 
-    header = "No handover written by worker. Saved work notes:"
-    body_lines: list[str] = []
+    header = redact_handover_text("No handover written by worker. Saved work notes:", rules=rules)
+    live_calls = [c for c in (current_turn_calls or fallback_tool_calls) if isinstance(c, Mapping)]
+
+    latest_summary_line = ""
+    latest_calls: list[Mapping[str, Any]] = []
+    latest_hidden_after = 0
+    latest_sent: list[str] = []
+    older_notes: list[TaskHistoryEntry] = []
 
     if notes:
-        # Render up to the 3 most recent saved turns, prioritizing the newest work.
-        recent_notes = list(notes[-3:])
-        for idx, entry in enumerate(reversed(recent_notes)):
-            details = entry.details if isinstance(entry.details, Mapping) else {}
-            summary = note_summary(details)
-            turn_label = "Latest turn" if idx == 0 else f"Earlier turn (-{idx})"
-            body_lines.append(f"{turn_label}: {summary}")
-            calls = [c for c in (details.get("tool_calls") or []) if isinstance(c, Mapping)]
-            # Keep the most recent calls per note so recent progress is visible inside the bound.
-            shown_calls = calls[-8:] if idx == 0 else calls[-3:]
-            if len(calls) > len(shown_calls):
-                body_lines.append(f"- ({len(calls) - len(shown_calls)} earlier tool call(s) omitted)")
-            for call in shown_calls:
-                body_lines.append(_format_tool_call_bullet(call))
-            hidden = int(details.get("tool_calls_not_shown") or 0)
-            if hidden > 0:
-                body_lines.append(f"- (+{hidden} more tool call(s) not shown in note)")
-            for sent in (details.get("sent") or [])[-3:]:
-                if str(sent or "").strip():
-                    body_lines.append(f"- sent {sent}")
-    elif fallback_tool_calls:
-        body_lines.append(f"Latest turn called {len(fallback_tool_calls)} tool(s):")
-        for call in list(fallback_tool_calls)[-8:]:
-            body_lines.append(_format_tool_call_bullet(call))
+        newest = notes[-1]
+        newest_details = newest.details if isinstance(newest.details, Mapping) else {}
+        saved_calls = [c for c in (newest_details.get("tool_calls") or []) if isinstance(c, Mapping)]
+        saved_hidden = int(newest_details.get("tool_calls_not_shown") or 0)
+        newest_is_current_limit_note = str(newest_details.get("ended_by") or "") == ENDED_BY_TOOL_LIMIT
+        if live_calls and (newest_is_current_limit_note or saved_hidden > 0 or len(live_calls) > len(saved_calls)):
+            if newest_is_current_limit_note:
+                summary_details = {**newest_details, "tool_calls": live_calls, "tool_calls_not_shown": 0}
+                latest_summary_line = f"Latest turn: {note_summary(summary_details)}"
+                latest_sent = [str(s) for s in (newest_details.get("sent") or []) if str(s or "").strip()]
+                older_notes = list(notes[:-1])[-2:]
+            else:
+                latest_summary_line = f"Latest turn called {len(live_calls)} tool(s):"
+                older_notes = list(notes[-2:])
+            latest_calls = live_calls
+        else:
+            latest_summary_line = f"Latest turn: {note_summary(newest_details)}"
+            latest_calls = saved_calls
+            latest_hidden_after = saved_hidden
+            latest_sent = [str(s) for s in (newest_details.get("sent") or []) if str(s or "").strip()]
+            older_notes = list(notes[:-1])[-2:]
+    elif live_calls:
+        latest_summary_line = f"Latest turn called {len(live_calls)} tool(s):"
+        latest_calls = live_calls
     elif tool_sequence:
         counts: dict[str, int] = {}
         for name in tool_sequence:
             counts[name] = counts.get(name, 0) + 1
-        top = ", ".join(f"{name} x{count}" for name, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
-        body_lines.append(f"Observed tool calls ({len(tool_sequence)} total): {top}.")
+        top = ", ".join(
+            f"{name} x{count}"
+            for name, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        )
+        latest_summary_line = f"Observed tool calls ({len(tool_sequence)} total): {top}."
+    else:
+        latest_summary_line = "No saved tool calls recorded for this turn."
 
-    if not body_lines:
-        body_lines.append("No saved tool calls recorded for this turn.")
+    assembled = header
+    redacted_summary = redact_handover_text(latest_summary_line, rules=rules)
+    if redacted_summary and len(assembled) + 1 + len(redacted_summary) <= max_chars:
+        assembled = f"{assembled}\n{redacted_summary}"
+    elif redacted_summary:
+        remaining = max_chars - len(assembled) - 1
+        if remaining > 16:
+            assembled = f"{assembled}\n{_trim_text(redacted_summary, remaining)}"
 
-    # Redact every line BEFORE length trimming.
-    redacted_lines = [redact_handover_text(header, rules=rules)]
-    for line in body_lines:
-        redacted_line = redact_handover_text(line, rules=rules)
-        if redacted_line:
-            redacted_lines.append(redacted_line)
+    notes_truncated = False
+    # Keep the latest turn's trailing calls, trimming oldest first when room is tight (F5).
+    if latest_calls:
+        trailing_redacted = [
+            redacted
+            for call in latest_calls[-8:]
+            if (redacted := redact_handover_text(_format_tool_call_bullet(call), rules=rules))
+        ]
+        remaining_for_calls = max_chars - len(assembled) - 1
+        chosen_call_lines = _select_newest_lines_within_budget(
+            trailing_redacted,
+            budget=remaining_for_calls,
+            total_calls=len(latest_calls),
+        )
+        kept_call_bullets = sum(1 for line in chosen_call_lines if not line.startswith("- ("))
+        if kept_call_bullets < len(trailing_redacted):
+            notes_truncated = True
+        for line in chosen_call_lines:
+            candidate = f"{assembled}\n{line}"
+            if len(candidate) <= max_chars:
+                assembled = candidate
 
-    assembled = redacted_lines[0]
-    for line in redacted_lines[1:]:
-        candidate = f"{assembled}\n{line}"
+    trailing_lines: list[str] = []
+    if latest_hidden_after > 0:
+        trailing_lines.append(f"- (+{latest_hidden_after} more tool call(s) not shown in note)")
+    for sent in latest_sent[-3:]:
+        trailing_lines.append(f"- sent {sent}")
+    for offset, entry in enumerate(reversed(older_notes), start=1):
+        details = entry.details if isinstance(entry.details, Mapping) else {}
+        trailing_lines.append(f"Earlier turn (-{offset}): {note_summary(details)}")
+        calls = [c for c in (details.get("tool_calls") or []) if isinstance(c, Mapping)]
+        shown = calls[-3:]
+        if len(calls) > len(shown):
+            trailing_lines.append(f"- ({len(calls) - len(shown)} earlier tool call(s) omitted)")
+        for call in shown:
+            trailing_lines.append(_format_tool_call_bullet(call))
+        hidden = int(details.get("tool_calls_not_shown") or 0)
+        if hidden > 0:
+            trailing_lines.append(f"- (+{hidden} more tool call(s) not shown in note)")
+        for sent in (details.get("sent") or [])[-3:]:
+            if str(sent or "").strip():
+                trailing_lines.append(f"- sent {sent}")
+
+    for raw_line in trailing_lines:
+        redacted_line = redact_handover_text(raw_line, rules=rules)
+        if not redacted_line:
+            continue
+        candidate = f"{assembled}\n{redacted_line}"
         if len(candidate) > max_chars:
+            notes_truncated = True
             remaining = max_chars - len(assembled) - 1
             if remaining > 24:
-                assembled = f"{assembled}\n{_trim_text(line, remaining)}"
+                assembled = f"{assembled}\n{_trim_text(redacted_line, remaining)}"
             break
         assembled = candidate
 
-    # Append stray unlabeled post-warning narration only if meaningful room remains (C04).
+    # Append stray unlabeled post-warning narration only if work notes did not fill the budget
+    # and meaningful room remains (C04).
     redacted_stray = redact_handover_text(stray_text or "", rules=rules)
-    if redacted_stray:
+    if redacted_stray and not notes_truncated:
         stray_prefix = "\nLast worker note: "
         remaining = max_chars - len(assembled) - len(stray_prefix)
         if remaining >= _MIN_STRAY_NOTE_ROOM_CHARS:
@@ -458,6 +630,7 @@ def resolve_worker_limit_handover(
     exclude_tool_names: Iterable[str] = (),
     resolve_name: Optional[NameResolver] = None,
     rules: Optional[SensitiveContentRules] = None,
+    unread_guidance: Optional[str] = None,
     max_chars: int = 1500,
 ) -> str:
     """Resolve the redacted, bounded handover text for a delegated worker at its tool limit."""
@@ -470,22 +643,38 @@ def resolve_worker_limit_handover(
     if labeled_handover:
         redacted = redact_handover_text(labeled_handover, rules=rules)
         if redacted:
-            return _trim_text(redacted, max_chars)
+            return _attach_unread_guidance(
+                redacted,
+                unread_guidance=unread_guidance,
+                max_chars=max_chars,
+                rules=rules,
+            )
 
     notes = turn_work_notes(task)
-    fallback_calls: list[dict[str, Any]] = []
-    if not notes and messages:
-        fallback_calls = tool_calls_from_messages(
+    current_turn_calls: list[dict[str, Any]] = []
+    if messages:
+        current_turn_calls = tool_calls_from_messages(
             messages,
             exclude_tool_names=exclude_tool_names,
             resolve_name=resolve_name,
+            rules=rules,
         )
     tool_sequence = list(getattr(limit_error, "tool_sequence", None) or ())
-    return summarize_saved_work_notes(
+    guidance_reserve = 0
+    if unread_guidance and str(unread_guidance).strip():
+        guidance_reserve = min(_MAX_UNREAD_GUIDANCE_NOTE_CHARS, max(80, max_chars // 3)) + 1
+    summary_budget = max(120, max_chars - guidance_reserve)
+    summary = summarize_saved_work_notes(
         notes,
-        fallback_tool_calls=fallback_calls,
+        current_turn_calls=current_turn_calls,
         tool_sequence=tool_sequence,
         stray_text=stray_text,
+        max_chars=summary_budget,
+        rules=rules,
+    )
+    return _attach_unread_guidance(
+        summary,
+        unread_guidance=unread_guidance,
         max_chars=max_chars,
         rules=rules,
     )
@@ -501,7 +690,7 @@ def _append_handover_within_limit(
     clean_handover = redact_handover_text(handover or "", rules=rules)
     if not clean_handover:
         return prefix
-    separator = "\n\nWorker handover:\n"
+    separator = WORKER_HANDOVER_SEPARATOR
     redacted_prefix = redact_handover_text(prefix, rules=rules) or prefix
     prefix_cap = min(_MAX_PREFIX_WITH_HANDOVER_CHARS, max(80, max_chars // 3))
     bounded_prefix = _trim_text(redacted_prefix, prefix_cap)
@@ -542,8 +731,10 @@ def append_handover_to_failure_message(
 
 
 __all__ = [
+    "TOOL_CALL_LIMIT_HANDLER_KEY",
     "WORKER_HANDOVER_COLLECTOR_KEY",
     "WORKER_HANDOVER_INSTRUCTION",
+    "WORKER_HANDOVER_SEPARATOR",
     "WORKER_PAUSED_DETAIL_MAX_CHARS",
     "WorkerHandoverCollector",
     "append_handover_to_failure_message",
@@ -553,9 +744,10 @@ __all__ = [
     "extract_structured_handover",
     "find_tool_call_limit_handler",
     "find_worker_handover_collector",
+    "in_tool_script_scope",
     "is_structured_handover",
     "redact_handover_text",
-    "resolve_budget_observed_count",
+    "resolve_turn_tool_call_limit_handler",
     "resolve_worker_limit_handover",
     "summarize_saved_work_notes",
 ]

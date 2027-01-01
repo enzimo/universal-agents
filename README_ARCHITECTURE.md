@@ -2371,37 +2371,47 @@ worker hits its tool-call cap:
   can inspect structured logs (`event=repeated_call_guard_would_warn` on the
   3rd identical call and `event=repeated_call_guard_would_refuse` on the 4th
   and later, naming tool, repeat count, and task id without argument text)
-  before enabling refusals. The guard unwraps `call_tool` and `run_tool_script`
-  to judge the inner tool and exact arguments, and compares tool results'
-  `status` and `content` as returned with three exceptions: the call's own
-  `toolUseId`, Universal Agents' appended warning notices, and `shell`'s own
-  `Duration Seconds:` header line. In `enforce` mode, the 3rd identical call in
-  a row appends a warning and the 4th and later are refused in
+  before enabling refusals. The guard unwraps `call_tool` (only when `call_tool`
+  is offered) and `run_tool_script` to judge the inner tool and exact arguments
+  at any nesting depth, and compares tool results' `status` and `content` as
+  returned with two exceptions: the call's own `toolUseId` and `shell`'s own
+  `Duration Seconds:` header line (Universal Agents' own warnings are appended
+  only after the guard hashes the raw result). In `enforce` mode, the 3rd
+  identical call in a row appends a warning and the 4th and later are refused in
   `BeforeToolCallEvent` ahead of `AccessDecisionHook` (`+inf`), so a refused
   repeat spends no one-time access grant and does no broker or access work. A
-  changed argument, changed result, wait call, or a different call that ran
-  (status checks excepted) in between resets the streak; `wait`, `long_wait`,
-  `shared_work(action="wait")`, the structured turn answer, and read-only status
-  checks on running work are never refused. Each Strands agent has its own
-  guard, which keeps only the current streak (one fixed-size digest pair and a
-  count). The streak is cleared when the invocation ends, unless it paused for
+  changed argument, changed result, completed wait call, or a different call
+  that ran (status checks excepted) in between resets the streak; `wait`,
+  `long_wait`, `shared_work(action="wait")`, the structured turn answer, and
+  read-only status checks on running work are never refused (a refused wait
+  where zero time elapsed does not clear the streak). Each Strands agent has its
+  own guard, which keeps only the current streak (one fixed-size digest pair and
+  a count). The streak is cleared when the invocation ends, unless it paused for
   an interrupt. Tasks that run at the same time use separate Strands agents, so
   their counts stay separate.
 - **Delegated worker tool-limit handover (`custom_agents/worker_limit_handover.py`,
-  `custom_agents/runtime_guardrails.py`):** when a delegated worker crosses 90%
-  of `agent.max_tool_calls_per_task`, `RuntimeGuardrailsPlugin` appends a brief
-  request to include a `Found:` / `Done:` / `Left:` handover in the same
+  `custom_agents/runtime_guardrails.py`):** `RuntimeGuardrailsPlugin` reads both
+  the active per-turn limit and tool-call count directly from the turn's
+  `ToolCallLimitCallbackHandler` (so partial-result limits, Objective work
+  sessions, `run_tool_script` outer calls, skipped calls in
+  `ChangesFirstToolExecutor`, parallel batches, and live interrupt resumes all
+  share one authoritative budget counter). When a delegated worker crosses 90%
+  of its active turn budget, `RuntimeGuardrailsPlugin` appends a brief request
+  to include `Found:`, `Done:`, and `Left:` each on its own line in the same
   assistant message as its next tool call (not alone, so Strands does not force
-  a structured turn answer immediately). `WorkerHandoverCollector` tracks
-  completed tool calls across live interrupt pauses so budget warnings stay
-  accurate for parallel batches and resumed turns, and captures streamed
-  post-warning text starting at the earliest `Found` / `Done` / `Left` label
-  (preserving it if a later tool call cancels the run). Fresh and resumed
-  ordinary turns share `LLMTurnExecutor.handle_tool_call_limit_exceeded`: if
-  the worker wrote no structured handover, `resolve_worker_limit_handover`
-  builds a concise summary from saved `turn_work_notes`, redacts secrets before
-  length trimming, and attaches the handover within Protocol 1's existing
-  2,000-character `outcome.detail` (or failure message when policy disallows
+  a structured turn answer immediately). `WorkerHandoverCollector` captures
+  streamed post-warning text (keeping the last labelled handover, whether on
+  separate lines or one line, and preserving it if a later tool call cancels the
+  run). Fresh and resumed ordinary turns share
+  `LLMTurnExecutor.handle_tool_call_limit_exceeded`: before publishing the
+  paused result it settles any active steering hold and unread guidance (naming
+  unread guidance in the handover so the worker never re-runs after reporting a
+  pause); if the worker wrote no structured handover,
+  `resolve_worker_limit_handover` builds a concise summary from the current
+  turn's trailing tool calls and saved `turn_work_notes` (trimming oldest
+  first), redacts secrets with the team's `SensitiveContentRules` before length
+  trimming, and attaches the handover within Protocol 1's existing
+  2,000-character `outcome.detail` (or `failure.message` when policy disallows
   pausing), with no message contract change.
 
 As a backstop, one task may send something out and wait for it at most five

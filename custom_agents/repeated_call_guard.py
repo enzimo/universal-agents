@@ -30,15 +30,15 @@ Reset rules:
 
 Result comparison:
 - A result's ``status`` and ``content`` (what the model receives) are compared
-  as returned — JSON included — with three exceptions:
+  as returned — JSON included — with two exceptions:
   1. the call's own Strands ``toolUseId``;
-  2. Universal Agents' own appended warning blocks (this guard's repeated-call
-     notice and ``RuntimeGuardrailsPlugin``'s ``tool_call_budget_pressure`` /
-     ``structured_output_repair_hint`` notices, recognised only when not the
-     first content block);
-  3. the ``shell`` tool's own ``Duration Seconds:`` header line (between
+  2. the ``shell`` tool's own ``Duration Seconds:`` header line (between
      ``Termination Reason:`` and ``Warning:``, replaced at most once per
      command text block).
+- Because ``_after_tool_call_record`` runs at ``order=-10.0`` strictly before
+  ``RuntimeGuardrailsPlugin`` (``0.0``) and ``_after_tool_call_warn`` (``50.0``)
+  append Universal Agents notices, the guard always hashes the raw tool result
+  without stripping any content blocks.
 - Non-content envelope fields such as MCP ``structuredContent`` or ``metadata``
   are not sent to the model and are not hashed.
 - Command output, other plain-text tool results, and all JSON results (from UA
@@ -88,9 +88,8 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 
 from access_catalog.tool_use_unwrap import resolve_tool_use
 from custom_agents._ports import TOOL_CALL_SCOPE_PORT, TURN_CONTEXT_PORT
-from custom_agents.runtime_guardrails import STRUCTURED_OUTPUT_TOOL_NAMES, UA_WARNING_STAGES
+from custom_agents.runtime_guardrails import STRUCTURED_OUTPUT_TOOL_NAMES
 from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls, call_paused
-from custom_agents.telemetry_capture import compute_input_fingerprint
 from runtime_settings.repeated_call_guard_contract import (
     DEFAULT_REPEATED_CALL_GUARD,
     REPEATED_CALL_GUARD_ENFORCE,
@@ -110,8 +109,16 @@ REPEATED_CALL_GUARD_AFTER_WARN_ORDER = 50.0
 
 REPEAT_WARNING_THRESHOLD = 3
 _MAX_PENDING_TRACKED = 128
-_MAX_UA_WARNING_CHARS = 8192
 _WARNING_PREFIX = "Repeated call notice:"
+
+# Sentinels for the iterative, full-depth call-argument hasher.
+_END_MAPPING = object()
+_END_LIST = object()
+_KEY_SEP = object()
+_POP_CONTAINER = object()
+
+_TIMED_WAIT_WAITED_STATUSES = frozenset({"waited", "ended_early"})
+_SHARED_WORK_WAITED_OUTCOMES = frozenset({"wait_ended"})
 
 # Wait tools that pause a task so time elapses: never refused, and clear the streak on completion.
 WAIT_EXEMPT_TOOLS: frozenset[str] = frozenset({WAIT_TOOL_NAME, LONG_WAIT_TOOL_NAME})
@@ -164,31 +171,6 @@ _SHELL_DURATION_RE = re.compile(
 )
 
 
-def _is_ua_warning_block(index: int, text: str) -> bool:
-    """Return True only for an appended Universal Agents warning block (never the first block)."""
-
-    if index == 0:
-        return False
-    if text.startswith(_WARNING_PREFIX):
-        return True
-    stripped = text.strip()
-    if (
-        len(stripped) > _MAX_UA_WARNING_CHARS
-        or not stripped.startswith("{")
-        or not any(stage in stripped for stage in UA_WARNING_STAGES)
-    ):
-        return False
-    try:
-        parsed = json.loads(stripped)
-    except (TypeError, ValueError, RecursionError):
-        return False
-    return (
-        isinstance(parsed, dict)
-        and parsed.get("status") == "warning"
-        and parsed.get("warning_stage") in UA_WARNING_STAGES
-    )
-
-
 def _json_fallback(obj: Any) -> Any:
     if isinstance(obj, (bytes, bytearray, memoryview)):
         return {"__bytes__": base64.b64encode(memoryview(obj)).decode("ascii")}
@@ -216,14 +198,79 @@ def _update_tagged_text(hasher: "hashlib._Hash", tag: bytes, text: str) -> None:
     hasher.update(b";")
 
 
+def _compute_call_fingerprint(tool_name: str, args: Any) -> str:
+    """Return a deterministic, linear-time, full-depth SHA-256 digest of ``(tool_name, args)``."""
+
+    hasher = hashlib.sha256()
+    _update_tagged_text(hasher, b"FN", str(tool_name))
+    stack: list[Any] = [args]
+    active_containers: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if item is _END_MAPPING:
+            hasher.update(b"};")
+            continue
+        if item is _END_LIST:
+            hasher.update(b"];")
+            continue
+        if item is _KEY_SEP:
+            hasher.update(b"=")
+            continue
+        if isinstance(item, tuple) and len(item) == 2 and item[0] is _POP_CONTAINER:
+            active_containers.discard(item[1])
+            continue
+        if item is None:
+            hasher.update(b"N;")
+        elif isinstance(item, bool):
+            hasher.update(b"B1;" if item else b"B0;")
+        elif isinstance(item, int):
+            hasher.update(f"I{item};".encode("ascii"))
+        elif isinstance(item, float):
+            hasher.update(f"F{item!r};".encode("ascii"))
+        elif isinstance(item, str):
+            _update_tagged_text(hasher, b"S", item)
+        elif isinstance(item, (bytes, bytearray, memoryview)):
+            raw_mv = memoryview(item)
+            hasher.update(f"Y{len(raw_mv)}:".encode("ascii"))
+            hasher.update(raw_mv)
+            hasher.update(b";")
+        elif isinstance(item, Mapping):
+            cid = id(item)
+            if cid in active_containers:
+                hasher.update(b"MC;")
+                continue
+            active_containers.add(cid)
+            hasher.update(b"M{")
+            stack.append((_POP_CONTAINER, cid))
+            stack.append(_END_MAPPING)
+            pairs = sorted(item.items(), key=lambda kv: (type(kv[0]).__qualname__, str(kv[0])))
+            for key, value in reversed(pairs):
+                stack.append(value)
+                stack.append(_KEY_SEP)
+                stack.append(str(key))
+        elif isinstance(item, (list, tuple)):
+            cid = id(item)
+            if cid in active_containers:
+                hasher.update(b"LC;")
+                continue
+            active_containers.add(cid)
+            hasher.update(b"L[" if isinstance(item, list) else b"T[")
+            stack.append((_POP_CONTAINER, cid))
+            stack.append(_END_LIST)
+            for elem in reversed(item):
+                stack.append(elem)
+        else:
+            _update_tagged_text(hasher, b"O", f"{type(item).__qualname__}:{item!r}")
+    return hasher.hexdigest()
+
+
 def compute_result_hash(result: Any, *, tool_name: str = "") -> str:
     """Return a deterministic SHA-256 hex digest of a Strands ``ToolResult``.
 
     Compares the result's ``status`` and ``content`` (what the model receives)
-    as returned — JSON included — with three exceptions:
-    1. the call's own ``toolUseId``,
-    2. Universal Agents' own appended warning blocks (not the first content block), and
-    3. the ``shell`` tool's own ``Duration Seconds:`` header line.
+    as returned — JSON included — with two exceptions:
+    1. the call's own ``toolUseId``, and
+    2. the ``shell`` tool's own ``Duration Seconds:`` header line.
     Non-content fields such as MCP ``structuredContent`` or ``metadata`` are not
     sent to the model and are not hashed.
     """
@@ -241,11 +288,9 @@ def compute_result_hash(result: Any, *, tool_name: str = "") -> str:
     content = result.get("content")
     if isinstance(content, (list, tuple)):
         hasher.update(b"C[")
-        for index, block in enumerate(content):
+        for block in content:
             if isinstance(block, Mapping) and "text" in block and len(block) == 1 and isinstance(block["text"], str):
                 text = block["text"]
-                if _is_ua_warning_block(index, text):
-                    continue
                 if tool_name == "shell":
                     text = _SHELL_DURATION_RE.sub(r"\1<DURATION>", text, count=1)
                 _update_tagged_text(hasher, b"T", text)
@@ -267,18 +312,72 @@ def _normalize_mode(raw: Any) -> str:
     return DEFAULT_REPEATED_CALL_GUARD
 
 
-def _resolve_effective_tool(tool_use: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-    """Return ``(tool_name, args_dict)``, unwrapping ``call_tool`` if not already rewritten."""
+def _resolve_effective_tool(
+    tool_use: Mapping[str, Any],
+    *,
+    unwrap_call_tool: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Return ``(tool_name, args_dict)``, unwrapping ``call_tool`` only when offered."""
 
     raw_name = str(tool_use.get("name") or "").strip()
     raw_input = tool_use.get("input")
-    if raw_name == CALL_TOOL_NAME:
+    if raw_name == CALL_TOOL_NAME and unwrap_call_tool:
         resolved = resolve_tool_use(tool_use)
         if resolved.name:
             inputs = dict(resolved.inputs) if isinstance(resolved.inputs, Mapping) else {}
             return resolved.name, inputs
     inputs = dict(raw_input) if isinstance(raw_input, Mapping) else {}
     return raw_name, inputs
+
+
+def _should_unwrap_call_tool(event: Any) -> bool:
+    """Return False when a real Strands hook event had ``selected_tool=None`` (unoffered ``call_tool``)."""
+
+    if not hasattr(event, "selected_tool"):
+        return True
+    return getattr(event, "selected_tool") is not None
+
+
+def _first_json_dict_from_result(result: Any) -> Optional[Mapping[str, Any]]:
+    if not isinstance(result, Mapping):
+        return None
+    content = result.get("content")
+    if not isinstance(content, (list, tuple)):
+        return None
+    for block in content:
+        if not isinstance(block, Mapping):
+            continue
+        json_block = block.get("json")
+        if isinstance(json_block, Mapping):
+            return json_block
+        text = block.get("text")
+        if isinstance(text, str):
+            stripped = text.strip()
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                except (TypeError, ValueError, RecursionError):
+                    return None
+                return parsed if isinstance(parsed, Mapping) else None
+            return None
+    return None
+
+
+def _wait_call_actually_waited(tool_name: str, result: Any, exception: Any) -> bool:
+    """Return True only when a wait-exempt tool completed a real wait (never on refused/error outcomes)."""
+
+    if exception is not None:
+        return False
+    if isinstance(result, Mapping) and result.get("status") == "error":
+        return False
+    payload = _first_json_dict_from_result(result)
+    if payload is None:
+        return True
+    if tool_name in WAIT_EXEMPT_TOOLS and "status" in payload:
+        return str(payload.get("status") or "").strip().lower() in _TIMED_WAIT_WAITED_STATUSES
+    if tool_name == "shared_work" and "outcome" in payload:
+        return str(payload.get("outcome") or "").strip().lower() in _SHARED_WORK_WAITED_OUTCOMES
+    return True
 
 
 def _matches_action_scoped(
@@ -473,7 +572,9 @@ class RepeatedCallGuardPlugin:
         if active_mode == REPEATED_CALL_GUARD_OFF:
             return
         tool_use = event.tool_use if isinstance(event.tool_use, Mapping) else {}
-        tool_name, args = _resolve_effective_tool(tool_use)
+        tool_name, args = _resolve_effective_tool(
+            tool_use, unwrap_call_tool=_should_unwrap_call_tool(event)
+        )
         if not tool_name or _is_structured_output_call(event, tool_name):
             return
 
@@ -496,7 +597,7 @@ class RepeatedCallGuardPlugin:
         if resumed:
             return
 
-        call_fp = compute_input_fingerprint(tool_name, args)
+        call_fp = _compute_call_fingerprint(tool_name, args)
         should_refuse = False
         refusal_identical_count = 0
         logged_repeat_count = 0
@@ -552,7 +653,9 @@ class RepeatedCallGuardPlugin:
         active_mode = self.mode
         if active_mode == REPEATED_CALL_GUARD_OFF:
             return
-        tool_name, args = _resolve_effective_tool(tool_use)
+        tool_name, args = _resolve_effective_tool(
+            tool_use, unwrap_call_tool=_should_unwrap_call_tool(event)
+        )
         if not tool_name or _is_structured_output_call(event, tool_name):
             return
 
@@ -574,13 +677,12 @@ class RepeatedCallGuardPlugin:
             return
 
         if is_wait_exempt_tool(tool_name, args):
-            result_status = event.result.get("status") if isinstance(event.result, Mapping) else None
-            if getattr(event, "exception", None) is None and result_status != "error":
+            if _wait_call_actually_waited(tool_name, event.result, getattr(event, "exception", None)):
                 with self._lock:
                     self._streak = None
             return
 
-        call_fp = compute_input_fingerprint(tool_name, args)
+        call_fp = _compute_call_fingerprint(tool_name, args)
         result_hash = compute_result_hash(event.result, tool_name=tool_name)
 
         emit_warn_log = False

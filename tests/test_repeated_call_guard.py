@@ -42,10 +42,7 @@ from custom_agents.repeated_call_guard import (
     RepeatedCallGuardPlugin,
     compute_result_hash,
 )
-from custom_agents.runtime_guardrails import (
-    WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT,
-    WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
-)
+from custom_agents.runtime_guardrails import WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE
 from custom_agents.runtime_setting_registry import RUNTIME_SETTING_REGISTRY
 from custom_agents.runtime_settings_summary import SETTING_WORDS
 from custom_agents.sdk.strands.paused_tool_calls import INTERRUPT_STOP_REASON
@@ -791,21 +788,52 @@ def test_parallel_calls_passing_third_both_get_warning_and_warning_survives_offl
 # ---------------------------------------------------------------------------
 
 
-def test_result_comparison_ignores_only_three_exceptions() -> None:
-    """Only toolUseId, UA's own appended warning blocks, and shell's Duration Seconds header are ignored."""
+def test_result_comparison_ignores_only_two_exceptions() -> None:
+    """Only toolUseId and shell's Duration Seconds header are ignored; all content blocks are hashed verbatim."""
 
-    # 1. toolUseId and UA's own appended warning blocks (not the first block) are ignored for every tool.
+    # 1. toolUseId is ignored, while secondary content blocks (even starting with warning text
+    #    or UA warning JSON) are NEVER stripped from compute_result_hash (F10).
     base_mcp = {
         "toolUseId": "tooluse_11111111",
         "status": "success",
         "content": [{"text": "plain body"}],
     }
-    with_warnings = {
+    different_tool_use_id = {
+        "toolUseId": "tooluse_22222222",
+        "status": "success",
+        "content": [{"text": "plain body"}],
+    }
+    assert compute_result_hash(base_mcp, tool_name="mcp_tool") == compute_result_hash(
+        different_tool_use_id, tool_name="mcp_tool"
+    )
+
+    with_notice_1 = {
         "toolUseId": "tooluse_22222222",
         "status": "success",
         "content": [
             {"text": "plain body"},
-            {"text": "Repeated call notice: you have called mcp_tool 3 times in a row."},
+            {"text": "Repeated call notice: item 1"},
+        ],
+    }
+    with_notice_2 = {
+        "toolUseId": "tooluse_33333333",
+        "status": "success",
+        "content": [
+            {"text": "plain body"},
+            {"text": "Repeated call notice: item 2"},
+        ],
+    }
+    assert compute_result_hash(base_mcp, tool_name="mcp_tool") != compute_result_hash(
+        with_notice_1, tool_name="mcp_tool"
+    )
+    assert compute_result_hash(with_notice_1, tool_name="mcp_tool") != compute_result_hash(
+        with_notice_2, tool_name="mcp_tool"
+    )
+
+    with_ua_json_1 = {
+        "status": "success",
+        "content": [
+            {"text": "plain body"},
             {
                 "text": json.dumps(
                     {
@@ -815,19 +843,28 @@ def test_result_comparison_ignores_only_three_exceptions() -> None:
                     }
                 )
             },
+        ],
+    }
+    with_ua_json_2 = {
+        "status": "success",
+        "content": [
+            {"text": "plain body"},
             {
                 "text": json.dumps(
                     {
                         "status": "warning",
-                        "warning_stage": WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT,
-                        "message": "Add actions",
+                        "warning_stage": WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
+                        "message": "95%",
                     }
                 )
             },
         ],
     }
-    assert compute_result_hash(base_mcp, tool_name="mcp_tool") == compute_result_hash(
-        with_warnings, tool_name="mcp_tool"
+    assert compute_result_hash(with_ua_json_1, tool_name="mcp_tool") != compute_result_hash(
+        with_ua_json_2, tool_name="mcp_tool"
+    )
+    assert compute_result_hash(base_mcp, tool_name="mcp_tool") != compute_result_hash(
+        with_ua_json_1, tool_name="mcp_tool"
     )
 
     # A tool's own warning block as the first content block (even with a UA stage name) is NEVER ignored.
@@ -1834,10 +1871,10 @@ def test_observe_mode_never_fails_or_alters_tool_calls_when_any_callback_errors(
         """Echo the input value."""
         return f"echo:{value}"
 
-    # 1. before_tool_call failure (compute_input_fingerprint raises).
+    # 1. before_tool_call failure (_compute_call_fingerprint raises).
     guard_before = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_OBSERVE)
     monkeypatch.setattr(
-        "custom_agents.repeated_call_guard.compute_input_fingerprint",
+        "custom_agents.repeated_call_guard._compute_call_fingerprint",
         lambda *_a, **_k: (_ for _ in ()).throw(ValueError("fp boom")),
     )
     agent1 = Agent(
@@ -2447,3 +2484,361 @@ def test_two_concurrent_tasks_count_independently_with_real_agents() -> None:
     assert res_b["task_b_2"]["status"] == "success" and "Repeated call notice:" not in _result_text(res_b["task_b_2"])
     assert res_b["task_b_3"]["status"] == "success" and "Repeated call notice:" in _result_text(res_b["task_b_3"])
     assert res_b["task_b_4"]["status"] == "error"
+
+
+def test_refused_real_wait_and_shared_work_wait_do_not_clear_streak(tmp_path: Path) -> None:
+    """F8: Only a wait that really waited clears the streak; refused waits leave the streak intact."""
+
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_tools.providers.timed_waits import wait as real_wait
+    from custom_tools.runtime_context import get_agent_ref, set_agent_ref, task_work
+
+    manager = TaskManager(db_path=str(tmp_path / "wait_streak.db"))
+    task = Task(task_id="task_wait_f8", task_type=MessageMetaType.REQUEST, problem_statement="poll")
+    manager.add_task(task, MessageHeader(), MessageMeta(), owner_person_id=None)
+    fake_agent = SimpleNamespace(
+        id="agent_f8",
+        task_manager=manager,
+        authorization_config=None,
+        tools=[real_wait],
+    )
+
+    poll_calls = 0
+    shared_work_outcomes = iter(
+        [
+            {"outcome": "invalid_request", "message": "bad wait"},
+            {"outcome": "would_loop", "message": "cycle"},
+            {"outcome": "holds_claim", "message": "already hold claim"},
+            {"outcome": "error", "message": "no runtime"},
+            {"outcome": "runtime_error", "message": "boom"},
+            {"outcome": "wait_ended", "why": "claim_granted", "message": "granted"},
+        ]
+    )
+
+    @tool
+    def poll_remote(target: str) -> str:
+        """Non-exempt polling tool."""
+        nonlocal poll_calls
+        poll_calls += 1
+        return f"unchanged:{target}"
+
+    @tool
+    def shared_work(action: str, resource: dict[str, Any] | None = None) -> str:
+        """Simulated shared_work returning real refusal and wait_ended JSON outcomes."""
+        return json.dumps(next(shared_work_outcomes))
+
+    @tool
+    def long_wait(minutes: int, reason: str) -> str:
+        """Simulated long_wait returning real timed_waits JSON statuses."""
+        if minutes <= 0:
+            return json.dumps({"status": "refused", "reason": "minutes must be >= 1"})
+        return json.dumps({"status": "waited", "minutes": minutes})
+
+    steps = [
+        # Build streak of 3 on poll_remote -> call 3 gets warning.
+        [("p1", "poll_remote", {"target": "job-1"})],
+        [("p2", "poll_remote", {"target": "job-1"})],
+        [("p3", "poll_remote", {"target": "job-1"})],
+        # Real timed_waits.wait refused (minutes=0) MUST NOT clear streak!
+        [("w_refused", "wait", {"minutes": 0, "reason": "zero wait"})],
+        # 4th poll_remote MUST still be refused!
+        [("p4", "poll_remote", {"target": "job-1"})],
+        # Refused long_wait MUST NOT clear streak!
+        [("lw_refused", "long_wait", {"minutes": 0, "reason": "bad"})],
+        [("p5", "poll_remote", {"target": "job-1"})],
+        # All refused shared_work(action='wait') outcomes MUST NOT clear streak!
+        [("sw_inv", "shared_work", {"action": "wait"})],
+        [("sw_loop", "shared_work", {"action": "wait"})],
+        [("sw_claim", "shared_work", {"action": "wait"})],
+        [("sw_err", "shared_work", {"action": "wait"})],
+        [("sw_rerr", "shared_work", {"action": "wait"})],
+        [("p6", "poll_remote", {"target": "job-1"})],
+        # A real shared_work wait that actually waited (outcome='wait_ended') DOES clear streak!
+        [("sw_ok", "shared_work", {"action": "wait"})],
+        [("p7", "poll_remote", {"target": "job-1"})],
+        # Rebuild streak to 3, then real waited long_wait clears it.
+        [("p8", "poll_remote", {"target": "job-1"})],
+        [("p9", "poll_remote", {"target": "job-1"})],
+        [("lw_ok", "long_wait", {"minutes": 5, "reason": "cooldown"})],
+        [("p10", "poll_remote", {"target": "job-1"})],
+    ]
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    strands_agent = Agent(
+        model=_ScriptedStepsModel(steps),
+        tools=[poll_remote, real_wait, long_wait, shared_work],
+        hooks=[guard],
+        callback_handler=None,
+    )
+    prev_agent = get_agent_ref()
+    set_agent_ref(fake_agent)
+    try:
+        with task_work("task_wait_f8"):
+            asyncio.run(strands_agent.invoke_async("go"))
+    finally:
+        set_agent_ref(prev_agent)
+
+    results = _collect_tool_results(strands_agent)
+    assert '"status": "refused"' in _result_text(results["w_refused"])
+    assert results["p3"]["status"] == "success" and "Repeated call notice:" in _result_text(results["p3"])
+    # p4, p5, p6 were ALL refused because none of the refused waits cleared the streak.
+    assert results["p4"]["status"] == "error" and "Refused repeated call to poll_remote" in _result_text(results["p4"])
+    assert results["p5"]["status"] == "error" and "Refused repeated call to poll_remote" in _result_text(results["p5"])
+    assert results["p6"]["status"] == "error" and "Refused repeated call to poll_remote" in _result_text(results["p6"])
+    # After outcome='wait_ended', p7 ran cleanly without warning.
+    assert results["p7"]["status"] == "success" and "Repeated call notice:" not in _result_text(results["p7"])
+    assert results["p9"]["status"] == "success" and "Repeated call notice:" in _result_text(results["p9"])
+    # After status='waited', p10 ran cleanly without warning.
+    assert results["p10"]["status"] == "success" and "Repeated call notice:" not in _result_text(results["p10"])
+    # Executed calls: p1, p2, p3, p7, p8, p9, p10 = 7 (p4, p5, p6 refused).
+    assert poll_calls == 7
+
+
+def test_structured_output_exemption_allows_four_or_more_repeats_and_preserves_streak() -> None:
+    """F9: Four+ consecutive identical structured-output calls are never warned/refused and preserve active streak."""
+
+    class _TurnAnswer(BaseModel):
+        answer: str
+
+    inspect_runs = 0
+
+    @tool
+    def inspect_file(path: str) -> str:
+        """Non-exempt tool to prove structured-output repeats do not reset an active streak."""
+        nonlocal inspect_runs
+        inspect_runs += 1
+        return f"contents:{path}"
+
+    steps: list[list[tuple[str, str, dict[str, Any]]]] = [
+        # Build streak of 2 on inspect_file.
+        [("f1", "inspect_file", {"path": "a.py"})],
+        [("f2", "inspect_file", {"path": "a.py"})],
+        # 5 consecutive identical invalid calls to the real StructuredOutputTool (_TurnAnswer).
+        [("so1", "_TurnAnswer", {})],
+        [("so2", "_TurnAnswer", {})],
+        [("so3", "_TurnAnswer", {})],
+        [("so4", "_TurnAnswer", {})],
+        [("so5", "_TurnAnswer", {})],
+        # Next inspect_file MUST still be call 3 (warned) and call 4 (refused): streak survived.
+        [("f3", "inspect_file", {"path": "a.py"})],
+        [("f4", "inspect_file", {"path": "a.py"})],
+    ]
+
+    from strands.agent.conversation_manager import NullConversationManager
+
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    model = _ScriptedStepsModel(steps, final_tool_call=("_TurnAnswer", {"answer": "done"}))
+    strands_agent = Agent(
+        model=model,
+        tools=[inspect_file],
+        hooks=[guard],
+        conversation_manager=NullConversationManager(),
+        callback_handler=None,
+    )
+    out = strands_agent("go", structured_output_model=_TurnAnswer)
+    assert out.structured_output == _TurnAnswer(answer="done")
+
+    results = _collect_tool_results(strands_agent)
+    for idx in range(1, 6):
+        text = _result_text(results[f"so{idx}"])
+        assert "Repeated call notice:" not in text
+        assert "Refused repeated call" not in text
+        assert "Validation failed" in text or "answer" in text
+    assert inspect_runs == 3
+    assert results["f3"]["status"] == "success" and "Repeated call notice:" in _result_text(results["f3"])
+    assert results["f4"]["status"] == "error" and "Refused repeated call to inspect_file" in _result_text(results["f4"])
+
+
+def test_changing_secondary_block_starting_with_warning_text_is_not_falsely_refused() -> None:
+    """F10: Multi-block tool results changing in block >= 1 (even with warning-like text) are never refused."""
+
+    from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
+
+    call_n = 0
+
+    @tool
+    def untrusted_feed(topic: str) -> dict[str, Any]:
+        """Return a constant header block plus a changing second block that looks like a UA warning."""
+        nonlocal call_n
+        call_n += 1
+        if call_n <= 4:
+            second_text = f"Repeated call notice: item {call_n} arrived for {topic}"
+        else:
+            second_text = json.dumps(
+                {
+                    "status": "warning",
+                    "warning_stage": WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
+                    "item": call_n,
+                }
+            )
+        return {
+            "status": "success",
+            "content": [{"text": f"header:{topic}"}, {"text": second_text}],
+        }
+
+    steps = [[(f"u{i}", "untrusted_feed", {"topic": "alerts"})] for i in range(1, 9)]
+    guard = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    guardrails = RuntimeGuardrailsPlugin(max_tool_calls=50)
+    agent = Agent(
+        model=_ScriptedStepsModel(steps),
+        tools=[untrusted_feed],
+        hooks=[guardrails, guard],
+        callback_handler=None,
+    )
+    asyncio.run(agent.invoke_async("go"))
+
+    results = _collect_tool_results(agent)
+    assert call_n == 8
+    for idx in range(1, 9):
+        res = results[f"u{idx}"]
+        assert res["status"] == "success"
+        # Only the tool's own 2 blocks exist; guard never appended a 3rd warning block or refused.
+        assert len(res["content"]) == 2
+        assert "Refused repeated call" not in _result_text(res)
+
+    # Genuine identical repeats still trigger warning+refusal even when RuntimeGuardrailsPlugin appends
+    # a 75% budget warning at order=0.0 AFTER _after_tool_call_record (order=-10.0).
+    same_calls = 0
+
+    @tool
+    def static_feed(topic: str) -> str:
+        """Always returns the exact same payload."""
+        nonlocal same_calls
+        same_calls += 1
+        return f"same:{topic}"
+
+    guard2 = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    guardrails2 = RuntimeGuardrailsPlugin(max_tool_calls=4)
+    agent2 = Agent(
+        model=_ScriptedStepsModel([[(f"s{i}", "static_feed", {"topic": "x"})] for i in range(1, 5)]),
+        tools=[static_feed],
+        hooks=[guardrails2, guard2],
+        callback_handler=None,
+    )
+    asyncio.run(agent2.invoke_async("go"))
+    results2 = _collect_tool_results(agent2)
+    assert same_calls == 3
+    assert "Repeated call notice:" in _result_text(results2["s3"])
+    assert results2["s4"]["status"] == "error" and "Refused repeated call to static_feed" in _result_text(results2["s4"])
+
+
+def test_unoffered_call_tool_errors_do_not_poison_direct_tool_streak(tmp_path: Path) -> None:
+    """F11: With tool_presentation='full_definitions' (call_tool not offered), mistaken call_tool calls do not count against the inner tool."""
+
+    from custom_agents.tool_calling import CallToolHook
+    from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_FULL_DEFINITIONS
+    from tests.broker_access_support import forget_task_context_keys
+
+    direct_runs: list[str] = []
+
+    @tool
+    def read_note(path: str) -> str:
+        """Read a note file."""
+        direct_runs.append(path)
+        return f"note:{path}"
+
+    ua, _repo, _service, _owner = _make_access_ua_agent(tmp_path, tools=[read_note], build_service=False)
+    ua.tool_presentation = TOOL_PRESENTATION_FULL_DEFINITIONS
+    # Note: call_tool is NOT in tools (full_definitions mode).
+    steps = [
+        [("m1", "call_tool", {"name": "read_note", "inputs": {"path": "a.md"}})],
+        [("m2", "call_tool", {"name": "read_note", "inputs": {"path": "a.md"}})],
+        [("m3", "call_tool", {"name": "read_note", "inputs": {"path": "a.md"}})],
+        # Model self-corrects and calls read_note directly: MUST run cleanly with no refusal/warning!
+        [("d1", "read_note", {"path": "a.md"})],
+    ]
+    guard = RepeatedCallGuardPlugin(agent=ua, mode=REPEATED_CALL_GUARD_ENFORCE)
+    strands_agent = Agent(
+        model=_ScriptedStepsModel(steps),
+        tools=[read_note],
+        hooks=[guard, CallToolHook(ua)],
+        callback_handler=None,
+    )
+    try:
+        asyncio.run(strands_agent.invoke_async("go"))
+    finally:
+        forget_task_context_keys()
+
+    results = _collect_tool_results(strands_agent)
+    assert "Unknown tool: call_tool" in _result_text(results["m1"])
+    assert "Repeated call notice:" in _result_text(results["m3"])
+    assert "call_tool" in _result_text(results["m3"])
+    assert direct_runs == ["a.md"]
+    assert results["d1"]["status"] == "success"
+    assert _result_text(results["d1"]) == "note:a.md"
+    assert "Repeated call notice:" not in _result_text(results["d1"])
+
+
+def test_deeply_nested_argument_changes_beyond_depth_16_count_as_different_in_linear_time() -> None:
+    """F12: Arguments differing only beyond depth 16 count as different, and hashing runs in linear time."""
+
+    def _deep_dict(leaf: Any, depth: int = 25) -> dict[str, Any]:
+        node: Any = {"leaf": leaf}
+        for level in range(depth):
+            node = {f"k{level}": node}
+        return node
+
+    def _deep_list(leaf: Any, depth: int = 25) -> list[Any]:
+        node: Any = [leaf]
+        for _ in range(depth):
+            node = [node]
+        return node
+
+    seen: list[Any] = []
+
+    @tool
+    def deep_op(payload: Any) -> str:
+        """Accept arbitrarily nested payload and return constant status."""
+        seen.append(payload)
+        return "ok"
+
+    # 1. Four calls differing ONLY at depth 25 (dict and list) must NEVER warn or refuse.
+    diff_steps = [
+        [("dd1", "deep_op", {"payload": _deep_dict("v1", 25)})],
+        [("dd2", "deep_op", {"payload": _deep_dict("v2", 25)})],
+        [("dd3", "deep_op", {"payload": _deep_dict("v3", 25)})],
+        [("dd4", "deep_op", {"payload": _deep_dict("v4", 25)})],
+        [("dl1", "deep_op", {"payload": _deep_list("a1", 25)})],
+        [("dl2", "deep_op", {"payload": _deep_list("a2", 25)})],
+        [("dl3", "deep_op", {"payload": _deep_list("a3", 25)})],
+        [("dl4", "deep_op", {"payload": _deep_list("a4", 25)})],
+    ]
+    guard1 = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    agent1 = Agent(model=_ScriptedStepsModel(diff_steps), tools=[deep_op], hooks=[guard1], callback_handler=None)
+    asyncio.run(agent1.invoke_async("go"))
+    res1 = _collect_tool_results(agent1)
+    assert len(seen) == 8
+    for tid in ("dd1", "dd2", "dd3", "dd4", "dl1", "dl2", "dl3", "dl4"):
+        assert res1[tid]["status"] == "success"
+        assert "Repeated call notice:" not in _result_text(res1[tid])
+
+    # 2. Four IDENTICAL calls at depth 25 DO warn on call 3 and refuse on call 4.
+    seen.clear()
+    same_payload = _deep_dict("same", 25)
+    same_steps = [[(f"s{i}", "deep_op", {"payload": same_payload})] for i in range(1, 5)]
+    guard2 = RepeatedCallGuardPlugin(mode=REPEATED_CALL_GUARD_ENFORCE)
+    agent2 = Agent(model=_ScriptedStepsModel(same_steps), tools=[deep_op], hooks=[guard2], callback_handler=None)
+    asyncio.run(agent2.invoke_async("go"))
+    res2 = _collect_tool_results(agent2)
+    assert len(seen) == 3
+    assert "Repeated call notice:" in _result_text(res2["s3"])
+    assert res2["s4"]["status"] == "error" and "Refused repeated call to deep_op" in _result_text(res2["s4"])
+
+    # 3. Very deep structure (depth 500, beyond default recursion depth comfort) + cycle safety + linear time.
+    from custom_agents.repeated_call_guard import _compute_call_fingerprint
+
+    deep_500_a = _deep_dict("alpha", 500)
+    deep_500_b = _deep_dict("beta", 500)
+    start = time.monotonic()
+    fp_a = _compute_call_fingerprint("deep_op", deep_500_a)
+    fp_b = _compute_call_fingerprint("deep_op", deep_500_b)
+    elapsed = time.monotonic() - start
+    assert fp_a != fp_b
+    assert elapsed < 1.0
+
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    assert isinstance(_compute_call_fingerprint("deep_op", cyclic), str)

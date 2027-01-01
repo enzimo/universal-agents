@@ -91,6 +91,7 @@ from custom_agents.reasoning_summary_recovery import (
 )
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
 from custom_agents.worker_limit_handover import (
+    TOOL_CALL_LIMIT_HANDLER_KEY,
     WORKER_HANDOVER_COLLECTOR_KEY,
     WorkerHandoverCollector,
     resolve_worker_limit_handover,
@@ -378,6 +379,7 @@ async def _finalize_objective_work_invocation(
             RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY,
             None,
         )
+        checkpoint_kwargs["invocation_state"][TOOL_CALL_LIMIT_HANDLER_KEY] = checkpoint_handler
         checkpoint_prompt = (
             "CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS\n"
             f"Session {session.session_id} reached this boundary: {reason}\n"
@@ -2555,6 +2557,7 @@ class LLMTurnExecutor:
                 is_peer_answer_turn=turn.is_peer_answer_turn,
                 handover_collector=turn.worker_handover_collector,
                 turn_work_already_recorded=turn.turn_work_recorded,
+                tool_stop=turn.tool_stop,
             )
         except ValidationError as e:
             await self._write_context_debug_post_turn(
@@ -2970,6 +2973,9 @@ class LLMTurnExecutor:
                 else getattr(self.model(), "cancel", None),
                 resolve_name=self.resolve_tool_name,
             )
+        turn.invoke_kwargs["invocation_state"][TOOL_CALL_LIMIT_HANDLER_KEY] = (
+            turn.tool_call_limit_handler
+        )
         if is_delegated_worker and not turn.is_peer_answer_turn:
             turn.worker_handover_collector = WorkerHandoverCollector(
                 tool_call_limit_handler=turn.tool_call_limit_handler
@@ -3985,12 +3991,16 @@ class LLMTurnExecutor:
             return False
         started_wait = decision is not None and decision_starts_wait(decision)
         model = self.model() if strands_agent is None else strands_agent
+        redaction_rules = getattr(
+            getattr(self.effects, "telemetry_capture_settings", None), "rules", None
+        )
         tool_calls = tool_calls_from_messages(
             list(getattr(model, "messages", None) or []),
             exclude_tool_names=(decision_tool_name,) if decision_tool_name else (),
             resolve_name=self.resolve_tool_name,
+            rules=redaction_rules,
         )
-        sent = sent_items(decision) if decision is not None else []
+        sent = sent_items(decision, rules=redaction_rules) if decision is not None else []
         if not tool_calls and not sent:
             return False
         details = note_details(
@@ -4051,11 +4061,22 @@ class LLMTurnExecutor:
         is_peer_answer_turn: bool = False,
         handover_collector: Optional[WorkerHandoverCollector] = None,
         turn_work_already_recorded: bool = False,
+        tool_stop: Optional[ToolStopHandle] = None,
     ) -> ContentType:
         """Shared pause-and-handover handler for fresh and resumed turns hitting the tool-call limit."""
 
         if is_peer_answer_turn:
             raise limit_error
+        if active_task_id:
+            hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
+                active_task_id,
+                poll_stop=tool_stop.is_requested if tool_stop is not None else None,
+            )
+            if hold_outcome == "stopped" or (tool_stop is not None and tool_stop.is_requested()):
+                self.effects.raise_if_stop_requested(active_task_id)
+                raise asyncio.CancelledError(
+                    f"Task {active_task_id} stopped before handling tool-call limit."
+                )
         model = self.model() if strands_agent is None else strands_agent
         if not turn_work_already_recorded:
             await self._record_turn_work_for_task(
@@ -4082,6 +4103,14 @@ class LLMTurnExecutor:
         )
         handover: Optional[str] = None
         if delegated_task is not None:
+            # Settle any unread guidance BEFORE publishing a paused result or failing
+            # so apply_task_processing_result never requeues an already-reported task (F1),
+            # while naming the unread guidance in the handover so nothing is lost.
+            unread_guidance = (
+                await self.effects.consume_pending_proactive_guidance_message(active_task_id)
+                if active_task_id
+                else ""
+            )
             redaction_rules = getattr(
                 getattr(self.effects, "telemetry_capture_settings", None), "rules", None
             )
@@ -4093,6 +4122,7 @@ class LLMTurnExecutor:
                 exclude_tool_names=(decision_tool_name,) if decision_tool_name else (),
                 resolve_name=self.resolve_tool_name,
                 rules=redaction_rules,
+                unread_guidance=unread_guidance,
             )
         if (
             task_info is not None

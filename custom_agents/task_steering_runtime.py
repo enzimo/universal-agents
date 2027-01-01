@@ -1091,12 +1091,15 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
 def _as_provider_timeout(error: Exception) -> Exception:
     """A resumed turn skips the turn runtime's recovery, so name a timeout the same way.
 
-    A refused action is already classified and keeps its own message, even
-    when its text happens to contain timeout words (a plan titled "Rerun the
-    backup job that timed out" read as a model timeout).
+    Already-classified errors (refused actions and tool-call limit errors) keep
+    their own type and message, even when recent tool inputs happen to contain
+    timeout words (such as a shell command searching for "timed out").
     """
 
-    if isinstance(error, (ProviderTimeoutError, TurnActionRefused)) or not classify_provider_error(error).timeout:
+    if (
+        isinstance(error, (ProviderTimeoutError, TurnActionRefused, ToolCallLimitExceeded))
+        or not classify_provider_error(error).timeout
+    ):
         return error
     timeout = ProviderTimeoutError()
     timeout.__cause__ = error
@@ -1217,6 +1220,7 @@ async def _run_resumed_turn(
             decision_tool_name=decision_tool_name,
             partial_finalization_requested=partial_finalization_requested,
             handover_collector=handover_collector,
+            tool_stop=tool_stop,
         )
         if session.start_notes is not None:
             await agent.turn_executor._release_start_notes(session.start_notes, task_id)

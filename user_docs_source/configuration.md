@@ -2719,9 +2719,7 @@ within one task turn. Allowed values are:
 You can set `agent.repeated_call_guard` as a team default or override it per
 agent type under `agent_types.<type>.agent`. A tool result's `status` and
 `content` (what the model receives) are compared as returned — JSON included —
-with three exceptions: the call's own tool-use id, Universal Agents' own
-appended warning notices (repeated-call notices and tool-call budget or
-structured-output repair warnings), and the `shell` tool's own
+with two exceptions: the call's own tool-use id and the `shell` tool's own
 `Duration Seconds:` header line (never command output or other tools' text).
 Because everything else in `status` and `content` is compared as returned,
 repeats of tools that return a new timestamp, generated id, or saved-output path

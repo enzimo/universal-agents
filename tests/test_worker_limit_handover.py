@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -252,6 +254,8 @@ def _make_worker_executor(tmp_path, *, policy_mode: str = "user_guided", trigger
         max_user_guided_pauses_per_task=lambda: max_pauses,
         friendly_budget_reason=lambda **kwargs: "tool call budget reached",
         send_paused_subtask_response=fake_send_paused_subtask_response,
+        wait_for_steering_hold_before_commit=AsyncMock(return_value="clear"),
+        consume_pending_proactive_guidance_message=AsyncMock(return_value=""),
     )
     return manager, info, executor, paused_calls
 
@@ -956,6 +960,7 @@ async def test_prepare_invocation_wires_worker_handover_collector_and_runs_end_t
         litellm_api_base=None,
         otel_enabled=False,
         otel_enable_traces=False,
+        supports_image_input=False,
         is_team_lead=False,
         max_waits_per_task=5,
         debug={},
@@ -1133,7 +1138,7 @@ async def test_parallel_tool_calls_with_worker_handover_collector_do_not_overcou
             },
         )
 
-        assert collector.observed_tool_calls == expected_calls
+        assert len(limit_handler.tool_sequence) == expected_calls
         assert model.seen_budget_warnings == []
         assert collector.handover_requested is False
 
@@ -1235,7 +1240,7 @@ async def test_pause_followed_by_more_calls_warns_at_exact_cumulative_count() ->
     }
     paused = await sdk.invoke_async("Start work.", invocation_state=dict(base_state))
     assert paused.stop_reason == "interrupt"
-    assert collector.observed_tool_calls == 14
+    assert len(limit_handler.tool_sequence) == 15
     assert model.warnings_by_step == {}
     assert collector.handover_requested is False
 
@@ -1245,7 +1250,7 @@ async def test_pause_followed_by_more_calls_warns_at_exact_cumulative_count() ->
         invocation_state=dict(base_state),
     )
     assert resumed.stop_reason == "end_turn"
-    assert collector.observed_tool_calls == 18
+    assert len(limit_handler.tool_sequence) == 18
     assert collector.handover_requested is True
     # Step 2 -> 15th call finished (75% warning); Step 5 -> 18th call finished (90% warning with handover).
     assert [w["warning_level"] for w in model.warnings_by_step.get(2, [])] == [75]
@@ -1622,5 +1627,966 @@ async def test_resumed_turn_passes_partial_finalization_requested_from_start_not
     assert "Found: approval succeeded and service A fails on retry." in failure_text
     assert "Left: inspect dead-letter queue." in failure_text
     assert len(failure_text) <= WORKER_PAUSED_DETAIL_MAX_CHARS
+
+
+# ---------------------------------------------------------------------------
+# Fix-round regression tests (F1-F7, F13)
+# ---------------------------------------------------------------------------
+
+
+def _make_apply_capable_agent(
+    manager: TaskManager,
+    *,
+    agent_id: str = "worker_1",
+    executor: Any = None,
+    sdk: Any = None,
+    sessions: dict[str, Any] | None = None,
+    pending_guidance: dict[str, list[TaskSteering]] | None = None,
+) -> Any:
+    """Build an agent object wired to real apply_task_processing_result and TaskManager."""
+
+    from custom_agents.task_message_runtime import apply_task_processing_result
+    from custom_agents.task_terminalization_runtime import run_complete_task
+
+    agent = SimpleNamespace(
+        id=agent_id,
+        name="worker",
+        team_id="team_1",
+        named_agent_type="DevWorker",
+        turn_executor=executor,
+        task_manager=manager,
+        logger=logging.getLogger("test.worker_limit_handover"),
+        stores=SimpleNamespace(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions=dict(sessions or {}),
+            pending_proactive_task_steering=dict(pending_guidance or {}),
+        ),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=sdk),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        notify_context_after_turn=AsyncMock(),
+    )
+
+    async def _complete(task_id: str, timestamp: str) -> None:
+        await run_complete_task(
+            agent,
+            task_id,
+            timestamp,
+            post_write_event="task_complete_post_write_error",
+            custody_moved_event="task_complete_custody_moved",
+        )
+
+    async def _apply(task_id: str, task_info: Any, task_result: Any) -> None:
+        await apply_task_processing_result(agent, task_id, task_info, task_result)
+
+    agent._complete_task_and_schedule_aar_review = _complete
+    agent.apply_task_processing_result = _apply
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_fresh_worker_hitting_limit_with_unread_guidance_and_released_hold_sends_pause_once_and_never_requeues(
+    tmp_path,
+) -> None:
+    """F1 (fresh turn): released steering hold + real unread guidance settles before publish; real apply finishes task."""
+
+    from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message
+    from custom_agents.worker_steering_hold import (
+        attach_hold_registry_to_task_manager,
+        wait_for_steering_hold_before_commit,
+    )
+    from custom_messages.enums import TaskSteeringStatus, TaskSteeringType
+
+    manager, info, executor, paused_calls = _make_worker_executor(tmp_path)
+    task_id = info.task.task_id
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, "2027-01-01T00:00:00Z")
+
+    guidance_item = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id=task_id,
+        guidance_text="Focus on payment retries first and skip billing UI.",
+        status=TaskSteeringStatus.ACCEPTED,
+    )
+    agent = _make_apply_capable_agent(
+        manager,
+        executor=executor,
+        pending_guidance={task_id: [guidance_item]},
+    )
+
+    # Simulate an active steering hold that is released by the arriving guidance before commit.
+    registry = attach_hold_registry_to_task_manager(agent)
+    registry.mark_turn_active(task_id)
+    now = datetime.now(timezone.utc)
+    registry.apply_hold(
+        task_id=task_id,
+        steer_id="steer_hold_f1_fresh",
+        issued_at=now,
+        explicit_deadline=now + timedelta(seconds=30),
+    )
+
+    async def _release_hold_soon() -> None:
+        await asyncio.sleep(0.02)
+        registry.clear_hold(task_id, steer_id="steer_hold_f1_fresh")
+
+    handover_text = (
+        "Found: worker reproduced the timeout in retry_worker.py.\n"
+        "Done: checked 5 retry cases.\n"
+        "Left: patch backoff cap."
+    )
+    model = _NinetyPercentWorkerModel(max_calls=5, post_warning_texts=[handover_text])
+    guardrails = RuntimeGuardrailsPlugin(max_tool_calls=5)
+    sdk = Agent(model=model, tools=[probe_step], hooks=[guardrails], callback_handler=None)
+    agent.strands_runtime.strands_agent = sdk
+    executor.read_settings = lambda: SimpleNamespace(
+        id="worker_1",
+        name="worker",
+        team_id="team_1",
+        named_agent_type="DevWorker",
+        model_provider="openai",
+        model_id="test-model",
+        stream=True,
+        reasoning_effort=None,
+        reasoning_summary=None,
+        litellm_api_mode=None,
+        litellm_api_base=None,
+        otel_enabled=False,
+        otel_enable_traces=False,
+        supports_image_input=False,
+        is_team_lead=False,
+        max_waits_per_task=5,
+        debug={},
+    )
+    executor.model = lambda: sdk
+    executor.tasks = replace(
+        executor.tasks,
+        read_runtime_resume_directive=lambda _tid: None,
+        read_partial_tool_call_limit=lambda _tid: None,
+    )
+    executor.effects = replace(
+        executor.effects,
+        ensure_fresh_strands_agent_for_new_turn=lambda **_kw: None,
+        reset_llm_conversation=lambda: None,
+        refresh_skills_plugins=lambda: None,
+        resolved_max_tool_calls_per_task=lambda: 5,
+        wait_for_steering_hold_before_commit=lambda tid, poll_stop=None: wait_for_steering_hold_before_commit(
+            agent, tid, poll_stop=poll_stop
+        ),
+        consume_pending_proactive_guidance_message=lambda tid: consume_pending_proactive_guidance_message(
+            agent, tid
+        ),
+        is_steering_hold_timed_out_locally=lambda _tid: False,
+        build_lead_steering_context=AsyncMock(return_value=None),
+        build_worker_intent_context=AsyncMock(return_value=None),
+        emit_activity_event=lambda **_kw: None,
+        resolve_telemetry_context=lambda **_kw: None,
+        raise_if_stop_requested=lambda _tid: None,
+    )
+    executor._take_optional_strands_snapshot = lambda: None
+    executor._terminal_reasoning_enabled = lambda: False
+    executor._terminal_reasoning_model_diagnostics = lambda: {}
+    executor._write_strands_prompt_input_debug_dump = lambda **_kw: None
+    executor._write_context_debug_post_turn = AsyncMock()
+
+    from custom_agents.sdk.strands.turn import _TurnState
+
+    turn = _TurnState(msg_content=info.task, msg_header=info.header, msg_meta=info.meta)
+    turn.active_task_id = task_id
+    turn.work_session = None
+    turn.turn_decision_model = StructuredAgentTurnDecision
+    turn.turn_decision_tool_name = StructuredAgentTurnDecision.__name__
+    turn.context_request = SimpleNamespace(incoming_content=info.task)
+    turn.prompt_content = info.task
+    turn.assembly = SimpleNamespace(prompt="Investigate flaky deployment.")
+    turn.full_prompt = "Investigate flaky deployment."
+    turn.tool_stop = ToolStop(agent_id="worker_1", task_id=task_id)
+
+    # Prepare invocation BEFORE the guidance arrives (mimicking guidance arriving mid-turn while held).
+    agent.turn_execution.pending_proactive_task_steering.clear()
+    await executor._prepare_invocation(turn)
+    agent.turn_execution.pending_proactive_task_steering[task_id] = [guidance_item]
+
+    release_task = asyncio.create_task(_release_hold_soon())
+    try:
+        try:
+            await executor._invoke_model(turn)
+            paused_result = await executor._complete_turn(turn)
+        except ToolCallLimitExceeded as limit_err:
+            paused_result = await executor.handle_tool_call_limit_exceeded(
+                msg_content=turn.msg_content,
+                msg_header=turn.msg_header,
+                msg_meta=turn.msg_meta,
+                active_task_id=task_id,
+                limit_error=limit_err,
+                strands_agent=sdk,
+                decision_tool_name=turn.turn_decision_tool_name,
+                handover_collector=turn.worker_handover_collector,
+                turn_work_already_recorded=turn.turn_work_recorded,
+                tool_stop=turn.tool_stop,
+            )
+    finally:
+        await release_task
+        registry.mark_turn_ended(task_id)
+
+    # Even if a second guidance races in after publish before apply_task_processing_result runs,
+    # apply_task_processing_result must NOT requeue an already-published PAUSED response.
+    agent.turn_execution.pending_proactive_task_steering[task_id] = [
+        TaskSteering(
+            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+            target_task_id=task_id,
+            guidance_text="Racing guidance after pause publish.",
+            status=TaskSteeringStatus.ACCEPTED,
+        )
+    ]
+
+    await agent.apply_task_processing_result(task_id, info, paused_result)
+
+    assert len(paused_calls) == 1
+    assert "Focus on payment retries first and skip billing UI." in paused_result.answer
+    assert "Unread guidance arrived after tool limit (not acted on):" in paused_result.answer
+    assert "Found: worker reproduced the timeout in retry_worker.py." in paused_result.answer
+    # Task was finalized (completed/archived), never reset to ACCEPTED or requeued.
+    assert manager.get_task_info(task_id) is None
+    assert task_id not in manager.task_state.task_queue
+    archived = [entry for entry in manager.list_archived_tasks() if entry.get("task_id") == task_id]
+    assert len(archived) == 1
+    assert archived[0].get("status") == ProgressState.COMPLETED.value
+
+
+@pytest.mark.asyncio
+async def test_resumed_worker_hitting_limit_with_unread_guidance_and_released_hold_sends_pause_once_and_never_requeues(
+    tmp_path,
+) -> None:
+    """F1 (resumed turn): resumed turn at limit settles hold + unread guidance before publish and never requeues."""
+
+    from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message
+    from custom_agents.worker_steering_hold import (
+        attach_hold_registry_to_task_manager,
+        wait_for_steering_hold_before_commit,
+    )
+    from custom_messages.enums import TaskSteeringStatus, TaskSteeringType
+
+    manager, info, executor, paused_calls = _make_worker_executor(tmp_path)
+    task_id = info.task.task_id
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, "2027-01-01T00:00:00Z")
+
+    model = _InterruptThenExceedLimitModel(write_handover_on_trip=True)
+    guardrails = RuntimeGuardrailsPlugin(max_tool_calls=2)
+    sdk = Agent(
+        model=model,
+        tools=[pause_then_work, probe_step],
+        hooks=[guardrails],
+        callback_handler=None,
+    )
+    limit_handler = ToolCallLimitCallbackHandler(
+        max_tool_calls=2,
+        raise_on_exceeded=False,
+        cancel_callback=sdk.cancel,
+    )
+    collector = WorkerHandoverCollector(tool_call_limit_handler=limit_handler)
+    composite_cb = CompositeCallbackHandler(collector, limit_handler)
+    invoke_kwargs = {
+        "invocation_state": {
+            RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY: {
+                "agent_id": "worker_1",
+                "task_id": task_id,
+                "is_delegated_worker": True,
+            },
+            WORKER_HANDOVER_COLLECTOR_KEY: collector,
+        }
+    }
+    sdk.callback_handler = composite_cb
+    paused_interrupt = await sdk.invoke_async("Start delegated work.", **invoke_kwargs)
+    assert paused_interrupt.stop_reason == "interrupt"
+
+    session = StrandsInterruptedTurnSession(
+        task_id=task_id,
+        strands=strands_parts(sdk),
+        invoke_kwargs=invoke_kwargs,
+        callback_handler=composite_cb,
+        full_prompt="Start delegated work.",
+        msg_content=info.task,
+        msg_header=info.header,
+        msg_meta=info.meta,
+        created_at="2027-01-01T00:00:00Z",
+        interrupts=[],
+    )
+    guidance_item = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id=task_id,
+        guidance_text="Also inspect the staging queue metrics.",
+        status=TaskSteeringStatus.ACCEPTED,
+    )
+    agent = _make_apply_capable_agent(
+        manager,
+        executor=executor,
+        sdk=sdk,
+        sessions={task_id: session},
+        pending_guidance={task_id: [guidance_item]},
+    )
+    executor.effects = replace(
+        executor.effects,
+        wait_for_steering_hold_before_commit=lambda tid, poll_stop=None: wait_for_steering_hold_before_commit(
+            agent, tid, poll_stop=poll_stop
+        ),
+        consume_pending_proactive_guidance_message=lambda tid: consume_pending_proactive_guidance_message(
+            agent, tid
+        ),
+        raise_if_stop_requested=lambda _tid: None,
+    )
+
+    # Start a steering hold that releases shortly after resume hits the limit.
+    registry = attach_hold_registry_to_task_manager(agent)
+    now = datetime.now(timezone.utc)
+    registry.apply_hold(
+        task_id=task_id,
+        steer_id="steer_hold_f1_resumed",
+        issued_at=now,
+        explicit_deadline=now + timedelta(seconds=30),
+    )
+
+    async def _release_hold_soon() -> None:
+        await asyncio.sleep(0.02)
+        registry.clear_hold(task_id, steer_id="steer_hold_f1_resumed")
+
+    steering = TaskSteering(
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        target_task_id=task_id,
+    )
+    response = [
+        {"interruptResponse": {"interruptId": paused_interrupt.interrupts[0].id, "response": "approved"}}
+    ]
+    release_task = asyncio.create_task(_release_hold_soon())
+    try:
+        paused_result = await _run_resumed_turn(
+            agent,
+            session,
+            steering,
+            info,
+            response,
+            ToolStop(agent_id="worker_1", task_id=task_id),
+        )
+    finally:
+        await release_task
+
+    assert len(paused_calls) == 1
+    assert isinstance(paused_result, Task)
+    assert "Also inspect the staging queue metrics." in paused_result.answer
+    assert "Unread guidance arrived after tool limit (not acted on):" in paused_result.answer
+    assert "Found: approval succeeded and service A fails on retry." in paused_result.answer
+    # Task was finalized (completed/archived), never reset to ACCEPTED or requeued.
+    assert manager.get_task_info(task_id) is None
+    assert task_id not in manager.task_state.task_queue
+    archived = [entry for entry in manager.list_archived_tasks() if entry.get("task_id") == task_id]
+    assert len(archived) == 1
+    assert archived[0].get("status") == ProgressState.COMPLETED.value
+    assert agent.turn_execution.pending_proactive_task_steering == {}
+
+
+def test_resumed_hard_stop_tool_limit_with_timeout_words_in_tool_input_is_not_relabelled_as_provider_timeout() -> None:
+    """F2: ToolCallLimitExceeded is never relabelled as ProviderTimeoutError even when tool inputs say 'timed out'."""
+
+    from custom_agents.task_steering_runtime import _as_provider_timeout
+    from ua_kernel.provider_errors import ProviderTimeoutError
+
+    limit_err = ToolCallLimitExceeded(
+        max_tool_calls=5,
+        observed_tool_calls=6,
+        tool_sequence=["shell"] * 6,
+        last_attempted_tool="shell",
+        recent_tool_uses=[
+            {
+                "sequence": 6,
+                "name": "shell",
+                "toolUseId": "tu_6",
+                "input_type": "dict",
+                "input_keys": ["command"],
+                "input_preview": '{"command": "grep \'timed out\' /var/log/app.log || echo \'status code: 504 gateway timeout\'"}',
+            }
+        ],
+    )
+    setattr(
+        limit_err,
+        "worker_handover",
+        "Found: 504 upstream gateway timeout in app.log.\nDone: checked nginx.\nLeft: inspect backend pool.",
+    )
+
+    classified = _as_provider_timeout(limit_err)
+    assert classified is limit_err
+    assert not isinstance(classified, ProviderTimeoutError)
+    failure_text = task_runtime_error_message(classified, task_id="child_f2")
+    assert "ToolCallLimitExceeded" in failure_text
+    assert "Found: 504 upstream gateway timeout in app.log." in failure_text
+    assert "Left: inspect backend pool." in failure_text
+
+
+@pytest.mark.asyncio
+async def test_budget_warnings_use_partial_result_and_objective_work_session_limits_not_static_agent_limit() -> None:
+    """F3: RuntimeGuardrailsPlugin reads the active per-turn ToolCallLimitCallbackHandler limit and count."""
+
+    from custom_agents.worker_limit_handover import TOOL_CALL_LIMIT_HANDLER_KEY
+
+    # 1. Partial-result turn: static agent limit is 10, but partial_tool_call_limit is 15 (1.5x).
+    #    Running 10 calls must NOT warn at 90% (10/15 = 67% < 75%); call 14 (14/15 = 93%) warns with max=15.
+    model_partial = _ParallelBatchModel([10, 4])
+    guardrails_partial = RuntimeGuardrailsPlugin(max_tool_calls=10)
+    sdk_partial = Agent(model=model_partial, tools=[probe_step], hooks=[guardrails_partial], callback_handler=None)
+    partial_limit_handler = ToolCallLimitCallbackHandler(
+        max_tool_calls=15,
+        raise_on_exceeded=False,
+        cancel_callback=sdk_partial.cancel,
+    )
+    partial_collector = WorkerHandoverCollector(tool_call_limit_handler=partial_limit_handler)
+    sdk_partial.callback_handler = CompositeCallbackHandler(partial_collector, partial_limit_handler)
+    await sdk_partial.invoke_async(
+        "Return partial result.",
+        invocation_state={
+            RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY: {
+                "agent_id": "worker_1",
+                "task_id": "child_partial_f3",
+                "is_delegated_worker": True,
+            },
+            TOOL_CALL_LIMIT_HANDLER_KEY: partial_limit_handler,
+            WORKER_HANDOVER_COLLECTOR_KEY: partial_collector,
+        },
+    )
+    assert len(model_partial.seen_budget_warnings) == 1
+    w_partial = model_partial.seen_budget_warnings[0]
+    assert w_partial["max_tool_calls"] == 15
+    assert w_partial["observed_tool_calls"] == 14
+    assert w_partial["warning_level"] == 90
+    assert w_partial.get("handover_requested") is True
+
+    # 2. Objective work session: static agent limit is 150, but session remaining_tool_calls is 5.
+    #    Running 5 calls (batch of 5) must warn at 95% with max=5, NOT stay silent waiting for 113!
+    model_obj = _ParallelBatchModel([5])
+    guardrails_obj = RuntimeGuardrailsPlugin(max_tool_calls=150)
+    sdk_obj = Agent(model=model_obj, tools=[probe_step], hooks=[guardrails_obj], callback_handler=None)
+    obj_limit_handler = ToolCallLimitCallbackHandler(
+        max_tool_calls=5,
+        raise_on_exceeded=False,
+        cancel_callback=None,
+    )
+    sdk_obj.callback_handler = obj_limit_handler
+    await sdk_obj.invoke_async(
+        "Objective work step.",
+        invocation_state={
+            RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY: {
+                "agent_id": "lead_1",
+                "task_id": "obj_step_f3",
+                "is_delegated_worker": False,
+            },
+            TOOL_CALL_LIMIT_HANDLER_KEY: obj_limit_handler,
+        },
+    )
+    assert len(model_obj.seen_budget_warnings) == 1
+    w_obj = model_obj.seen_budget_warnings[0]
+    assert w_obj["max_tool_calls"] == 5
+    assert w_obj["observed_tool_calls"] == 5
+    assert w_obj["warning_level"] == 95
+
+
+@pytest.mark.asyncio
+async def test_run_tool_script_inner_calls_count_as_one_outer_call_for_budget_warnings() -> None:
+    """F3: Inner run_tool_script calls do not trigger budget warnings; the script counts as 1 outer call."""
+
+    from strands.hooks import AfterToolCallEvent
+
+    from custom_agents._ports import TOOL_CALL_SCOPE_PORT
+    from custom_agents.worker_limit_handover import TOOL_CALL_LIMIT_HANDLER_KEY
+    from custom_tools import tool_script_context
+
+    guardrails = RuntimeGuardrailsPlugin(max_tool_calls=10)
+    limit_handler = ToolCallLimitCallbackHandler(max_tool_calls=10, raise_on_exceeded=False)
+    collector = WorkerHandoverCollector(tool_call_limit_handler=limit_handler)
+    # Model emitted 1 outer run_tool_script call.
+    limit_handler(current_tool_use={"toolUseId": "tu_script_1", "name": "run_tool_script", "input": {"script": "..."}})
+
+    invocation_state: dict[str, Any] = {
+        RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY: {
+            "agent_id": "worker_1",
+            "task_id": "child_script_f3",
+            "is_delegated_worker": True,
+        },
+        TOOL_CALL_LIMIT_HANDLER_KEY: limit_handler,
+        WORKER_HANDOVER_COLLECTOR_KEY: collector,
+    }
+
+    was_bound = TOOL_CALL_SCOPE_PORT.is_bound()
+    if not was_bound:
+        TOOL_CALL_SCOPE_PORT.bind(tool_script_context)
+    try:
+        # 15 inner tool calls inside run_tool_script must produce ZERO warnings and never arm handover.
+        with tool_script_context.tool_script_call({"toolUseId": "tu_script_1", "name": "run_tool_script"}):
+            for idx in range(1, 16):
+                inner_event = AfterToolCallEvent(
+                    agent=SimpleNamespace(),
+                    selected_tool=None,
+                    tool_use={"toolUseId": f"inner_{idx}", "name": "probe_step", "input": {"step": idx}},
+                    invocation_state=invocation_state,
+                    result={"toolUseId": f"inner_{idx}", "status": "success", "content": [{"text": "ok"}]},
+                )
+                guardrails.after_tool_call(inner_event)
+                assert len(inner_event.result["content"]) == 1
+
+        # Outer run_tool_script finishes: observed == 1 / 10 (10%) -> still zero warnings!
+        outer_event = AfterToolCallEvent(
+            agent=SimpleNamespace(),
+            selected_tool=None,
+            tool_use={"toolUseId": "tu_script_1", "name": "run_tool_script", "input": {"script": "..."}},
+            invocation_state=invocation_state,
+            result={"toolUseId": "tu_script_1", "status": "success", "content": [{"text": "done"}]},
+        )
+        guardrails.after_tool_call(outer_event)
+        assert len(outer_event.result["content"]) == 1
+        assert invocation_state["request_state"][RuntimeGuardrailsPlugin._TOOL_CALL_COUNT_KEY] == 1
+        assert collector.handover_requested is False
+    finally:
+        if not was_bound:
+            TOOL_CALL_SCOPE_PORT.reset()
+
+
+@pytest.mark.asyncio
+async def test_changes_first_skipped_calls_count_once_and_trigger_90_percent_handover_warning() -> None:
+    """F13: Skipped calls in ChangesFirstToolExecutor count once against the single budget source and trigger 90% handover."""
+
+    from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
+    from custom_agents.worker_limit_handover import TOOL_CALL_LIMIT_HANDLER_KEY
+    from custom_messages.enums import ChangeRecordKind
+
+    @tool
+    def write_record(name: str) -> dict[str, Any]:
+        """Record-changing tool that fails so later calls in the same step are skipped."""
+        return {"status": "error", "content": [{"text": f"failed to write {name}"}]}
+
+    class _ChangesFirstBatchModel(_BaseScriptedModel):
+        def __init__(self) -> None:
+            self.step = 0
+            self.seen_warnings: list[dict[str, Any]] = []
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            for msg in reversed(messages or []):
+                if not isinstance(msg, dict) or msg.get("role") != "user":
+                    continue
+                for block in msg.get("content") or []:
+                    tr = block.get("toolResult") if isinstance(block, dict) else None
+                    if not isinstance(tr, dict):
+                        continue
+                    for item in tr.get("content") or []:
+                        text = item.get("text") if isinstance(item, dict) else None
+                        if isinstance(text, str) and "tool_call_budget_pressure" in text:
+                            self.seen_warnings.append(json.loads(text))
+                break
+
+            self.step += 1
+            yield {"messageStart": {"role": "assistant"}}
+            if self.step == 1:
+                # 1 failing record change + 5 skipped reads = 6 calls total (max=10).
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "c1", "name": "write_record"}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"name": "a"}'}}}}
+                yield {"contentBlockStop": {}}
+                for idx in range(2, 7):
+                    yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"r{idx}", "name": "probe_step"}}}}
+                    yield {"contentBlockDelta": {"delta": {"toolUse": {"input": f'{{"step": {idx}}}'}}}}
+                    yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+            if self.step == 2:
+                # 1 failing record change + 2 skipped reads = 3 more calls -> 9 / 10 (90%!).
+                yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": "c7", "name": "write_record"}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"name": "b"}'}}}}
+                yield {"contentBlockStop": {}}
+                for idx in (8, 9):
+                    yield {"contentBlockStart": {"start": {"toolUse": {"toolUseId": f"r{idx}", "name": "probe_step"}}}}
+                    yield {"contentBlockDelta": {"delta": {"toolUse": {"input": f'{{"step": {idx}}}'}}}}
+                    yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+
+            yield {"contentBlockStart": {"start": {}}}
+            yield {"contentBlockDelta": {"delta": {"text": "Finished."}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    model = _ChangesFirstBatchModel()
+    guardrails = RuntimeGuardrailsPlugin(max_tool_calls=10)
+    executor = ChangesFirstToolExecutor(
+        lambda fn, _args: ChangeRecordKind.FILE if fn == "write_record" else None
+    )
+    sdk = Agent(
+        model=model,
+        tools=[write_record, probe_step],
+        hooks=[guardrails],
+        tool_executor=executor,
+        callback_handler=None,
+    )
+    limit_handler = ToolCallLimitCallbackHandler(
+        max_tool_calls=10,
+        raise_on_exceeded=False,
+        cancel_callback=sdk.cancel,
+    )
+    collector = WorkerHandoverCollector(tool_call_limit_handler=limit_handler)
+    sdk.callback_handler = CompositeCallbackHandler(collector, limit_handler)
+
+    await sdk.invoke_async(
+        "Run change batches.",
+        invocation_state={
+            RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY: {
+                "agent_id": "worker_1",
+                "task_id": "child_cf_f13",
+                "is_delegated_worker": True,
+            },
+            TOOL_CALL_LIMIT_HANDLER_KEY: limit_handler,
+            WORKER_HANDOVER_COLLECTOR_KEY: collector,
+        },
+    )
+
+    assert len(limit_handler.tool_sequence) == 9
+    assert len(model.seen_warnings) == 1
+    assert model.seen_warnings[0]["observed_tool_calls"] == 9
+    assert model.seen_warnings[0]["max_tool_calls"] == 10
+    assert model.seen_warnings[0]["warning_level"] == 90
+    assert model.seen_warnings[0].get("handover_requested") is True
+    assert collector.handover_requested is True
+
+
+@pytest.mark.asyncio
+async def test_turn_work_notes_redacts_sensitive_content_straddling_160_char_cut_with_team_rules(
+    tmp_path,
+) -> None:
+    """F4: Secrets straddling char 160 in tool input and shell output are redacted BEFORE slicing in saved notes."""
+
+    from custom_agents.telemetry_capture import TelemetryCaptureSettings
+    from custom_agents.turn_work_notes import tool_calls_from_messages
+
+    manager, info, executor, _paused_calls = _make_worker_executor(tmp_path)
+    team_rules = SensitiveContentRules.from_patterns([("team_vault_id", r"VAULT-SECRET-\d{8}")])
+    executor.effects = replace(
+        executor.effects,
+        telemetry_capture_settings=TelemetryCaptureSettings(rules=team_rules),
+    )
+
+    # Construct values that straddle character 160 in both tool input and shell output
+    # (note the space before each token so word-boundary patterns match the full value).
+    aws_key = "AKIAIOSFODNN7EXAMPLE"
+    ssn = "123-45-6789"
+    team_secret = "VAULT-SECRET-87654321"
+    input_pad = "a" * 135
+    output_pad = "b" * 145
+    messages = [
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "toolUse": {
+                        "toolUseId": "tu_aws",
+                        "name": "shell",
+                        "input": {"command": f"echo {input_pad} {aws_key}"},
+                    }
+                },
+                {
+                    "toolUse": {
+                        "toolUseId": "tu_team",
+                        "name": "shell",
+                        "input": {"command": f"echo {input_pad} {team_secret}"},
+                    }
+                },
+                {
+                    "toolUse": {
+                        "toolUseId": "tu_ssn",
+                        "name": "shell",
+                        "input": {"command": "cat /tmp/out"},
+                    }
+                },
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "toolResult": {
+                        "toolUseId": "tu_aws",
+                        "status": "success",
+                        "content": [{"text": f"Exit Code: 0\nOutput:\n{output_pad} {team_secret}\nError:\n"}],
+                    }
+                },
+                {
+                    "toolResult": {
+                        "toolUseId": "tu_team",
+                        "status": "success",
+                        "content": [{"text": f"Exit Code: 0\nOutput:\n{output_pad} {aws_key}\nError:\n"}],
+                    }
+                },
+                {
+                    "toolResult": {
+                        "toolUseId": "tu_ssn",
+                        "status": "success",
+                        "content": [{"text": f"Exit Code: 0\nOutput:\n{output_pad} {ssn}\nError:\n"}],
+                    }
+                },
+            ],
+        },
+    ]
+
+    fake_strands = SimpleNamespace(messages=messages)
+    saved = await executor._record_turn_work_for_task(
+        msg_content=info.task,
+        active_task_id=info.task.task_id,
+        decision=None,
+        decision_tool_name="",
+        ended_by=ENDED_BY_TOOL_LIMIT,
+        strands_agent=fake_strands,
+    )
+    assert saved is True
+
+    # Check both the saved turn_work_notes entry AND the resolved worker handover.
+    task_after = manager.get_task(info.task.task_id)
+    assert task_after is not None
+    raw_history = json.dumps([entry.model_dump(mode="json") for entry in task_after.execution_history])
+    for leaked in ("AKIA", "IOSFODNN7", "123-45", "6789", "VAULT-SECRET", "87654321"):
+        assert leaked not in raw_history
+
+    handover = resolve_worker_limit_handover(
+        collector=None,
+        task=task_after,
+        messages=messages,
+        rules=team_rules,
+    )
+    for leaked in ("AKIA", "IOSFODNN7", "123-45", "6789", "VAULT-SECRET", "87654321"):
+        assert leaked not in handover
+
+    # Direct tool_calls_from_messages also applies SensitiveContentRules before slicing.
+    direct_calls = tool_calls_from_messages(messages, rules=team_rules)
+    direct_dump = json.dumps(direct_calls)
+    for leaked in ("AKIA", "IOSFODNN7", "123-45", "6789", "VAULT-SECRET", "87654321"):
+        assert leaked not in direct_dump
+
+
+def test_fallback_summary_over_40_calls_shows_last_calls_and_trims_oldest_first(tmp_path) -> None:
+    """F5: When a turn exceeds 40 calls, fallback summary shows the actual last calls (not 33-40) and trims oldest first."""
+
+    manager = _manager(tmp_path)
+    task = Task(
+        task_id="child_over_40",
+        parent_task_id="lead_root",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Audit 55 modules.",
+    )
+    manager.add_task(task, MessageHeader(from_agent_id="lead_1"), MessageMeta(), owner_person_id=None)
+
+    messages = []
+    for idx in range(1, 56):
+        tid = f"tu_{idx}"
+        messages.append(
+            {
+                "role": "assistant",
+                "content": [
+                    {"toolUse": {"toolUseId": tid, "name": "probe_step", "input": {"step": f"module_{idx:03d}"}}}
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "user",
+                "content": [
+                    {"toolResult": {"toolUseId": tid, "status": "success", "content": [{"text": f"ok_{idx}"}]}}
+                ],
+            }
+        )
+
+    # Save turn_work_notes (which caps tool_calls at MAX_TOOL_CALLS_PER_NOTE=40 with tool_calls_not_shown=15).
+    from custom_agents.turn_work_notes import tool_calls_from_messages
+
+    all_calls = tool_calls_from_messages(messages)
+    assert len(all_calls) == 55
+    details = note_details(tool_calls=all_calls, sent=[], started_wait=False, ended_by=ENDED_BY_TOOL_LIMIT)
+    assert len(details["tool_calls"]) == 40
+    assert details["tool_calls_not_shown"] == 15
+    manager.record_turn_work("child_over_40", details)
+
+    handover = resolve_worker_limit_handover(
+        collector=None,
+        task=manager.get_task("child_over_40"),
+        messages=messages,
+        max_chars=1400,
+    )
+    assert "module_055" in handover
+    assert "module_048" in handover
+    assert "module_040" not in handover
+    assert "module_033" not in handover
+
+    # Tight budget trims oldest first so the very last call (module_055) always survives.
+    tight = resolve_worker_limit_handover(
+        collector=None,
+        task=manager.get_task("child_over_40"),
+        messages=messages,
+        max_chars=320,
+    )
+    assert len(tight) <= 320
+    assert "module_055" in tight
+    assert "module_048" not in tight
+
+
+def test_one_line_handover_formats_and_last_labelled_handover_survive_later_narration() -> None:
+    """F6: One-line handovers (/, comma, space) and multi-line handovers are recognised, and the last labelled handover wins."""
+
+    from custom_agents.worker_limit_handover import WORKER_HANDOVER_INSTRUCTION, extract_structured_handover
+
+    assert "each on its own line" in WORKER_HANDOVER_INSTRUCTION
+
+    for one_line in (
+        "Found: leak in pool.py / Done: added repro / Left: patch close()",
+        "Found: leak in pool.py/Done: added repro/Left: patch close()",
+        "Found: leak in pool.py, Done: added repro, Left: patch close()",
+        "Found: leak in pool.py Done: added repro Left: patch close()",
+    ):
+        assert is_structured_handover(one_line), f"Expected structured handover: {one_line}"
+        extracted = extract_structured_handover(f"Quick update before next tool. {one_line}")
+        assert extracted is not None
+        assert extracted.startswith("Found: leak in pool.py")
+
+    # Worker writes a one-line handover, then ordinary narration on a later call: handover must survive!
+    collector = WorkerHandoverCollector()
+    collector.mark_handover_requested()
+    collector(
+        message={
+            "role": "assistant",
+            "content": [{"text": "Found: bug in parser / Done: verified fix / Left: run tests"}],
+        }
+    )
+    collector(
+        message={
+            "role": "assistant",
+            "content": [{"text": "Running one last grep to be sure."}],
+        }
+    )
+    handover, stray = collector.snapshot()
+    assert handover == "Found: bug in parser / Done: verified fix / Left: run tests"
+    assert stray == "Running one last grep to be sure."
+
+    # Multiple labelled handovers in one message: keep the LAST labelled handover.
+    multi = (
+        "Found: first clue\nDone: first check\nLeft: check more\n\n"
+        "Updated handover:\nFound: root cause in auth.py\nDone: wrote regression test\nLeft: verify lint"
+    )
+    extracted_last = extract_structured_handover(multi)
+    assert extracted_last is not None
+    assert extracted_last.startswith("Found: root cause in auth.py")
+    assert "first clue" not in extracted_last
+
+
+@pytest.mark.asyncio
+async def test_terminal_failure_wire_path_preserves_full_budget_handover_and_left_section(
+    tmp_path, monkeypatch
+) -> None:
+    """F7: fail_task_after_turn_error -> run_fail_task -> send_task_error_response -> build_task_result_body keeps full handover including Left."""
+
+    from custom_agents import protocol1_work
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.turn_failure_runtime import fail_task_after_turn_error
+
+    manager = _manager(tmp_path)
+    worker_task = Task(
+        task_id="child_wire_f7",
+        parent_task_id="lead_root_f7",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Run full migration audit.",
+        errors=["Earlier transient warning before final tool-call limit."],
+    )
+    manager.add_task(
+        worker_task,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+        MessageMeta(conversation_id="conv_f7"),
+        owner_person_id=None,
+    )
+    info = manager.get_task_info("child_wire_f7")
+    assert info is not None
+    manager.update_main_task_state("child_wire_f7", ProgressState.IN_PROGRESS, "2027-01-01T00:00:00Z")
+
+    # Build a full-budget handover (~1800 chars total with error prefix) ending in a clear Left marker.
+    left_marker = "Left: verify final migration checksum [END_MARKER_F7]"
+    found_body = "Found: " + ("detail " * 220)
+    full_handover = f"{found_body}\nDone: audited schemas.\n{left_marker}"
+    limit_err = ToolCallLimitExceeded(
+        max_tool_calls=5,
+        observed_tool_calls=6,
+        tool_sequence=["shell"] * 6,
+        last_attempted_tool="shell",
+    )
+    setattr(limit_err, "worker_handover", full_handover)
+
+    sent_envelopes: list[Any] = []
+
+    async def fake_send_outbound(_agent, *, message, routing_key, custody_token=None):
+        sent_envelopes.append((message, routing_key, custody_token))
+
+    monkeypatch.setattr(protocol1_work, "send_agent_outbound", fake_send_outbound)
+    monkeypatch.setattr(
+        "custom_agents.strands_agent.send_rejection_claim",
+        AsyncMock(),
+    )
+
+    worker_agent = SimpleNamespace(
+        id="worker_1",
+        name="worker",
+        team_id="team_1",
+        named_agent_type="DevWorker",
+        task_manager=manager,
+        logger=logging.getLogger("test.f7"),
+        named_agent_type_queue_map={"TeamLead": "team_1_TeamLead"},
+        stores=SimpleNamespace(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={"TeamLead": "lead_1"}),
+        notify_context_after_turn=AsyncMock(),
+    )
+
+    async def _send_error(task_request, msg_header, msg_meta, error_message, *, custody_token=None):
+        await UniversalAgent.send_task_error_response(
+            worker_agent,
+            task_request,
+            msg_header,
+            msg_meta,
+            error_message,
+            custody_token=custody_token,
+        )
+
+    worker_agent.send_task_error_response = _send_error
+
+    await fail_task_after_turn_error(worker_agent, "child_wire_f7", info, limit_err)
+
+    assert len(sent_envelopes) == 1
+    sent_task = sent_envelopes[0][0].msg_content
+    assert isinstance(sent_task, Task)
+
+    # Wire serialization (Protocol 1 task.result body) must preserve the ENTIRE handover including Left!
+    wire_body = protocol1_work.build_task_result_body(
+        task=sent_task,
+        delivery_ref="del_f7",
+        conversation_id="conv_f7",
+        require_delivery_ref=False,
+    )
+    assert wire_body["outcome"]["state"] == "failed"
+    wire_message = wire_body["outcome"]["failure"]["message"]
+    assert len(wire_message) <= WORKER_PAUSED_DETAIL_MAX_CHARS
+    assert "Found: detail" in wire_message
+    assert "Done: audited schemas." in wire_message
+    assert left_marker in wire_message
+    # Must NOT have a duplicate timestamped copy prepended in front of the handover!
+    assert not wire_message.startswith("2027-")
+    assert not wire_message.startswith("Earlier transient warning")
+
 
 

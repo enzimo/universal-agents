@@ -32,12 +32,6 @@ STRUCTURED_OUTPUT_TOOL_NAMES = {
 
 WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT = "structured_output_repair_hint"
 WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE = "tool_call_budget_pressure"
-UA_WARNING_STAGES: frozenset[str] = frozenset(
-    {
-        WARNING_STAGE_STRUCTURED_OUTPUT_REPAIR_HINT,
-        WARNING_STAGE_TOOL_CALL_BUDGET_PRESSURE,
-    }
-)
 
 MODEL_ACTION_PAYLOAD_FIELD_BY_TYPE = {
     "delegate_task": "task",
@@ -339,33 +333,48 @@ class RuntimeGuardrailsPlugin:
             }
 
     def _handle_tool_call_budget(self, event: AfterToolCallEvent) -> None:
-        max_tool_calls = self._resolved_limit(self.max_tool_calls)
-        if max_tool_calls is None:
-            return
-        request_state = event.invocation_state.setdefault("request_state", {})
-        tool_key = self._tool_key(event)
-        seen_keys = request_state.setdefault(self._TOOL_CALL_KEYS_KEY, [])
-        if tool_key in seen_keys:
-            return
-        seen_keys.append(tool_key)
-        observed = int(request_state.get(self._TOOL_CALL_COUNT_KEY) or 0) + 1
         from custom_agents.worker_limit_handover import (
             apply_worker_handover_to_budget_warning,
-            resolve_budget_observed_count,
+            in_tool_script_scope,
+            resolve_turn_tool_call_limit_handler,
         )
 
-        observed = resolve_budget_observed_count(
-            observed,
-            event.invocation_state,
-            tool_key=tool_key,
+        if in_tool_script_scope():
+            return
+        limit_handler, has_turn_limit_override = resolve_turn_tool_call_limit_handler(
+            event.invocation_state
         )
+        if has_turn_limit_override and limit_handler is None:
+            return
+        request_state = event.invocation_state.setdefault("request_state", {})
+        if limit_handler is not None:
+            max_tool_calls = self._resolved_limit(limit_handler.max_tool_calls)
+            if max_tool_calls is None:
+                return
+            observed = len(limit_handler.tool_sequence)
+            emitted_level = max(
+                int(request_state.get(self._TOOL_CALL_WARNING_LEVEL_KEY) or 0),
+                int(limit_handler.last_budget_warning_level),
+            )
+        else:
+            max_tool_calls = self._resolved_limit(self.max_tool_calls)
+            if max_tool_calls is None:
+                return
+            tool_key = self._tool_key(event)
+            seen_keys = request_state.setdefault(self._TOOL_CALL_KEYS_KEY, [])
+            if tool_key in seen_keys:
+                return
+            seen_keys.append(tool_key)
+            observed = int(request_state.get(self._TOOL_CALL_COUNT_KEY) or 0) + 1
+            emitted_level = int(request_state.get(self._TOOL_CALL_WARNING_LEVEL_KEY) or 0)
         request_state[self._TOOL_CALL_COUNT_KEY] = observed
         ratio = observed / max_tool_calls
         level = _budget_pressure_level(ratio)
-        emitted_level = int(request_state.get(self._TOOL_CALL_WARNING_LEVEL_KEY) or 0)
         if level is None or level <= emitted_level:
             return
         request_state[self._TOOL_CALL_WARNING_LEVEL_KEY] = level
+        if limit_handler is not None:
+            limit_handler.last_budget_warning_level = level
         percent = round(ratio * 100)
         warning = {
             "status": "warning",
