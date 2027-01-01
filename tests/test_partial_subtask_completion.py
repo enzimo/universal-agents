@@ -35,6 +35,7 @@ import custom_agents.runtime_recovery as runtime_recovery_module
 from custom_agents.runtime_recovery import _transition_recovered_tasks
 from custom_agents.scheduled_runtime import _active_task_for_scheduled_job
 from custom_agents.stuck_tasks import OwnerWork, StuckTasks
+import custom_agents.subtask_watchdog_runtime as subtask_watchdog_runtime_module
 from custom_agents.subtask_watchdog_runtime import (
     _recover_stalled_subtasks,
     fail_subtask_and_reconcile_parent,
@@ -875,7 +876,10 @@ async def test_runtime_helpers_exclude_finished_completed_or_partial_subtasks(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", [ProgressState.COMPLETED, ProgressState.PARTIAL])
 async def test_watchdog_overdue_query_loop_skips_finished_completed_or_partial_subtask(
-    tmp_path: Path, state: ProgressState
+    tmp_path: Path,
+    state: ProgressState,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The watchdog's overdue TaskQuery loop skips finished COMPLETED/PARTIAL subtasks instead of failing them."""
 
@@ -929,11 +933,28 @@ async def test_watchdog_overdue_query_loop_skips_finished_completed_or_partial_s
     lead.send_task_error_response = _noop_async
     lead.is_team_lead = False
 
-    await _recover_stalled_subtasks(lead)
+    real_run_fail_task = subtask_watchdog_runtime_module.run_fail_task
+    fail_task_calls: list[tuple[str, str]] = []
+
+    async def _record_run_fail_task(
+        agent: Any, task_id: str, error_message: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        fail_task_calls.append((task_id, error_message))
+        return await real_run_fail_task(agent, task_id, error_message, *args, **kwargs)
+
+    monkeypatch.setattr(subtask_watchdog_runtime_module, "run_fail_task", _record_run_fail_task)
+
+    with caplog.at_level(logging.WARNING, logger=lead.logger.name):
+        await _recover_stalled_subtasks(lead)
 
     after = tm.get_task_info(subtask_id)
     assert after is not None
     assert after.state == state
+    assert fail_task_calls == []
+    assert not any(
+        "tq_overdue_1" in rec.message and "timed out" in rec.message
+        for rec in caplog.records
+    )
 
 
 @pytest.mark.parametrize("state", [ProgressState.COMPLETED, ProgressState.PARTIAL])

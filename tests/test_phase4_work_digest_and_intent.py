@@ -606,7 +606,19 @@ async def test_label_intent_resolution_tool_boundaries_and_idempotent_outbox_all
         async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
             return fn(*args, **kwargs)
 
-    fake_tm = SimpleNamespace(runtime_state_store=store, operations_runtime=_SyncOps(), get_task_info=lambda tid: SimpleNamespace(owner_person_id="person-a") if tid in {"root-1", "root-2", "child-sub-1"} else None, get_parent_task_id=lambda tid: "root-1" if tid == "child-sub-1" else None, is_terminal_state=lambda st: st == ProgressState.CANCELLED, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root-1" if tid == "child-sub-1" else tid))
+    fake_tm = SimpleNamespace(
+        runtime_state_store=store,
+        operations_runtime=_SyncOps(),
+        task_state=SimpleNamespace(subtask_to_parent_map={"child-sub-1": "root-1"}),
+        get_task_info=lambda tid: SimpleNamespace(owner_person_id="person-a")
+        if tid in {"root-1", "root-2", "child-sub-1"}
+        else None,
+        get_parent_task_id=lambda tid: "root-1" if tid == "child-sub-1" else None,
+        is_terminal_state=lambda st: st == ProgressState.CANCELLED,
+        runtime_operations_coordinator=SimpleNamespace(
+            resolve_root_task_id=lambda tid: "root-1" if tid == "child-sub-1" else tid
+        ),
+    )
     fake_agent = SimpleNamespace(
         id="lead-1",
         name="TeamLead",
@@ -969,9 +981,21 @@ async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancell
         async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
             return fn(*args, **kwargs)
 
-    fake_tm = SimpleNamespace(runtime_state_store=store, operations_runtime=_SyncOps(), get_parent_task_id=lambda tid: "root-c31" if tid == "child-can-2" else None, get_task_info=lambda tid: SimpleNamespace(state=ProgressState.IN_PROGRESS, owner_person_id="person-a")
+    fake_tm = SimpleNamespace(
+        runtime_state_store=store,
+        operations_runtime=_SyncOps(),
+        task_state=SimpleNamespace(subtask_to_parent_map={"child-can-2": "root-c31"}),
+        get_parent_task_id=lambda tid: "root-c31" if tid == "child-can-2" else None,
+        get_task_info=lambda tid: SimpleNamespace(state=ProgressState.IN_PROGRESS, owner_person_id="person-a")
         if tid == "child-can-2"
-        else None, is_terminal_state=lambda st: st == ProgressState.CANCELLED, record_execution_graph_cancelled=lambda **_k: None, bubble_subtask_result=lambda *_a, **_k: None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root-c31", try_transition_task_state=lambda *_a, **_k: True))
+        else None,
+        is_terminal_state=lambda st: st == ProgressState.CANCELLED,
+        record_execution_graph_cancelled=lambda **_k: None,
+        bubble_subtask_result=lambda *_a, **_k: None,
+        runtime_operations_coordinator=SimpleNamespace(
+            resolve_root_task_id=lambda tid: "root-c31", try_transition_task_state=lambda *_a, **_k: True
+        ),
+    )
     fake_agent = SimpleNamespace(
         id="lead-1",
         team_id="team-1",
