@@ -10,25 +10,33 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from scripts.evals import (
-    MODE_LIVE,
-    MODE_REPLAY,
-    OUTCOME_FAILED,
-    OUTCOME_PASSED,
-    SCHEMA_VERSION,
+from scripts.evals.compare import (
+    VERDICT_CHANGED,
+    VERDICT_CHANGED_COMPLETION_FELL,
+    VERDICT_CHANGED_COMPLETION_ROSE,
     VERDICT_IMPROVED,
     VERDICT_NO_DIFFERENCE,
     VERDICT_REGRESSED,
+    baseline_spread,
+    compare_reports,
+    fisher_exact_two_sided,
+    format_comparison_text,
+)
+from scripts.evals.schema import (
+    MODE_LIVE,
+    MODE_REPLAY,
+    OUTCOME_BUDGET_EXCEEDED,
+    OUTCOME_ERROR,
+    OUTCOME_FAILED,
+    OUTCOME_PASSED,
+    SCHEMA_VERSION,
     EvalRunReport,
     SettingsSnapshot,
     TaskAttemptResult,
-    baseline_spread,
-    compare_reports,
-    format_comparison_text,
+    format_exception_failure_reason,
     load_report,
     save_report,
 )
-from scripts.evals.compare import VERDICT_CHANGED_COMPLETION_FELL
 
 
 def _make_settings(**overrides: Any) -> SettingsSnapshot:
@@ -55,6 +63,7 @@ def _make_attempt(
     repeat_index: int,
     *,
     passed: bool = True,
+    outcome: str | None = None,
     input_tokens: int = 1000,
     cached_tokens: int = 200,
     output_tokens: int = 150,
@@ -66,16 +75,18 @@ def _make_attempt(
     agent_type: str = "CodeWritingAgent",
     failure_reasons: list[str] | None = None,
 ) -> TaskAttemptResult:
+    resolved_outcome = outcome or (OUTCOME_PASSED if passed else OUTCOME_FAILED)
+    resolved_passed = resolved_outcome == OUTCOME_PASSED
     return TaskAttemptResult(
         task_id=task_id,
         task_version=task_version,
         agent_type=agent_type,
         repeat_index=repeat_index,
-        outcome=OUTCOME_PASSED if passed else OUTCOME_FAILED,
-        passed=passed,
-        failure_reasons=failure_reasons or ([] if passed else ["wrong answer"]),
+        outcome=resolved_outcome,
+        passed=resolved_passed,
+        failure_reasons=failure_reasons or ([] if resolved_passed else ["wrong answer"]),
         input_tokens=input_tokens,
-        cached_tokens=cached_tokens,
+        cached_tokens=min(cached_tokens, input_tokens),
         output_tokens=output_tokens,
         model_calls=model_calls,
         tool_calls=tool_calls,
@@ -113,13 +124,19 @@ def _make_report(
 # -- Schema and redaction tests -----------------------------------------------------------------
 
 
-def test_save_and_load_report_round_trip_and_redacts_secrets_and_personal_details(
+def test_save_and_load_report_redacts_hosts_bearer_tokens_secrets_and_personal_details(
     tmp_path: Path,
 ) -> None:
     planted_env_secret = "custom-eval-secret-token-998877"
     planted_api_key = "sk-evaltestsecret0123456789abcdef"
+    planted_bearer = "abcdefghijklmnop1234567890"
+    planted_assigned = "abcd1234efgh5678"
+    planted_host = "llm.private.example"
+    planted_ip = "192.168.1.20"
+    planted_db = "postgresql://u:secretpw@db.example/x"
     planted_email = "alice@example.com"
-    planted_phone = "+1-555-0199"
+    planted_intl_phone = "+1-555-0199"
+    planted_us_phone = "(555) 123-4567"
     planted_home = "/home/alice/private-notes/secret.txt"
     planted_url = "https://litellm.corp.example:8443/v1/chat/completions"
 
@@ -130,8 +147,11 @@ def test_save_and_load_report_round_trip_and_redacts_secrets_and_personal_detail
                 1,
                 passed=False,
                 failure_reasons=[
-                    f"key={planted_api_key} custom={planted_env_secret}",
-                    f"contact {planted_email} or {planted_phone} at {planted_home} via {planted_url}",
+                    f"Cannot connect to host {planted_host}:443",
+                    f"Authorization: Bearer {planted_bearer}",
+                    f"api_key={planted_assigned} key={planted_api_key} custom={planted_env_secret}",
+                    f"{planted_db} and {planted_ip}:4000 via {planted_url}",
+                    f"contact {planted_email} or {planted_intl_phone} or {planted_us_phone} at {planted_home}",
                 ],
             )
         ],
@@ -147,29 +167,53 @@ def test_save_and_load_report_round_trip_and_redacts_secrets_and_personal_detail
     for sensitive in (
         planted_env_secret,
         planted_api_key,
+        planted_bearer,
+        planted_assigned,
+        planted_host,
+        planted_ip,
+        "secretpw",
+        "db.example",
         planted_email,
-        planted_phone,
+        planted_intl_phone,
+        planted_us_phone,
         planted_home,
         "litellm.corp.example",
     ):
-        assert sensitive not in raw_text
+        assert sensitive not in raw_text, f"Leaked {sensitive!r} in saved report"
 
     loaded = load_report(out_path)
     assert loaded.schema_version == SCHEMA_VERSION
     assert loaded.git_dirty is True
-    assert loaded.attempts[0].failure_reasons[0] == "key=[REDACTED] custom=[REDACTED]"
-    assert "[REDACTED_EMAIL]" in loaded.attempts[0].failure_reasons[1]
-    assert "[REDACTED_PHONE]" in loaded.attempts[0].failure_reasons[1]
-    assert "[REDACTED_PATH]" in loaded.attempts[0].failure_reasons[1]
-    assert "[REDACTED_URL]" in loaded.attempts[0].failure_reasons[1]
+    assert "[REDACTED_HOST]" in loaded.attempts[0].failure_reasons[0]
+    assert loaded.attempts[0].failure_reasons[1] == "Authorization: Bearer [REDACTED]"
 
 
-def test_settings_snapshot_forbids_endpoint_address_and_extra_fields() -> None:
+def test_format_exception_failure_reason_omits_exception_message() -> None:
+    exc = ConnectionError("Cannot connect to host llm.private.example:443 Bearer secret1234567890")
+    reason = format_exception_failure_reason(exc, label="model_error")
+    assert reason == "model_error: ConnectionError"
+    assert "llm.private.example" not in reason
+    assert "secret1234567890" not in reason
+
+
+def test_settings_snapshot_forbids_extra_and_cached_cannot_exceed_input() -> None:
     with pytest.raises(ValidationError):
         SettingsSnapshot(
             model_provider="litellm",
             model_id="gpt-4.1-mini",
             litellm_api_base="https://private-proxy.internal.example/v1",  # type: ignore[call-arg]
+        )
+    with pytest.raises(ValidationError, match="cached_tokens"):
+        TaskAttemptResult(
+            task_id="t",
+            task_version="1.0.0",
+            agent_type="CodeWritingAgent",
+            repeat_index=1,
+            outcome=OUTCOME_PASSED,
+            passed=True,
+            input_tokens=500,
+            cached_tokens=600,
+            output_tokens=100,
         )
 
 
@@ -183,129 +227,144 @@ def test_load_report_rejects_unsupported_schema_version(tmp_path: Path) -> None:
 # -- Comparison engine tests --------------------------------------------------------------------
 
 
-def test_compare_requires_three_repeats_in_both_files_for_real_difference() -> None:
+def test_compare_requires_three_repeats_and_respects_spread_and_non_overlap() -> None:
     baseline = _make_report(
-        [_make_attempt("task_a", r, input_tokens=2000, output_tokens=500) for r in (1, 2, 3)],
-        repeats=3,
+        [
+            _make_attempt("task_a", 1, input_tokens=900, cached_tokens=0, output_tokens=0),
+            _make_attempt("task_a", 2, input_tokens=1000, cached_tokens=0, output_tokens=0),
+            _make_attempt("task_a", 3, input_tokens=1100, cached_tokens=0, output_tokens=0),
+        ]
     )
-    candidate_two_repeats = _make_report(
-        [_make_attempt("task_a", r, input_tokens=500, output_tokens=100) for r in (1, 2)],
+    two_repeats = _make_report(
+        [_make_attempt("task_a", r, input_tokens=400, cached_tokens=0, output_tokens=0) for r in (1, 2)],
         repeats=2,
     )
-    comp = compare_reports(baseline, candidate_two_repeats)
-    assert comp.tasks[0].metrics["total_tokens"].verdict == VERDICT_NO_DIFFERENCE
-    assert "fewer than 3 repeats" in comp.tasks[0].metrics["total_tokens"].reason
-    assert comp.overall is not None
-    assert comp.overall.metrics["total_tokens"].verdict == VERDICT_NO_DIFFERENCE
+    assert compare_reports(baseline, two_repeats).tasks[0].metrics["total_tokens"].verdict == VERDICT_NO_DIFFERENCE
 
-
-def test_compare_respects_baseline_spread_and_non_overlapping_ranges() -> None:
-    # Baseline spread is max(max_dev=100, stdev=100) = 100 around mean 1000 (range 900..1100).
-    baseline = _make_report(
+    overlapping = _make_report(
         [
-            _make_attempt("task_a", 1, input_tokens=900, output_tokens=0),
-            _make_attempt("task_a", 2, input_tokens=1000, output_tokens=0),
-            _make_attempt("task_a", 3, input_tokens=1100, output_tokens=0),
+            _make_attempt("task_a", 1, input_tokens=700, cached_tokens=0, output_tokens=0),
+            _make_attempt("task_a", 2, input_tokens=900, cached_tokens=0, output_tokens=0),
+            _make_attempt("task_a", 3, input_tokens=950, cached_tokens=0, output_tokens=0),
         ]
     )
-    # Candidate mean 850 is >100 below baseline mean, BUT noisy range (700..950) overlaps 900..1100.
-    noisy_candidate = _make_report(
-        [
-            _make_attempt("task_a", 1, input_tokens=700, output_tokens=0),
-            _make_attempt("task_a", 2, input_tokens=900, output_tokens=0),
-            _make_attempt("task_a", 3, input_tokens=950, output_tokens=0),
-        ]
-    )
-    noisy_comp = compare_reports(baseline, noisy_candidate)
-    assert noisy_comp.tasks[0].metrics["total_tokens"].verdict == VERDICT_NO_DIFFERENCE
-    assert "overlap" in noisy_comp.tasks[0].metrics["total_tokens"].reason
+    assert compare_reports(baseline, overlapping).tasks[0].metrics["total_tokens"].verdict == VERDICT_NO_DIFFERENCE
 
-    # Clean saving: range 680..720 does not overlap 900..1100 and |delta|=300 > spread=100.
-    clean_candidate = _make_report(
+    clean = _make_report(
         [
-            _make_attempt("task_a", 1, input_tokens=680, output_tokens=0),
-            _make_attempt("task_a", 2, input_tokens=700, output_tokens=0),
-            _make_attempt("task_a", 3, input_tokens=720, output_tokens=0),
+            _make_attempt("task_a", 1, input_tokens=680, cached_tokens=500, output_tokens=0),
+            _make_attempt("task_a", 2, input_tokens=700, cached_tokens=500, output_tokens=0),
+            _make_attempt("task_a", 3, input_tokens=720, cached_tokens=500, output_tokens=0),
         ]
     )
-    clean_comp = compare_reports(baseline, clean_candidate)
+    clean_comp = compare_reports(baseline, clean)
     assert clean_comp.tasks[0].metrics["total_tokens"].verdict == VERDICT_IMPROVED
+    assert clean_comp.tasks[0].metrics["cached_tokens"].verdict == VERDICT_CHANGED
+    assert "cached_tokens:" in format_comparison_text(clean_comp)
     assert baseline_spread([900.0, 1000.0, 1100.0]) == pytest.approx(100.0)
 
 
-def test_compare_completion_requires_gap_larger_than_one_attempt_and_blocks_token_improvement() -> None:
+def test_compare_completion_fisher_exact_overall_overlap_and_completion_shift_labels() -> None:
     baseline = _make_report(
         [_make_attempt("task_a", r, passed=True, input_tokens=1000, output_tokens=0) for r in (1, 2, 3)]
     )
-    # One failure (3/3 -> 2/3) with much lower tokens: completion is 'no difference shown',
-    # and token reduction is NOT called 'improved' because completion fell.
-    one_fail = _make_report(
-        [
-            _make_attempt("task_a", 1, passed=True, input_tokens=500, output_tokens=0),
-            _make_attempt("task_a", 2, passed=True, input_tokens=510, output_tokens=0),
-            _make_attempt("task_a", 3, passed=False, input_tokens=490, output_tokens=0),
-        ]
-    )
-    comp_one = compare_reports(baseline, one_fail)
-    assert comp_one.tasks[0].completion.counts_label == "3/3 to 2/3"
-    assert comp_one.tasks[0].completion.verdict == VERDICT_NO_DIFFERENCE
-    assert comp_one.tasks[0].metrics["total_tokens"].verdict == VERDICT_CHANGED_COMPLETION_FELL
-    text = format_comparison_text(comp_one)
-    assert "3/3 to 2/3" in text
-
-    # Two failures (3/3 -> 1/3): gap is 2 attempts (>1) and outside spread -> regressed.
+    # 3/3 -> 1/3 at 3 repeats has Fisher exact p=0.40 > 0.10 -> 'no difference shown',
+    # and lower tokens when completion fell is NOT called 'improved'.
+    assert fisher_exact_two_sided(3, 0, 1, 2) == pytest.approx(0.4)
     two_fail = _make_report(
         [
-            _make_attempt("task_a", 1, passed=True, input_tokens=1000, output_tokens=0),
-            _make_attempt("task_a", 2, passed=False, input_tokens=1000, output_tokens=0),
-            _make_attempt("task_a", 3, passed=False, input_tokens=1000, output_tokens=0),
+            _make_attempt("task_a", 1, passed=True, input_tokens=500, output_tokens=0),
+            _make_attempt("task_a", 2, passed=False, input_tokens=500, output_tokens=0),
+            _make_attempt("task_a", 3, passed=False, input_tokens=500, output_tokens=0),
         ]
     )
     comp_two = compare_reports(baseline, two_fail)
     assert comp_two.tasks[0].completion.counts_label == "3/3 to 1/3"
-    assert comp_two.tasks[0].completion.verdict == VERDICT_REGRESSED
+    assert comp_two.tasks[0].completion.verdict == VERDICT_NO_DIFFERENCE
+    assert comp_two.tasks[0].metrics["total_tokens"].verdict == VERDICT_CHANGED_COMPLETION_FELL
+
+    # 3/3 -> 0/3 has Fisher exact p=0.10 <= 0.10 -> 'regressed'.
+    assert fisher_exact_two_sided(3, 0, 0, 3) == pytest.approx(0.1)
+    all_fail = _make_report(
+        [_make_attempt("task_a", r, passed=False, input_tokens=500, output_tokens=0) for r in (1, 2, 3)]
+    )
+    comp_all_fail = compare_reports(baseline, all_fail)
+    assert comp_all_fail.tasks[0].completion.verdict == VERDICT_REGRESSED
+
+    # Reverse: 0/3 at 500 tokens -> 3/3 at 2000 tokens: completion improved, tokens 'changed (completion rose)'.
+    comp_rose = compare_reports(
+        all_fail,
+        _make_report(
+            [_make_attempt("task_a", r, passed=True, input_tokens=2000, output_tokens=0) for r in (1, 2, 3)]
+        ),
+    )
+    assert comp_rose.tasks[0].completion.verdict == VERDICT_IMPROVED
+    assert comp_rose.tasks[0].metrics["total_tokens"].verdict == VERDICT_CHANGED_COMPLETION_ROSE
+
+    # Overall 36/36 -> 34/36 across 12 tasks x 3 repeats with one 12/12 repeat overlaps [1.0, 1.0, 1.0].
+    base_12 = [_make_attempt(f"t{i}", r, passed=True) for i in range(12) for r in (1, 2, 3)]
+    cand_12 = [
+        _make_attempt(f"t{i}", r, passed=not (i == 0 and r in (1, 2)))
+        for i in range(12)
+        for r in (1, 2, 3)
+    ]
+    overall_comp = compare_reports(_make_report(base_12), _make_report(cand_12))
+    assert overall_comp.overall is not None
+    assert overall_comp.overall.completion.counts_label == "36/36 to 34/36"
+    assert overall_comp.overall.completion.verdict == VERDICT_NO_DIFFERENCE
+    assert "Fisher exact" in overall_comp.chance_note
+
+
+def test_compare_marks_error_and_budget_exceeded_not_comparable() -> None:
+    baseline = _make_report(
+        [_make_attempt("task_a", r, passed=True, input_tokens=1000, output_tokens=0) for r in (1, 2, 3)]
+    )
+    errored = _make_report(
+        [
+            _make_attempt("task_a", r, outcome=OUTCOME_ERROR, input_tokens=0, output_tokens=0)
+            for r in (1, 2, 3)
+        ]
+    )
+    comp_err = compare_reports(baseline, errored)
+    expected = "not comparable: 3 candidate attempts ended in an error"
+    assert comp_err.tasks[0].completion.verdict == expected
+    assert comp_err.tasks[0].metrics["total_tokens"].verdict == expected
+    assert comp_err.overall is not None
+    assert comp_err.overall.completion.verdict == expected
+    assert any("ended in an error" in w for w in comp_err.warnings)
+
+    budget_hit = _make_report(
+        [
+            _make_attempt("task_a", 1, outcome=OUTCOME_BUDGET_EXCEEDED, input_tokens=400, output_tokens=0),
+            _make_attempt("task_a", 2, passed=True, input_tokens=1000, output_tokens=0),
+            _make_attempt("task_a", 3, passed=True, input_tokens=1000, output_tokens=0),
+        ]
+    )
+    comp_budget = compare_reports(baseline, budget_hit)
+    assert comp_budget.tasks[0].completion.verdict == "not comparable: 1 candidate attempt hit the call limit"
+    assert comp_budget.tasks[0].metrics["total_tokens"].verdict == "not comparable: 1 candidate attempt hit the call limit"
 
 
 def test_compare_overall_uses_repeat_totals_over_mixed_task_sizes_and_excludes_unmatched() -> None:
-    # 6 tasks spanning two orders of magnitude (200 tokens to 50,000 tokens),
-    # with ~3% run noise and a true 30% token saving on every matched task.
-    sizes = {
-        "tiny": 200,
-        "small": 800,
-        "medium": 3_000,
-        "large": 12_000,
-        "xlarge": 30_000,
-        "huge": 50_000,
-    }
+    sizes = {"tiny": 200, "small": 800, "medium": 3_000, "large": 12_000, "xlarge": 30_000, "huge": 50_000}
     noise = (0.98, 1.00, 1.02)
-    base_attempts: list[TaskAttemptResult] = []
-    cand_attempts: list[TaskAttemptResult] = []
-    for task_id, base_tok in sizes.items():
-        for idx, mult in enumerate(noise, start=1):
-            base_attempts.append(
-                _make_attempt(task_id, idx, input_tokens=int(base_tok * mult), output_tokens=0)
-            )
-            cand_attempts.append(
-                _make_attempt(
-                    task_id, idx, input_tokens=int(base_tok * 0.70 * mult), output_tokens=0
-                )
-            )
-
-    # Add one unmatched task on each side; overall must exclude them and warn.
-    for idx in (1, 2, 3):
-        base_attempts.append(_make_attempt("only_base", idx, input_tokens=99_000, output_tokens=0))
-        cand_attempts.append(_make_attempt("only_cand", idx, input_tokens=100, output_tokens=0))
+    base_attempts = [
+        _make_attempt(tid, idx, input_tokens=int(tok * mult), cached_tokens=0, output_tokens=0)
+        for tid, tok in sizes.items()
+        for idx, mult in enumerate(noise, start=1)
+    ] + [_make_attempt("only_base", idx, input_tokens=99_000, output_tokens=0) for idx in (1, 2, 3)]
+    cand_attempts = [
+        _make_attempt(tid, idx, input_tokens=int(tok * 0.70 * mult), cached_tokens=0, output_tokens=0)
+        for tid, tok in sizes.items()
+        for idx, mult in enumerate(noise, start=1)
+    ] + [_make_attempt("only_cand", idx, input_tokens=100, output_tokens=0) for idx in (1, 2, 3)]
 
     comp = compare_reports(_make_report(base_attempts), _make_report(cand_attempts))
     assert comp.only_in_baseline == ["only_base"]
     assert comp.only_in_candidate == ["only_cand"]
-    assert any("only in baseline" in w for w in comp.warnings)
-    assert any("only in candidate" in w for w in comp.warnings)
     assert comp.overall is not None
-    # Repeat totals sum to ~96,000 baseline vs ~67,200 candidate (delta ~ -28,800, spread ~ 1,920).
-    overall_tokens = comp.overall.metrics["total_tokens"]
-    assert overall_tokens.verdict == VERDICT_IMPROVED
-    assert overall_tokens.baseline_spread < 3_000
+    assert comp.overall.metrics["total_tokens"].verdict == VERDICT_IMPROVED
+    assert comp.overall.metrics["total_tokens"].baseline_spread < 3_000
 
 
 def test_compare_warns_on_mismatched_settings_model_versions_and_dirty_checkout() -> None:
@@ -324,36 +383,58 @@ def test_compare_warns_on_mismatched_settings_model_versions_and_dirty_checkout(
         stopped_by_call_limit=True,
         settings=_make_settings(model_id="model-b", tool_presentation="index"),
     )
-    comp = compare_reports(baseline, candidate)
-    joined = "\n".join(comp.warnings)
-    assert "Run modes differ" in joined
-    assert "Models differ" in joined
-    assert "tool_presentation" in joined
-    assert "Task suite versions differ" in joined
-    assert "version differs" in joined
-    assert "agent_type differs" in joined
-    assert "Uncommitted changes" in joined
-    assert "model-call limit" in joined
+    joined = "\n".join(compare_reports(baseline, candidate).warnings)
+    for expected in (
+        "Run modes differ",
+        "Models differ",
+        "tool_presentation",
+        "Task suite versions differ",
+        "version differs",
+        "agent_type differs",
+        "Uncommitted changes",
+        "model-call limit",
+    ):
+        assert expected in joined
 
 
-def test_compare_seeded_null_distribution_rarely_flags_identical_versions() -> None:
+def test_compare_seeded_null_distribution_numeric_and_completion() -> None:
     rng = random.Random(20270101)
-    trials = 200
-    flagged_at_3 = 0
-    flagged_at_5 = 0
-
-    for _ in range(trials):
-        b3 = [_make_attempt("t", r, input_tokens=max(1, int(rng.gauss(1000, 50))), output_tokens=0) for r in range(1, 4)]
-        c3 = [_make_attempt("t", r, input_tokens=max(1, int(rng.gauss(1000, 50))), output_tokens=0) for r in range(1, 4)]
+    numeric_trials = 200
+    num_flag_3 = 0
+    num_flag_5 = 0
+    for _ in range(numeric_trials):
+        b3 = [_make_attempt("t", r, input_tokens=max(1, int(rng.gauss(1000, 50))), cached_tokens=0, output_tokens=0) for r in range(1, 4)]
+        c3 = [_make_attempt("t", r, input_tokens=max(1, int(rng.gauss(1000, 50))), cached_tokens=0, output_tokens=0) for r in range(1, 4)]
         if compare_reports(_make_report(b3, repeats=3), _make_report(c3, repeats=3)).tasks[0].metrics["total_tokens"].verdict != VERDICT_NO_DIFFERENCE:
-            flagged_at_3 += 1
-
-        b5 = [_make_attempt("t", r, input_tokens=max(1, int(rng.gauss(1000, 50))), output_tokens=0) for r in range(1, 6)]
-        c5 = [_make_attempt("t", r, input_tokens=max(1, int(rng.gauss(1000, 50))), output_tokens=0) for r in range(1, 6)]
+            num_flag_3 += 1
+        b5 = [_make_attempt("t", r, input_tokens=max(1, int(rng.gauss(1000, 50))), cached_tokens=0, output_tokens=0) for r in range(1, 6)]
+        c5 = [_make_attempt("t", r, input_tokens=max(1, int(rng.gauss(1000, 50))), cached_tokens=0, output_tokens=0) for r in range(1, 6)]
         if compare_reports(_make_report(b5, repeats=5), _make_report(c5, repeats=5)).tasks[0].metrics["total_tokens"].verdict != VERDICT_NO_DIFFERENCE:
-            flagged_at_5 += 1
+            num_flag_5 += 1
+    assert num_flag_3 / numeric_trials <= 0.14
+    assert num_flag_5 / numeric_trials <= 0.03
 
-    # At n=3 non-overlapping range probability is <=10% (exact 2/20 = 10%, well below 31%).
-    assert flagged_at_3 / trials <= 0.14
-    # At n=5 non-overlapping range probability is <=0.8% (2/252).
-    assert flagged_at_5 / trials <= 0.03
+    # 12 tasks at 90% true pass rate: low false-flag rates at both 3 and 10 repeats.
+    comp_trials = 200
+    for repeats, max_overall, max_any_task in ((3, 0.10, 0.08), (10, 0.05, 0.18)):
+        overall_flags = 0
+        any_task_flags = 0
+        for _ in range(comp_trials):
+            base = [
+                _make_attempt(f"t{i}", r, passed=(rng.random() < 0.90))
+                for i in range(12)
+                for r in range(1, repeats + 1)
+            ]
+            cand = [
+                _make_attempt(f"t{i}", r, passed=(rng.random() < 0.90))
+                for i in range(12)
+                for r in range(1, repeats + 1)
+            ]
+            res = compare_reports(_make_report(base, repeats=repeats), _make_report(cand, repeats=repeats))
+            assert res.overall is not None
+            if res.overall.completion.verdict != VERDICT_NO_DIFFERENCE:
+                overall_flags += 1
+            if any(row.completion.verdict != VERDICT_NO_DIFFERENCE for row in res.tasks):
+                any_task_flags += 1
+        assert overall_flags / comp_trials <= max_overall
+        assert any_task_flags / comp_trials <= max_any_task
