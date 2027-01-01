@@ -114,6 +114,10 @@ def _is_line_start_label(match: re.Match[str]) -> bool:
     )
 
 
+def _is_done_label(match: re.Match[str]) -> bool:
+    return "done" in match.group(0).lower()
+
+
 def _is_left_label(match: re.Match[str]) -> bool:
     return "left" in match.group(0).lower()
 
@@ -124,9 +128,10 @@ def extract_structured_handover(text: str) -> Optional[str]:
     Accepts ``Found:`` / ``Done:`` / ``Left:`` on separate lines or on one line
     (separated by ``/``, ``,``, ``;``, ``|``, or spaces once a ``Found`` label
     matched). When a message contains more than one labelled handover, starts a
-    new handover only at a line-initial ``Found`` label that follows a ``Left``
-    label of the earlier handover and is itself followed by ``Done`` or
-    ``Left``; any other ``Found`` stays part of the current handover.
+    new handover only at a line-initial ``Found`` label that follows both a
+    ``Done`` and a ``Left`` label of the earlier handover and is itself
+    followed by ``Done`` or ``Left``; any other ``Found`` stays part of the
+    current handover.
     """
 
     cleaned = str(text or "").strip()
@@ -144,11 +149,12 @@ def extract_structured_handover(text: str) -> Optional[str]:
         if not _is_line_start_label(candidate):
             continue
         cand_start = _label_match_start(candidate)
-        has_prior_left = any(
-            _is_left_label(m) and current_found_end <= _label_match_start(m) < cand_start
-            for m in dl_matches
-        )
-        if not has_prior_left:
+        between_dl = [
+            m for m in dl_matches if current_found_end <= _label_match_start(m) < cand_start
+        ]
+        has_prior_done = any(_is_done_label(m) for m in between_dl)
+        has_prior_left = any(_is_left_label(m) for m in between_dl)
+        if not (has_prior_done and has_prior_left):
             continue
         has_following_dl = any(_label_match_start(m) >= candidate.end() for m in dl_matches)
         if not has_following_dl:

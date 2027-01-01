@@ -2366,7 +2366,7 @@ async def test_turn_work_notes_redacts_sensitive_content_straddling_160_char_cut
     for leaked in ("AKIA", "IOSFODNN7", "123-45", "6789", "VAULT-SECRET", "87654321"):
         assert leaked not in direct_dump
 
-    # Long redacted prefixes, wide whitespace gaps, or >64 KiB slices ending mid-secret
+    # Long redacted prefixes, wide whitespace gaps, or >8 KiB slices ending mid-secret
     # must never pull a cut secret fragment into the 160-char preview.
     from custom_agents.turn_work_notes import _preview
 
@@ -2387,16 +2387,24 @@ async def test_turn_work_notes_redacts_sensitive_content_straddling_160_char_cut
     assert "AKIA" not in preview_spaced
     assert "[REDACTED]" in preview_spaced
 
+    boundary_cut_sk = f"Authorization: Bearer {'x' * 8161} sk-abcdefghijklmnopqrstuvwxyz123456"
+    preview_boundary_sk = _preview(boundary_cut_sk, 160, rules=team_rules)
+    assert "sk-" not in preview_boundary_sk
+    assert "abcdef" not in preview_boundary_sk
+    assert "[REDACTED]" in preview_boundary_sk
+
+    boundary_cut_aws = f"Authorization: Bearer {'x' * 8161} {aws_key}"
+    preview_boundary_aws = _preview(boundary_cut_aws, 160, rules=team_rules)
+    assert "AKIA" not in preview_boundary_aws
+    assert "[REDACTED]" in preview_boundary_aws
+
     oversized_bearer_cut_sk = f"Authorization: Bearer {'x' * 65505} sk-abcdefghijklmnopqrstuvwxyz123456"
     preview_oversized_sk = _preview(oversized_bearer_cut_sk, 160, rules=team_rules)
-    assert "sk-" not in preview_oversized_sk
-    assert "abcdef" not in preview_oversized_sk
-    assert "[REDACTED]" in preview_oversized_sk
+    assert preview_oversized_sk == "Authorization: Bearer"
 
     oversized_bearer_cut_aws = f"Authorization: Bearer {'x' * 65505} {aws_key}"
     preview_oversized_aws = _preview(oversized_bearer_cut_aws, 160, rules=team_rules)
-    assert "AKIA" not in preview_oversized_aws
-    assert "[REDACTED]" in preview_oversized_aws
+    assert preview_oversized_aws == "Authorization: Bearer"
 
 
 def test_fallback_summary_over_40_calls_shows_last_calls_and_trims_oldest_first(tmp_path) -> None:
@@ -2534,6 +2542,23 @@ def test_one_line_handover_formats_and_last_labelled_handover_survive_later_narr
         "Left: rerun the import, found: 2 flaky tests to check"
     )
     assert extract_structured_handover(midline_found_in_left) == midline_found_in_left
+
+    # Inline 'left:' or 'done:' inside a finding must not prematurely split before a second Found line.
+    left_prose_in_finding = (
+        "Found: 3 retries left: none worked\n"
+        "Found: config stale\n"
+        "Done: ran tests\n"
+        "Left: patch"
+    )
+    assert extract_structured_handover(left_prose_in_finding) == left_prose_in_finding
+
+    done_prose_in_finding = (
+        "Found: 3 retries done: none worked\n"
+        "Found: config stale\n"
+        "Done: ran tests\n"
+        "Left: patch"
+    )
+    assert extract_structured_handover(done_prose_in_finding) == done_prose_in_finding
 
     # Two handovers where the second handover itself has two Found lines keeps both of its findings.
     multi_with_two_founds = (

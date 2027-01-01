@@ -54,7 +54,10 @@ from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from ua_kernel.redaction import redact_text
 
 _DEFAULT_SENSITIVE_RULES = SensitiveContentRules()
-_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS = 65_536
+# Cap whole-text redaction at 8 KiB so worst-case hyphen-heavy inputs stay fast
+# in async turn-work recording while still covering large headers and whitespace
+# prefixes before slicing to a 160-char preview.
+_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS = 8_192
 
 # History entry ``details["event"]`` for a saved turn note.
 TURN_WORK_EVENT = "turn_work_before_wait"
@@ -295,9 +298,9 @@ def _preview(
             raw_text = json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
         except (TypeError, ValueError):
             raw_text = str(value)
-    # Redact the full text up to a generous bound; only when slicing a very large
-    # payload, drop any trailing partial token so a cut secret cannot slip into
-    # the visible preview after earlier redactions shrink the prefix.
+    # Redact the full text up to 8 KiB; when slicing a larger payload, drop any
+    # trailing partial token so a cut secret cannot slip into the visible
+    # preview after earlier redactions shrink the prefix.
     if len(raw_text) > _PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS:
         raw_window = raw_text[:_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS]
         if not raw_text[_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS].isspace():
