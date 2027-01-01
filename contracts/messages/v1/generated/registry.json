@@ -6358,6 +6358,55 @@
               "is": "person_request"
             }
           ]
+        },
+        {
+          "by": "id",
+          "unique": "/body/completion_checks"
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/work/origin",
+              "is": "person_request"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/work/origin",
+              "is": "schedule_run"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/work/origin",
+              "is": "system_work"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/work/origin",
+              "is": "other_team"
+            }
+          ]
+        },
+        {
+          "forbids": "/body/completion_checks",
+          "when": [
+            {
+              "at": "/body/work/origin",
+              "is": "outside_agent"
+            }
+          ]
         }
       ],
       "class": "durable",
@@ -6420,6 +6469,10 @@
         {
           "by": "event",
           "unique": "/body/coordination"
+        },
+        {
+          "by": "id",
+          "unique": "/body/completion_checks"
         }
       ],
       "class": "durable",
@@ -7351,7 +7404,7 @@
   },
   "max_frame_bytes": 262144,
   "max_nesting_depth": 64,
-  "protocol": "1.8",
+  "protocol": "1.9",
   "renew_key_proof_domain": "universal-agents/host-renew-key-proof/v1",
   "retry_outcomes": [
     "not_started",

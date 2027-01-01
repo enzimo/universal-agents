@@ -592,6 +592,33 @@ class WorkerHandoffPacket(WireModel):
     inherited_taint: HandoffInheritedTaint
 
 
+CompletionCheckId = Annotated[str, StringConstraints(pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')]
+
+
+CompletionCheckKind = Annotated[str, StringConstraints(pattern='^[a-z][a-z0-9_]{0,63}$')]
+
+
+CompletionCheckPath = Annotated[str, StringConstraints(min_length=1, max_length=512)]
+
+
+class CompletionCheck(WireModel):
+    "One optional completion check attached to a delegated task. Uses a flat object with an open kind so newer minor versions can add check kinds without causing older workers to reject the whole task. Compatibility rule: a new condition must be added as a new kind, never as an optional field on an existing kind, because older minor receivers prune unknown optional fields before decoding and would otherwise evaluate the existing kind without the new condition."
+
+    id: CompletionCheckId
+    kind: CompletionCheckKind
+    path: Union[CompletionCheckPath, MISSING] = Field(default=MISSING)
+    required_keys: Union[Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=128)]], Field(min_length=1, max_length=32)], MISSING] = Field(default=MISSING)
+
+
+class CompletionCheckOutcome(WireModel):
+    "Trusted code's evaluation outcome for one completion check on a delegated task."
+
+    id: CompletionCheckId
+    kind: CompletionCheckKind
+    outcome: Literal['passed', 'failed', 'not_checked']
+    reason: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
 class KnowledgeView(WireModel):
     "The knowledge page, revision, section, visible blocks and selection the person was looking at when they asked from /knowledge."
 
@@ -6535,6 +6562,7 @@ class TaskRequestBody(WireModel):
     knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
     referenced_conversations: Union[Annotated[list[ConversationReference], Field(max_length=5)], MISSING] = Field(default=MISSING)
     worker_handoff_packet: Union[WorkerHandoffPacket, MISSING] = Field(default=MISSING)
+    completion_checks: Union[Annotated[list[CompletionCheck], Field(min_length=1, max_length=8)], MISSING] = Field(default=MISSING)
     attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     reassignment: Union[TaskRequestBodyReassignment, MISSING] = Field(default=MISSING)
 
@@ -6598,6 +6626,7 @@ class TaskResultBody(WireModel):
     assumptions: Union[Annotated[list[Assumption], Field(max_length=20)], MISSING] = Field(default=MISSING)
     summary: Union[ShortText, MISSING] = Field(default=MISSING)
     coordination: Union[Annotated[list[CoordinationEvent], Field(min_length=1, max_length=6)], MISSING] = Field(default=MISSING)
+    completion_checks: Union[Annotated[list[CompletionCheckOutcome], Field(min_length=1, max_length=8)], MISSING] = Field(default=MISSING)
     outcome: Annotated[Union[TaskResultBodyOutcomeCompleted, TaskResultBodyOutcomePartial, TaskResultBodyOutcomeFailed, TaskResultBodyOutcomeCancelled, TaskResultBodyOutcomePaused, TaskResultBodyOutcomeYielded, TaskResultBodyOutcomeRejected], Field(discriminator='state')]
 
 

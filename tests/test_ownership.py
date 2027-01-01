@@ -559,6 +559,10 @@ def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields
         decision = task_request_access(sender=sender, task=candidate, conversation_id="conv_1")
         assert (decision.allowed, decision.reason) == (False, expected_reason)
 
+    from custom_messages.contracts.completion_checks_v1 import (
+        CompletionCheckOutcomeV1,
+        FileNonemptyCheckV1,
+    )
     from custom_messages.contracts.worker_handoff_v1 import WorkerHandoffPacketV1
 
     # Runtime-only fields are refused even when task_id, text, replied_message, and files match.
@@ -573,6 +577,10 @@ def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields
             parent_task_id="task_req_1",
             contract_summary="injected",
         ),
+        "completion_checks": [FileNonemptyCheckV1(id="c1", path="out.md")],
+        "completion_check_outcomes": [
+            CompletionCheckOutcomeV1(id="c1", kind="file_nonempty", outcome="passed")
+        ],
         "thoughts_info": "injected",
         "answer": TaskAnswer(answer="injected"),
         "failure": TaskFailureV1(category=TaskFailureCategory.PROVIDER_LIMITED),

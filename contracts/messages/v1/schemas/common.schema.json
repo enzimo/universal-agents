@@ -1607,6 +1607,82 @@
       ],
       "additionalProperties": false
     },
+    "completion_check_id": {
+      "description": "Stable identifier for one completion check within a delegated task.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "completion_check_kind": {
+      "description": "Open check kind identifier on the wire so newer minor versions can add kinds without breaking older workers; strict per-kind validation runs when delegating.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "completion_check_path": {
+      "description": "Workspace-relative or scoped path for a completion check.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "completion_check": {
+      "type": "object",
+      "description": "One optional completion check attached to a delegated task. Uses a flat object with an open kind so newer minor versions can add check kinds without causing older workers to reject the whole task. Compatibility rule: a new condition must be added as a new kind, never as an optional field on an existing kind, because older minor receivers prune unknown optional fields before decoding and would otherwise evaluate the existing kind without the new condition.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/completion_check_id"
+        },
+        "kind": {
+          "$ref": "#/$defs/completion_check_kind"
+        },
+        "path": {
+          "$ref": "#/$defs/completion_check_path"
+        },
+        "required_keys": {
+          "description": "Optional top-level JSON object keys required by a json_file check.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "additionalProperties": false
+    },
+    "completion_check_outcome": {
+      "type": "object",
+      "description": "Trusted code's evaluation outcome for one completion check on a delegated task.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/completion_check_id"
+        },
+        "kind": {
+          "$ref": "#/$defs/completion_check_kind"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "passed",
+            "failed",
+            "not_checked"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
     "knowledge_view": {
       "type": "object",
       "description": "The knowledge page, revision, section, visible blocks and selection the person was looking at when they asked from /knowledge.",

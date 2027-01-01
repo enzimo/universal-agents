@@ -1,5 +1,5 @@
 {
-  "protocol": "1.8",
+  "protocol": "1.9",
   "kind": "hosts.retire",
   "message_id": "01928f3a-7b2c-7752-8000-000000000752",
   "idempotency_key": "hosts.retire:GJdTHjvke99fziTHxeB56bbrIUkDLU8tJu_XCyBb3Vo",
@@ -28,5 +28,5 @@
     "reason": "Decommissioned edge hardware"
   },
   "body_digest": "tWRqXqyt2x0eocNQqGwqiLszU2vF5yV39RFZG-9EXmM",
-  "signature": "A1qypiUQlKFnfZJHLRKhTgTKOLBOKQZti219bYnHQt_gpBac-djXCEsl9IDyzssqDtle0J72R2_iTcQbLzNlCQ"
+  "signature": "v9RbOD8RJM5jjCvb6QD65N4As_tPa9BYZlpgIzsqW0wypZ6bXQDv-f8IhEY1TehF7OCQESZ_OHzpfeevglTYBw"
 }

@@ -28,6 +28,7 @@ HANDBACK_INTERRUPTED = "interrupted"
 HANDBACK_DELEGATION_ONLY_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "worker_handoff_packet",
+        "completion_checks",
     }
 )
 # Request fields preserved when reconstructing a handed-back Task.

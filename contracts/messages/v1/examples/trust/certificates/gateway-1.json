@@ -1,6 +1,6 @@
 {
   "record": "certificate",
-  "protocol": "1.8",
+  "protocol": "1.9",
   "key": "host.install_example.gateway-1.1",
   "writer": {
     "type": "authority",
@@ -30,7 +30,7 @@
     "agent_types": [],
     "session_limit": 0,
     "connection_class": "connected",
-    "protocol": "1.8",
+    "protocol": "1.9",
     "deployment": "local",
     "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
     "software": {
@@ -41,6 +41,6 @@
     "expires_at": "2026-11-21T00:00:00.000Z"
   },
   "algorithm": "ed25519",
-  "body_digest": "Hb5FVyR0GUn-BdVPFSPi4LE8qHQzNTUgKo56hv-JaRI",
-  "signature": "hKt-_LnRIVXJyjTFEUMmBcUBIRNEaVEdiHbgg7joew7s3J0jidDAt2YkrGpNl-jQqqp7nPt4bSSzCdFWyEzjDA"
+  "body_digest": "1aG-k8WvBFBtFkvLIZMtRFdjgtpk4g6odqKSK9FJ9yY",
+  "signature": "_D7TWmIYhEHeMhULO6zyY_Q-3w-W2NA9hagtkp-T12yXtIPkmC3Cn566zzcUw5y_B2OE2Gv8K4zCKDjPpAt1CA"
 }

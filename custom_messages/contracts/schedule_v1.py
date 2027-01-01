@@ -12,6 +12,7 @@ from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import field_validator
 from pydantic import model_validator
 from typing import Any
 from typing import Dict
@@ -301,6 +302,13 @@ class ScheduledMessage(BaseModel):
         description="ISO 8601 UTC timestamp of when this schedule was created.",
     )
     enabled: bool = Field(default=True, description="Whether this schedule is active.")
+
+    @field_validator("payload", mode="after")
+    @classmethod
+    def _clear_delegation_completion_checks(cls, value: Task) -> Task:
+        if value.completion_checks is not None or value.completion_check_outcomes is not None:
+            return value.model_copy(update={"completion_checks": None, "completion_check_outcomes": None})
+        return value
 
     @model_validator(mode="after")
     def _validate_cron_timezone(self) -> "ScheduledMessage":
