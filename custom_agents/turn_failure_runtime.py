@@ -39,7 +39,9 @@ from typing import Any
 
 from strands.types.exceptions import EventLoopException, MaxTokensReachedException
 
+from access_catalog.tool_call_limits import ToolCallLimitExceeded
 from custom_agents.strands_parts import task_strands_messages
+from custom_agents.worker_limit_handover import append_handover_to_failure_message
 from custom_agents._ports import CUSTODY_LOSS_PORT, RUNTIME_RECOVERY_PORT
 from custom_agents._ports import TASK_FAILURE_REPLY_PORT, TASK_TERMINALIZATION_PORT
 from storage.team_custody_rules import valid_custody_token
@@ -131,11 +133,17 @@ def task_runtime_error_message(error: Exception, *, task_id: str | None = None) 
     error_type = _reported_error_type(error)
     clean_task_id = str(task_id or "").strip()
     if clean_task_id:
-        return INTERNAL_FAULT_MESSAGE_WITH_TASK.format(
+        base_message = INTERNAL_FAULT_MESSAGE_WITH_TASK.format(
             error_type=error_type,
             task_id=clean_task_id,
         )
-    return INTERNAL_FAULT_MESSAGE.format(error_type=error_type)
+    else:
+        base_message = INTERNAL_FAULT_MESSAGE.format(error_type=error_type)
+    if isinstance(error, ToolCallLimitExceeded):
+        handover = getattr(error, "worker_handover", None)
+        if isinstance(handover, str) and handover.strip():
+            return append_handover_to_failure_message(base_message, handover=handover)
+    return base_message
 
 
 def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:

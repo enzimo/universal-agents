@@ -527,6 +527,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.work_ledger_effects": "DP3",
     "custom_agents.worker_handback_runtime": "DP3",
     "custom_agents.worker_interruption_escalation": "DP3",
+    "custom_agents.worker_limit_handover": "DP2t",
     "custom_agents.worker_mediation": "DP3",
     "custom_agents.worker_pool_controller": "DP3",
     "custom_agents.worker_pool_limits": "DP3",

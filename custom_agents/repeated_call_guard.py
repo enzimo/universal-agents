@@ -17,7 +17,7 @@ interrupt such as an approval):
   ``repeated_call_guard_would_refuse`` in ``observe`` mode.
 
 Reset rules:
-- Any changed arguments, changed normalized result, or different executed
+- Any changed arguments, changed result, or different executed
   non-exempt call (including a successful state-changing call) replaces the
   active streak and resets the earlier call's count.
 - Wait tools (``wait``, ``long_wait``, ``shared_work(action="wait")``) are
@@ -29,8 +29,8 @@ Reset rules:
   reset the active streak.
 
 Result comparison:
-- Results are compared exactly as returned — JSON included — with only three
-  exceptions:
+- A result's ``status`` and ``content`` (what the model receives) are compared
+  as returned — JSON included — with three exceptions:
   1. the call's own Strands ``toolUseId``;
   2. Universal Agents' own appended warning blocks (this guard's repeated-call
      notice and ``RuntimeGuardrailsPlugin``'s ``tool_call_budget_pressure`` /
@@ -39,11 +39,15 @@ Result comparison:
   3. the ``shell`` tool's own ``Duration Seconds:`` header line (between
      ``Termination Reason:`` and ``Warning:``, replaced at most once per
      command text block).
+- Non-content envelope fields such as MCP ``structuredContent`` or ``metadata``
+  are not sent to the model and are not hashed.
 - Command output, other plain-text tool results, and all JSON results (from UA
   tools, MCP servers, web tools, and broker tools alike) are hashed verbatim.
-- A repeat may therefore be missed when a tool result includes a changing
-  timestamp, generated ID, or saved-output path; that trade-off is intentional
-  because refusing a genuinely changing result is worse than missing a repeat.
+- Repeats of tools that return a new timestamp, generated ID, or saved-output
+  path on every call (such as ``brave_web_search_artifact``, ``searxng``, or
+  ``capture_web_screenshot``) are therefore not caught; that trade-off is
+  intentional because refusing a genuinely changing result is worse than
+  missing a repeat.
 
 Hook ordering:
 - ``BeforeToolCallEvent`` at ``REPEATED_CALL_GUARD_BEFORE_TOOL_ORDER = 50.0``:
@@ -215,11 +219,13 @@ def _update_tagged_text(hasher: "hashlib._Hash", tag: bytes, text: str) -> None:
 def compute_result_hash(result: Any, *, tool_name: str = "") -> str:
     """Return a deterministic SHA-256 hex digest of a Strands ``ToolResult``.
 
-    Ignores only three things:
+    Compares the result's ``status`` and ``content`` (what the model receives)
+    as returned — JSON included — with three exceptions:
     1. the call's own ``toolUseId``,
     2. Universal Agents' own appended warning blocks (not the first content block), and
     3. the ``shell`` tool's own ``Duration Seconds:`` header line.
-    Everything else — including all JSON content — is hashed as returned.
+    Non-content fields such as MCP ``structuredContent`` or ``metadata`` are not
+    sent to the model and are not hashed.
     """
 
     hasher = hashlib.sha256()

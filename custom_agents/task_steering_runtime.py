@@ -106,12 +106,17 @@ from ua_kernel.provider_errors import (
     ProviderTimeoutError,
     classify_provider_error,
 )
+from access_catalog.tool_call_limits import ToolCallLimitExceeded
 from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls, call_paused
 from custom_agents.sdk.strands.turn import late_guidance_instruction
 from custom_agents.sdk.strands.turn_tool_stop import (
     TURN_CANCELLED_REASON,
     invoke_with_tool_stop,
     stop_tool_calls,
+)
+from custom_agents.worker_limit_handover import (
+    find_tool_call_limit_handler,
+    find_worker_handover_collector,
 )
 from storage.task_runtime_state import TurnStartNotes
 from runtime_hosting.execution_lanes import is_parallel_lane
@@ -1118,6 +1123,7 @@ async def _call_until_guidance_read(
 
     registry = attach_hold_registry_to_task_manager(agent)
     registry.mark_turn_active(session.task_id)
+    limit_handler = find_tool_call_limit_handler(session.callback_handler)
     try:
         while True:
             result = await invoke_with_tool_stop(
@@ -1129,6 +1135,8 @@ async def _call_until_guidance_read(
                 logger=agent.logger,
             )
             if call_paused(result):
+                return result
+            if limit_handler is not None and limit_handler.limit_error is not None:
                 return result
             hold_outcome = await wait_for_steering_hold_before_commit(
                 agent,
@@ -1166,7 +1174,23 @@ async def _run_resumed_turn(
     """Answer the SDK interrupt, then apply the turn's decision (or its work session's yield) to the task."""
 
     task_id = session.task_id
-    result = await _call_until_guidance_read(agent, session, response_blocks, tool_stop)
+    decision_tool_name = getattr(session.invoke_kwargs.get("structured_output_model"), "__name__", "")
+    limit_handler = find_tool_call_limit_handler(session.callback_handler)
+    handover_collector = find_worker_handover_collector(session.callback_handler)
+    try:
+        result = await _call_until_guidance_read(agent, session, response_blocks, tool_stop)
+    except ToolCallLimitExceeded as exc:
+        paused_or_query = await agent.turn_executor.handle_tool_call_limit_exceeded(
+            msg_content=session.msg_content,
+            msg_header=session.msg_header,
+            msg_meta=session.msg_meta,
+            active_task_id=task_id,
+            limit_error=exc,
+            strands_agent=session.strands_agent,
+            decision_tool_name=decision_tool_name,
+            handover_collector=handover_collector,
+        )
+        return await _finish_resumed_turn(agent, session, steering, task_info, paused_or_query)
     result = agent.turn_executor._apply_agent_result_transformer(
         session.msg_content, result
     )
@@ -1182,6 +1206,18 @@ async def _run_resumed_turn(
             full_prompt=session.full_prompt,
             start_notes=session.start_notes,
         )
+    if limit_handler is not None and limit_handler.limit_error is not None:
+        paused_or_query = await agent.turn_executor.handle_tool_call_limit_exceeded(
+            msg_content=session.msg_content,
+            msg_header=session.msg_header,
+            msg_meta=session.msg_meta,
+            active_task_id=task_id,
+            limit_error=limit_handler.limit_error,
+            strands_agent=session.strands_agent,
+            decision_tool_name=decision_tool_name,
+            handover_collector=handover_collector,
+        )
+        return await _finish_resumed_turn(agent, session, steering, task_info, paused_or_query)
     # A fresh turn whose call paused left the work session's required-skill
     # check to this turn (sdk.strands.turn._finalize_objective_work_invocation).
     work_yield = await agent.turn_executor.yield_for_missing_work_skills(
@@ -1199,7 +1235,6 @@ async def _run_resumed_turn(
         msg_meta=session.msg_meta,
     )
 
-    decision_tool_name = getattr(session.invoke_kwargs.get("structured_output_model"), "__name__", "")
     await agent.turn_executor.prepare_turn_decision(
         msg_content=session.msg_content, msg_header=session.msg_header, msg_meta=session.msg_meta,
         task_id=task_id, decision=outcome.decision, strands_agent=session.strands_agent,

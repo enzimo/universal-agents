@@ -172,6 +172,7 @@ from custom_agents.runtime_budget_policy import (
     runtime_pause_prompt,
     runtime_pause_identity,
 )
+from custom_agents.worker_limit_handover import build_paused_subtask_answer
 from custom_agents.runtime_recovery import (
     recover_runtime_after_restart,
 )
@@ -2876,6 +2877,7 @@ class UniversalAgent(BaseModel):
         msg_meta: MessageMeta,
         error_message: str,
         trigger: RecoverablePauseTrigger,
+        handover: Optional[str] = None,
     ) -> Task:
         paused_at = datetime.now(timezone.utc).isoformat()
         error_list = list(task_request.errors or [])
@@ -2890,7 +2892,11 @@ class UniversalAgent(BaseModel):
             task_type=MessageMetaType.RESPONSE,
             problem_statement=task_request.problem_statement,
             errors=error_list,
-            answer=f"Delegated work paused: {error_message}",
+            answer=build_paused_subtask_answer(
+                error_message,
+                handover=handover,
+                rules=getattr(getattr(self, "_telemetry_capture_settings", None), "rules", None),
+            ),
         )
         paused_task.execution_history.append(
             TaskHistoryEntry(

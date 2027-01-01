@@ -2689,29 +2689,36 @@ same tool with the exact same arguments and getting the same result repeatedly
 within one task turn. Allowed values are:
 
 - `observe` (default): counts consecutive identical calls and logs
-  `event=repeated_call_guard_would_warn` (on call 3) and
-  `event=repeated_call_guard_would_refuse` (on call 4 and later) with the tool
-  name, repeat count, and task id (never argument text), without changing what
-  the model sees. `observe` is the default so operators can measure real-world
+  `event=repeated_call_guard_would_warn` once per loop (when call 3 matches) and
+  `event=repeated_call_guard_would_refuse` for each later identical call (call 4
+  and later) with the tool name, repeat count, and task id (never argument
+  text), without changing what the model sees. Counting `would_warn` lines shows
+  how many loops occurred, counting `would_refuse` lines shows how many calls
+  `enforce` would have stopped, and the tool names show whether those calls are
+  valid polls. `observe` is the default so operators can measure real-world
   repeat counts first before turning on refusals.
 - `enforce`: appends a plain-language notice to the 3rd identical result and
   refuses the 4th and later identical calls before the tool or access checks
   run, so no one-time access grant is spent. Any changed arguments, changed
   result, wait call, or successful different call in between resets the count.
-  `wait`, `long_wait`, the structured turn answer, and read-only status checks
-  on running work are never refused.
+  `wait`, `long_wait`, `shared_work(action="wait")`, the structured turn answer,
+  and read-only status checks on running work are never refused. Polling through
+  `secure_cli`, `shell`, or MCP tools is not exempt and should use `wait`
+  between checks.
 - `off`: disables the guard completely.
 
 You can set `agent.repeated_call_guard` as a team default or override it per
-agent type under `agent_types.<type>.agent`. Results are compared exactly as
-returned — JSON included — with only three exceptions: the call's own tool-use
-id, Universal Agents' own appended warning notices (repeated-call notices and
-tool-call budget or structured-output repair warnings), and the `shell` tool's
-own `Duration Seconds:` header line (never command output or other tools'
-text). Because everything else is compared as returned, a repeat may be missed
-when a tool result includes a changing timestamp, generated id, or saved-file
-path; this avoids refusing a tool call whose saved output or data actually
-changed.
+agent type under `agent_types.<type>.agent`. A tool result's `status` and
+`content` (what the model receives) are compared as returned — JSON included —
+with three exceptions: the call's own tool-use id, Universal Agents' own
+appended warning notices (repeated-call notices and tool-call budget or
+structured-output repair warnings), and the `shell` tool's own
+`Duration Seconds:` header line (never command output or other tools' text).
+Because everything else in `status` and `content` is compared as returned,
+repeats of tools that return a new timestamp, generated id, or saved-output path
+on every call (such as `brave_web_search_artifact`, `searxng`, or
+`capture_web_screenshot`) are not caught; this avoids refusing a tool call whose
+saved output or data actually changed.
 
 `agent.max_wait_minutes_without_approval` (default `20`) and
 `agent.max_wait_minutes_with_approval` (default `1440`, hard ceiling `1440` =

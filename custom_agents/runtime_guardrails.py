@@ -349,6 +349,12 @@ class RuntimeGuardrailsPlugin:
             return
         seen_keys.append(tool_key)
         observed = int(request_state.get(self._TOOL_CALL_COUNT_KEY) or 0) + 1
+        from custom_agents.worker_limit_handover import (
+            apply_worker_handover_to_budget_warning,
+            resolve_budget_observed_count,
+        )
+
+        observed = resolve_budget_observed_count(observed, event.invocation_state)
         request_state[self._TOOL_CALL_COUNT_KEY] = observed
         ratio = observed / max_tool_calls
         level = _budget_pressure_level(ratio)
@@ -374,6 +380,11 @@ class RuntimeGuardrailsPlugin:
                 "return a terminal Task response when you have enough evidence",
             ],
         }
+        apply_worker_handover_to_budget_warning(
+            warning,
+            invocation_state=event.invocation_state,
+            level=level,
+        )
         self.logger.warning(
             "Tool call budget pressure warning: toolUseId=%s observed=%s max=%s level=%s",
             event.tool_use.get("toolUseId"),
