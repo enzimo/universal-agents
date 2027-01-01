@@ -137,6 +137,7 @@ class TaskAttemptResult(BaseModel):
     output_tokens: int = Field(default=0, ge=0)
     model_calls: int = Field(default=0, ge=0)
     failed_model_calls: int = Field(default=0, ge=0)
+    failed_model_call_tokens: int = Field(default=0, ge=0)
     tool_calls: int = Field(default=0, ge=0)
     repeated_identical_calls: int = Field(default=0, ge=0)
     seconds: float = Field(default=0.0, ge=0.0)

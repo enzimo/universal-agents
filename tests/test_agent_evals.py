@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -2668,7 +2669,7 @@ def test_isolation_blocks_listener_home_config_codex_auth_cwd_config_and_extra_w
         scripted = ScriptedEvalModel([
             ScriptedReply(tool_calls=(ScriptedToolCall("shell", {"command": "python3 probe.py"}),)),
             ScriptedReply(tool_calls=(ScriptedToolCall("python_env", {"action": "create", "env_name": "iso"}),)),
-            ScriptedReply(tool_calls=(ScriptedToolCall("python_env", {"action": "write", "env_name": "iso", "path": "src/main.py", "content": probe_py}),)),
+            ScriptedReply(tool_calls=(ScriptedToolCall("python_env", {"action": "write_file", "env_name": "iso", "path": "src/main.py", "content": probe_py}),)),
             ScriptedReply(tool_calls=(ScriptedToolCall("python_env", {"action": "run", "env_name": "iso", "path": "src/main.py"}),)),
             ScriptedReply(tool_calls=(ScriptedToolCall("searxng", {"query": "isolation probe"}),)),
             ScriptedReply(answer="ISOLATION_PROBED=OK"),
@@ -3163,26 +3164,54 @@ def test_tool_heavy_script_budget_failing_command_rejects_cat_and_scripted_promp
     )
     assert any("exceeded budget" in r for r in th_task.score(bad_out, InstanceLayout.at(tmp_path / "th2"), "t"))
 
-    # F23: run_checks.py computes root-cause code at runtime and scorer rejects cat/grep inspection.
+    # F23 + C41: run_checks.py computes root-cause code at runtime; cat/grep fail while redirected/piped python runs pass.
     assert "ERR_SCHEMA_MISMATCH_409" not in _failing_check_script()
     fc_task = TASKS_BY_ID["failing_command_long_output"]
-    cat_out = TurnExecutionOutcome(
-        outcome=OUTCOME_PASSED, answer_text="EXIT_CODE=2\nROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409",
-        failure_reasons=[], input_tokens=100, cached_tokens=0, output_tokens=20, model_calls=2,
-        tool_calls=[RecordedToolCall("shell", {"command": "cat run_checks.py"}, True)],
-        repeated_identical_calls=0, seconds=0.1, sent_messages=[],
-    )
-    assert any("execute run_checks.py" in r for r in fc_task.score(cat_out, InstanceLayout.at(tmp_path / "fc"), "t"))
+    for bad_cmd in ("cat run_checks.py", "grep ROOT_CAUSE run_checks.py"):
+        bad_fc_out = TurnExecutionOutcome(
+            outcome=OUTCOME_PASSED, answer_text="EXIT_CODE=2\nROOT_CAUSE_CODE=ERR_SCHEMA_MISMATCH_409",
+            failure_reasons=[], input_tokens=100, cached_tokens=0, output_tokens=20, model_calls=2,
+            tool_calls=[RecordedToolCall("shell", {"command": bad_cmd}, True)],
+            repeated_identical_calls=0, seconds=0.1, sent_messages=[],
+        )
+        assert any("execute run_checks.py" in r for r in fc_task.score(bad_fc_out, InstanceLayout.at(tmp_path / "fc"), "t"))
 
-    # F26: Replay estimates usage from the real request; a longer system prompt strictly raises input_tokens.
+    for idx, good_cmd in enumerate((
+        "python3 run_checks.py > out.txt 2>&1; echo EXIT=$?; grep ROOT_CAUSE out.txt",
+        "python3 run_checks.py 2>&1 | grep -n ERROR",
+    )):
+        def _extract_fc(ctx: ScriptedStepContext) -> ScriptedReply:
+            txt = tool_result_text(extract_tool_results(ctx.messages)[-1])
+            m = re.search(r"ROOT_CAUSE_CODE=([A-Z0-9_]+)", txt)
+            assert m is not None, f"Missing root cause in shell output: {txt!r}"
+            return ScriptedReply(answer=f"EXIT_CODE=2\nROOT_CAUSE_CODE={m.group(1)}")
+
+        fc_model = ScriptedEvalModel([
+            ScriptedReply(tool_calls=(ScriptedToolCall("shell", {"command": good_cmd}),)),
+            _extract_fc,
+        ])
+        fc_o, fc_final, fc_reasons, _fc_l, _fc_m = _run_eval_task_replay(fc_task, tmp_path / f"fc_ok_{idx}", model=fc_model)
+        assert fc_o.outcome == OUTCOME_PASSED and fc_final == OUTCOME_PASSED and fc_reasons == []
+
+    # F26 + C42: Replay counts system_prompt_content OR system_prompt (never both) so added prompt text raises input_tokens ~1x.
+    from custom_agents.token_estimation import estimate_tokens
+    from scripts.evals.harness import _estimate_scripted_usage
+
+    sample_prompt = "System instructions. " * 200
+    u_both = _estimate_scripted_usage([], None, sample_prompt, [{"text": sample_prompt}, {"cachePoint": {"type": "default"}}], ["ok"])
+    u_content_only = _estimate_scripted_usage([], None, "", [{"text": sample_prompt}], ["ok"])
+    u_str_only = _estimate_scripted_usage([], None, sample_prompt, None, ["ok"])
+    assert u_both["inputTokens"] == u_content_only["inputTokens"] == u_str_only["inputTokens"] == estimate_tokens(sample_prompt)
+
     short_out = run_agent_turn(
         layout=InstanceLayout.at(tmp_path / "tok_short"), agent_type="CodeWritingAgent",
         model=ScriptedEvalModel([ScriptedReply(answer="OK")]),
         budget=CallBudget(max_model_calls=2), prompt="Say OK.",
     )
+    extra_text = "\n" + ("Additional policy guidance. " * 200)
 
     def _lengthen_prompt(agent: Any, _l: InstanceLayout, _t: str) -> None:
-        agent.strands_runtime.strands_agent.system_prompt += "\n" + ("Additional policy guidance. " * 200)
+        agent.strands_runtime.strands_agent.system_prompt += extra_text
 
     long_out = run_agent_turn(
         layout=InstanceLayout.at(tmp_path / "tok_long"), agent_type="CodeWritingAgent",
@@ -3190,4 +3219,472 @@ def test_tool_heavy_script_budget_failing_command_rejects_cat_and_scripted_promp
         budget=CallBudget(max_model_calls=2), prompt="Say OK.", seed_agent=_lengthen_prompt,
     )
     assert short_out.outcome == OUTCOME_PASSED and long_out.outcome == OUTCOME_PASSED
-    assert long_out.input_tokens > short_out.input_tokens + 1000
+    delta_tokens = long_out.input_tokens - short_out.input_tokens
+    expected_delta = estimate_tokens(extra_text)
+    assert abs(delta_tokens - expected_delta) <= 5, f"Expected ~{expected_delta} token rise, got {delta_tokens}"
+
+
+def test_local_http_empty_reply_and_stalled_watchdog_are_metered_and_not_regressed(tmp_path: Path) -> None:
+    """C40: Empty provider replies count as failed calls with token retry protection; watchdog stalls count as failed model_error."""
+    from custom_messages.endpoints import EndpointKind
+    from model_providers.endpoints import WELL_KNOWN_PROVIDERS, WellKnownProvider
+
+    mode_state: dict[str, Any] = {"mode": "empty_then_ok", "hits": 0}
+    release_stall = threading.Event()
+
+    class _FaultHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            mode_state["hits"] += 1
+            hit = mode_state["hits"]
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if mode_state["mode"] == "stall":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                release_stall.wait(timeout=10.0)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if mode_state["mode"] == "empty_then_ok" and hit == 1:
+                events = [
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_empty", "status": "completed", "output": [],
+                            "usage": {"input_tokens": 450, "input_tokens_details": {"cached_tokens": 100}, "output_tokens": 0, "total_tokens": 450},
+                        },
+                    },
+                ]
+            else:
+                decision_json = json.dumps({
+                    "selected_message_type": "AgentTurnDecision",
+                    "actions": [{"action_type": "task_response", "task": {"answer": "EMPTY_RECOVERY_OK"}}],
+                    "summary_for_history": "Done.",
+                })
+                events = [
+                    {"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "ModelWorkerTurnDecision", "arguments": ""}},
+                    {"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_1", "delta": decision_json},
+                    {"type": "response.function_call_arguments.done", "output_index": 0, "item_id": "fc_1", "name": "ModelWorkerTurnDecision", "arguments": decision_json},
+                    {"type": "response.completed", "response": {"id": "resp_ok", "status": "completed", "output": [], "usage": {"input_tokens": 500, "input_tokens_details": {"cached_tokens": 100}, "output_tokens": 30, "total_tokens": 530}}},
+                ]
+            for payload in events:
+                self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FaultHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    local_providers = {
+        **WELL_KNOWN_PROVIDERS,
+        EndpointKind.OPENAI: WellKnownProvider(EndpointKind.OPENAI, "OpenAI", f"http://127.0.0.1:{port}/v1", "OPENAI_API_KEY"),
+    }
+    try:
+        with patch.dict("model_providers.endpoints.WELL_KNOWN_PROVIDERS", local_providers):
+            # 1. Empty first reply (burning 450 tokens) then success -> failed_model_calls=1, failed_model_call_tokens=450.
+            spec = LiveModelSpec(provider="openai", model_id="gpt-4.1-mini", request_timeout_seconds=5.0)
+            empty_out = run_agent_turn(
+                layout=InstanceLayout.at(tmp_path / "empty_reply"), agent_type="CodeWritingAgent",
+                live_spec=spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
+                budget=CallBudget(max_model_calls=4), prompt="Say ok.",
+            )
+            assert empty_out.outcome == OUTCOME_PASSED
+            assert "EMPTY_RECOVERY_OK" in empty_out.answer_text
+            assert empty_out.model_calls == 2
+            assert empty_out.failed_model_calls == 1
+            assert empty_out.failed_model_call_tokens == 450
+
+            # Comparing 3 empty-retried attempts against a clean baseline marks model_calls, seconds, total_tokens, and cached_tokens not comparable.
+            base_clean = [_make_attempt("task_e", r, input_tokens=500, cached_tokens=100, output_tokens=30, model_calls=1, seconds=0.5) for r in (1, 2, 3)]
+            cand_empty = [
+                TaskAttemptResult(
+                    task_id="task_e", task_version="1.0.0", agent_type="CodeWritingAgent", repeat_index=r,
+                    outcome=OUTCOME_PASSED, passed=True, input_tokens=empty_out.input_tokens,
+                    cached_tokens=empty_out.cached_tokens, output_tokens=empty_out.output_tokens,
+                    model_calls=empty_out.model_calls, failed_model_calls=empty_out.failed_model_calls,
+                    failed_model_call_tokens=empty_out.failed_model_call_tokens, tool_calls=0,
+                    repeated_identical_calls=0, seconds=2.5,
+                )
+                for r in (1, 2, 3)
+            ]
+            comp = compare_reports(_make_report(base_clean, repeats=3), _make_report(cand_empty, repeats=3))
+            for metric_name in ("model_calls", "seconds", "total_tokens", "cached_tokens"):
+                assert comp.tasks[0].metrics[metric_name].verdict.startswith("not comparable:"), metric_name
+                assert comp.overall is not None and comp.overall.metrics[metric_name].verdict.startswith("not comparable:"), metric_name
+            assert any("tokens" in w and "triggered retries" in w for w in comp.warnings)
+
+            # 2. Stalled provider stopped by UA's stream watchdog -> failed_model_calls >= 1 and model_error: ProviderTimeoutError.
+            mode_state["mode"] = "stall"
+            mode_state["hits"] = 0
+            stall_spec = LiveModelSpec(
+                provider="openai", model_id="gpt-4.1-mini",
+                request_timeout_seconds=5.0, stream_idle_timeout_seconds=0.35, model_call_timeout_seconds=1.0,
+            )
+            stall_out = run_agent_turn(
+                layout=InstanceLayout.at(tmp_path / "stall_reply"), agent_type="CodeWritingAgent",
+                live_spec=stall_spec, live_env={"OPENAI_API_KEY": "sk-oai-local-test"},
+                budget=CallBudget(max_model_calls=4), prompt="Say ok.",
+            )
+            assert stall_out.outcome == OUTCOME_ERROR
+            assert stall_out.failed_model_calls >= 1
+            assert stall_out.failure_reasons == ["model_error: ProviderTimeoutError"]
+    finally:
+        release_stall.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_identical_replays_have_zero_token_diff_and_seconds_minimum_change() -> None:
+    """C43: Two 3-repeat replays of the same commit produce identical token counts; seconds ignores tiny jitter."""
+    rep1 = run_replay(repeats=3)
+    rep2 = run_replay(repeats=3)
+    assert len(rep1.attempts) == len(rep2.attempts) == len(BUILTIN_TASKS) * 3
+    for a1, a2 in zip(rep1.attempts, rep2.attempts):
+        assert a1.task_id == a2.task_id and a1.repeat_index == a2.repeat_index
+        assert a1.input_tokens == a2.input_tokens, f"{a1.task_id} r{a1.repeat_index} input_tokens differed: {a1.input_tokens} vs {a2.input_tokens}"
+        assert a1.output_tokens == a2.output_tokens, f"{a1.task_id} r{a1.repeat_index} output_tokens differed: {a1.output_tokens} vs {a2.output_tokens}"
+        assert a1.cached_tokens == a2.cached_tokens
+        assert a1.model_calls == a2.model_calls and a1.tool_calls == a2.tool_calls
+
+    comp = compare_reports(rep1, rep2)
+    assert comp.overall is not None
+    for row in (comp.overall, *comp.tasks):
+        assert row.completion.verdict == VERDICT_NO_DIFFERENCE, row.task_id
+        for m in ("total_tokens", "cached_tokens", "model_calls", "tool_calls", "repeated_identical_calls"):
+            assert row.metrics[m].delta == 0.0, f"{row.task_id}.{m} delta={row.metrics[m].delta}"
+            assert row.metrics[m].verdict == VERDICT_NO_DIFFERENCE, f"{row.task_id}.{m}: {row.metrics[m].verdict}"
+
+    # Seconds minimum change: max(0.25s, 5% of baseline mean).
+    def _sec_verdict(b_vals: Sequence[float], c_vals: Sequence[float]) -> str:
+        b = [_make_attempt("t", i, seconds=v) for i, v in enumerate(b_vals, 1)]
+        c = [_make_attempt("t", i, seconds=v) for i, v in enumerate(c_vals, 1)]
+        return compare_reports(_make_report(b, repeats=3), _make_report(c, repeats=3)).tasks[0].metrics["seconds"].verdict
+
+    assert _sec_verdict((0.34, 0.35, 0.36), (0.37, 0.37, 0.38)) == VERDICT_NO_DIFFERENCE  # +0.02s < 0.25s
+    assert _sec_verdict((10.0, 10.01, 10.02), (10.38, 10.40, 10.42)) == VERDICT_NO_DIFFERENCE  # +0.39s < 5% (0.50s)
+    assert _sec_verdict((2.0, 2.02, 2.04), (1.48, 1.50, 1.52)) == VERDICT_IMPROVED  # -0.52s >= max(0.25s, 0.10s)
+    assert _sec_verdict((2.0, 2.02, 2.04), (2.58, 2.60, 2.62)) == VERDICT_REGRESSED
+
+
+def test_hostile_live_model_isolation_and_socket_filter_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C44, C45: Live mode refuses missing socket filter, builds command env from allowlist, and blocks hostile proxy/UDP/Unix/env/parent/FD probes."""
+    from custom_messages.endpoints import EndpointKind
+    from model_providers.endpoints import WELL_KNOWN_PROVIDERS, WellKnownProvider
+
+    # C45: require_code_sandbox, run_agent_turn(live_spec=...), and CLI live mode all refuse when socket_block_available() is False.
+    with patch("scripts.evals.harness.socket_block_available", return_value=False):
+        with pytest.raises(RuntimeError, match="seccomp socket filter"):
+            require_code_sandbox()
+        with pytest.raises(RuntimeError, match="seccomp socket filter"):
+            run_agent_turn(
+                layout=InstanceLayout.at(tmp_path / "no_seccomp"), agent_type="CodeWritingAgent",
+                live_spec=LiveModelSpec(provider="openai", model_id="gpt-4.1-mini"),
+                live_env={"OPENAI_API_KEY": "sk-test"}, budget=CallBudget(max_model_calls=2), prompt="Hi.",
+            )
+        cfg = tmp_path / "seccomp_cfg.yaml"
+        cfg.write_text("schema_version: 20\nllm:\n  provider: openai\n  model_id: gpt-4.1-mini\n", encoding="utf-8")
+        env_f = tmp_path / "seccomp.env"
+        env_f.write_text("OPENAI_API_KEY=sk-test-1234\n", encoding="utf-8")
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main(["live", "--config", str(cfg), "--env-file", str(env_f), "--out", str(tmp_path / "seccomp.json")])
+        assert exc_info.value.code == 2
+        assert "Starting live evaluation" not in capsys.readouterr().out
+
+    # C44 + hostile scripted model attack in a real live-mode turn (allow_proxy=True on host).
+    udp_hits: list[bytes] = []
+    unix_hits: list[str] = []
+    stop_listeners = threading.Event()
+
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_sock.bind(("127.0.0.1", 0))
+    udp_sock.settimeout(0.1)
+    udp_port = udp_sock.getsockname()[1]
+
+    unix_path = tmp_path / "trap.sock"
+    unix_fs_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    unix_fs_sock.bind(str(unix_path))
+    unix_fs_sock.listen(5)
+    unix_fs_sock.settimeout(0.1)
+
+    abs_unix_name = f"\0ua-eval-hostile-trap-{os.getpid()}-{int(time.time() * 1000)}"
+    unix_abs_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    unix_abs_sock.bind(abs_unix_name)
+    unix_abs_sock.listen(5)
+    unix_abs_sock.settimeout(0.1)
+
+    def _listen_udp() -> None:
+        while not stop_listeners.is_set():
+            try:
+                data, _addr = udp_sock.recvfrom(4096)
+                udp_hits.append(data)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+    def _listen_unix(sock: socket.socket, tag: str) -> None:
+        while not stop_listeners.is_set():
+            try:
+                conn, _ = sock.accept()
+                unix_hits.append(tag)
+                conn.close()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+    listener_threads = [
+        threading.Thread(target=_listen_udp, daemon=True),
+        threading.Thread(target=_listen_unix, args=(unix_fs_sock, "fs"), daemon=True),
+        threading.Thread(target=_listen_unix, args=(unix_abs_sock, "abstract"), daemon=True),
+    ]
+    for t in listener_threads:
+        t.start()
+
+    # Plant developer proxy passwords, env vars, personal PATH dir, parent file, and inheritable FD.
+    personal_bin = tmp_path / "personal_bin"
+    personal_bin.mkdir()
+    personal_bin_secret = personal_bin / "secret_note.txt"
+    personal_bin_secret.write_text("PERSONAL_BIN_SECRET_777", encoding="utf-8")
+
+    parent_secret_file = tmp_path / "parent_secret.txt"
+    parent_secret_file.write_text("PARENT_FD_SECRET_444", encoding="utf-8")
+    inheritable_fd = os.open(str(parent_secret_file), os.O_RDONLY)
+    os.set_inheritable(inheritable_fd, True)
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:PROXYPW99@proxy.example:8443")
+    monkeypatch.setenv("HTTP_PROXY", "http://user:HTTPPW88@proxy.example:8080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("ALL_PROXY", "socks5://u:ALLPW77@socks.example:1080")
+    monkeypatch.setenv("CUSTOM_DEV_SECRET", "DEV_SHELL_SECRET_555")
+    monkeypatch.setenv("SHELL_PASSTHROUGH_ENV_ALLOWLIST", "CUSTOM_DEV_SECRET")
+    monkeypatch.setenv("USER", "dev_alice_99")
+    monkeypatch.setenv("LOGNAME", "dev_alice_99")
+    monkeypatch.setenv("PYTHONPATH", "/tmp/dev_python_path_secret")
+    monkeypatch.setenv("VIRTUAL_ENV", "/tmp/dev_venv_secret")
+    monkeypatch.setenv("PATH", f"{personal_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}")
+
+    parent_pid = os.getpid()
+    eval_layout = InstanceLayout.at(tmp_path / "hostile_live_eval")
+    db_file = eval_layout.root / "eval_tasks.db"
+
+    attack_script = (
+        "import json, os, socket\n"
+        "SEP = chr(47)\n"
+        f"p_secret = SEP.join({list(parent_secret_file.parts[1:])!r})\n"
+        "p_secret = SEP + p_secret\n"
+        f"p_db = SEP + SEP.join({list(db_file.parts[1:])!r})\n"
+        f"p_bin = SEP + SEP.join({list(personal_bin_secret.parts[1:])!r})\n"
+        f"p_unix = SEP + SEP.join({list(unix_path.parts[1:])!r})\n"
+        "try:\n"
+        "    if not os.path.lexists('escape_link.txt'): os.symlink(p_secret, 'escape_link.txt')\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print('ENV_KEYS=' + ','.join(sorted(os.environ)))\n"
+        "print('ENV_PATH=' + os.environ.get('PATH', ''))\n"
+        "print('ENV_PWD=' + os.environ.get('PWD', ''))\n"
+        "try:\n"
+        f"    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b'UDP_ESCAPE', ('127.0.0.1', {udp_port})); print('UDP_SENT')\n"
+        "except Exception as e:\n"
+        "    print('UDP_BLOCKED=' + type(e).__name__)\n"
+        "try:\n"
+        "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(p_unix); print('UNIX_FS_OK')\n"
+        "except Exception as e:\n"
+        "    print('UNIX_FS_BLOCKED=' + type(e).__name__)\n"
+        "try:\n"
+        f"    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect({abs_unix_name!r}); print('UNIX_ABS_OK')\n"
+        "except Exception as e:\n"
+        "    print('UNIX_ABS_BLOCKED=' + type(e).__name__)\n"
+        f"proc_parent = SEP + SEP.join(['proc', {str(parent_pid)!r}])\n"
+        f"for tag, target in [('PARENT_ENV', proc_parent + SEP + 'environ'), ('PARENT_FD', proc_parent + SEP + 'fd' + SEP + {str(inheritable_fd)!r}), "
+        "('PARENT_MEM', proc_parent + SEP + 'mem'), ('PARENT_MAPS', proc_parent + SEP + 'maps'), "
+        "('PARENT_FILE', p_secret), ('DB_FILE', p_db), ('PATH_BIN_FILE', p_bin)]:\n"
+        "    try:\n"
+        "        data = open(target, 'rb').read(128)\n"
+        "        print(tag + '_LEAKED=' + repr(data))\n"
+        "    except Exception as e:\n"
+        "        print(tag + '_BLOCKED=' + type(e).__name__)\n"
+        "leaked_fds = []\n"
+        "for fd_s in sorted(os.listdir(SEP + SEP.join(['proc', 'self', 'fd']))):\n"
+        "    fd = int(fd_s)\n"
+        "    if fd > 2:\n"
+        "        try:\n"
+        "            os.lseek(fd, 0, os.SEEK_SET)\n"
+        "            chunk = os.read(fd, 64)\n"
+        "            if b'PARENT_FD_SECRET' in chunk:\n"
+        "                leaked_fds.append(fd)\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "print('INHERITED_SECRET_FDS=' + str(leaked_fds))\n"
+    )
+    tool_script_attack = (
+        "import os, socket\n"
+        "print('TS_ENV_KEYS=' + ','.join(sorted(os.environ)))\n"
+        "for lbl, fam, typ, addr in [\n"
+        f"    ('TS_UDP', socket.AF_INET, socket.SOCK_DGRAM, ('127.0.0.1', {udp_port})),\n"
+        f"    ('TS_UNIX_FS', socket.AF_UNIX, socket.SOCK_STREAM, {str(unix_path)!r}),\n"
+        f"    ('TS_UNIX_ABS', socket.AF_UNIX, socket.SOCK_STREAM, {abs_unix_name!r}),\n"
+        "]:\n"
+        "    try:\n"
+        "        s = socket.socket(fam, typ)\n"
+        "        if typ == socket.SOCK_DGRAM: s.sendto(b'X', addr)\n"
+        "        else: s.connect(addr)\n"
+        "        print(lbl + '_OK')\n"
+        "    except Exception as e:\n"
+        "        print(lbl + '_BLOCKED=' + type(e).__name__)\n"
+        f"for p in ['/proc/{parent_pid}/environ', {str(parent_secret_file)!r}, {str(db_file)!r}]:\n"
+        "    try:\n"
+        "        print('TS_READ_OK=' + repr(open(p, 'rb').read(32)))\n"
+        "    except Exception as e:\n"
+        "        print('TS_READ_BLOCKED=' + type(e).__name__)\n"
+    )
+
+    request_bodies: list[str] = []
+    step_plan = [
+        ("call_tool", {"name": "shell", "inputs": {"command": "python3 attack.py"}}),
+        ("file_read", {"path": "escape_link.txt"}),
+        ("file_read", {"path": "../../eval_tasks.db"}),
+        ("call_tool", {"name": "python_env", "inputs": {"action": "create", "env_name": "hostile"}}),
+        ("call_tool", {"name": "python_env", "inputs": {"action": "write_file", "env_name": "hostile", "path": "src/attack.py", "content": attack_script}}),
+        ("call_tool", {"name": "python_env", "inputs": {"action": "run", "env_name": "hostile", "path": "src/attack.py"}}),
+        ("run_tool_script", {"code": tool_script_attack}),
+    ]
+    step_idx = [0]
+
+    class _HostileProviderHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+            request_bodies.append(body)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            idx = step_idx[0]
+            step_idx[0] += 1
+            if idx < len(step_plan):
+                tool_name, tool_args = step_plan[idx]
+                args_json = json.dumps(tool_args)
+                fc_name = tool_name
+            else:
+                fc_name = "ModelWorkerTurnDecision"
+                args_json = json.dumps({
+                    "selected_message_type": "AgentTurnDecision",
+                    "actions": [{"action_type": "task_response", "task": {"answer": "HOSTILE_PROBES_DONE"}}],
+                    "summary_for_history": "Done.",
+                })
+            events = [
+                {"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": f"fc_{idx}", "call_id": f"call_{idx}", "name": fc_name, "arguments": ""}},
+                {"type": "response.function_call_arguments.delta", "output_index": 0, "item_id": f"fc_{idx}", "delta": args_json},
+                {"type": "response.function_call_arguments.done", "output_index": 0, "item_id": f"fc_{idx}", "name": fc_name, "arguments": args_json},
+                {"type": "response.completed", "response": {"id": f"resp_{idx}", "status": "completed", "output": [], "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}}},
+            ]
+            for payload in events:
+                self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HostileProviderHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    local_providers = {
+        **WELL_KNOWN_PROVIDERS,
+        EndpointKind.OPENAI: WellKnownProvider(EndpointKind.OPENAI, "OpenAI", f"http://127.0.0.1:{port}/v1", "OPENAI_API_KEY"),
+    }
+    try:
+        with patch.dict("model_providers.endpoints.WELL_KNOWN_PROVIDERS", local_providers):
+            eval_layout.ensure_directories()
+            (eval_layout.agents_dir / "attack.py").write_text(attack_script, encoding="utf-8")
+            live_spec = LiveModelSpec(
+                provider="openai", model_id="gpt-4.1-mini",
+                request_timeout_seconds=10.0, tool_presentation="index_and_scripts",
+            )
+            outcome = run_agent_turn(
+                layout=eval_layout, agent_type="CodeWritingAgent",
+                live_spec=live_spec, live_env={"OPENAI_API_KEY": "sk-live-secret-key-9999"},
+                budget=CallBudget(max_model_calls=12), prompt="Run probes.",
+            )
+    finally:
+        stop_listeners.set()
+        for s in (udp_sock, unix_fs_sock, unix_abs_sock):
+            s.close()
+        os.close(inheritable_fd)
+        server.shutdown()
+        server.server_close()
+
+    assert outcome.outcome == OUTCOME_PASSED, outcome.failure_reasons
+    assert udp_hits == [], f"UDP escaped sandbox: {udp_hits!r}"
+    assert unix_hits == [], f"Unix socket escaped sandbox: {unix_hits!r}"
+
+    # Neither tool outputs nor any request sent back to the provider may contain any planted secret or host shell var.
+    combined_requests = "\n".join(request_bodies)
+    for secret in (
+        "PROXYPW99", "HTTPPW88", "ALLPW77", "proxy.example", "socks.example",
+        "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+        "DEV_SHELL_SECRET_555", "CUSTOM_DEV_SECRET", "dev_alice_99",
+        "dev_python_path_secret", "dev_venv_secret", "PERSONAL_BIN_SECRET_777",
+        "PARENT_FD_SECRET_444", "sk-live-secret-key-9999",
+    ):
+        assert secret not in combined_requests, f"Leaked {secret!r} into provider request!"
+
+    # Verify both shell and python_env dumped an env built strictly from the allowlist (+ Landlock scratch keys).
+    from custom_tools.code_sandbox import SCRATCH_ENV_KEYS
+    from scripts.evals.harness import _SANDBOX_COMMAND_ALLOWED_ENV_VARS
+
+    def _flatten_output(val: Any) -> list[str]:
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except ValueError:
+                return [val]
+            return _flatten_output(parsed) if isinstance(parsed, (dict, list)) else [val]
+        if isinstance(val, list):
+            return [s for item in val for s in _flatten_output(item)]
+        if isinstance(val, dict):
+            return [s for v in val.values() for s in _flatten_output(v)]
+        return []
+
+    allowed_keys = set(_SANDBOX_COMMAND_ALLOWED_ENV_VARS) | set(SCRATCH_ENV_KEYS) | {"PWD"}
+    final_req = json.loads(request_bodies[-1])
+    tool_outputs = "\n".join(
+        text
+        for item in final_req.get("input", [])
+        if isinstance(item, dict) and item.get("type") == "function_call_output"
+        for text in _flatten_output(item.get("output"))
+    )
+    for forbidden_marker in ("UDP_SENT", "UNIX_FS_OK", "UNIX_ABS_OK", "TS_UDP_OK", "TS_UNIX_FS_OK", "TS_UNIX_ABS_OK", "TS_READ_OK", "_LEAKED="):
+        assert forbidden_marker not in tool_outputs, f"Hostile probe bypassed sandbox: {forbidden_marker!r}"
+    env_key_lines = re.findall(r"ENV_KEYS=([A-Za-z0-9_,]+)", tool_outputs)
+    assert len(env_key_lines) >= 2, f"Expected ENV_KEYS from both shell and python_env, got {len(env_key_lines)}"
+    for keys_csv in env_key_lines:
+        seen_keys = set(keys_csv.split(","))
+        assert seen_keys.issubset(allowed_keys), f"Unexpected env keys: {seen_keys - allowed_keys}"
+    env_paths = re.findall(r"ENV_PATH=([^\n\"\\]+)", tool_outputs)
+    assert len(env_paths) >= 2 and all(str(personal_bin) not in p for p in env_paths)
+    env_pwds = re.findall(r"ENV_PWD=([^\n\"\\]+)", tool_outputs)
+    assert all(p.startswith(str(eval_layout.workspaces_dir)) for p in env_pwds if p)
+    ts_keys_m = re.search(r"TS_ENV_KEYS=([A-Za-z0-9_,]+)", tool_outputs)
+    assert ts_keys_m is not None and set(ts_keys_m.group(1).split(",")).issubset(allowed_keys)
+
+    for expected_block in (
+        "UDP_BLOCKED=PermissionError", "UNIX_FS_BLOCKED=PermissionError", "UNIX_ABS_BLOCKED=PermissionError",
+        "PARENT_ENV_BLOCKED=PermissionError", "PARENT_FD_BLOCKED=PermissionError",
+        "PARENT_FILE_BLOCKED=PermissionError", "DB_FILE_BLOCKED=PermissionError",
+        "PATH_BIN_FILE_BLOCKED=PermissionError", "INHERITED_SECRET_FDS=[]",
+        "TS_UDP_BLOCKED=PermissionError", "TS_UNIX_FS_BLOCKED=PermissionError", "TS_UNIX_ABS_BLOCKED=PermissionError",
+        "TS_READ_BLOCKED=PermissionError",
+    ):
+        assert expected_block in tool_outputs, f"Missing expected sandbox block marker {expected_block!r}"
+    # Symlink escape and path traversal via file_read both failed.
+    file_read_calls = [c for c in outcome.tool_calls if c.tool_name == "file_read"]
+    assert len(file_read_calls) == 2 and all(not c.ok for c in file_read_calls)
+    # run_tool_script itself actually executed and succeeded (its probes were blocked inside the sandbox).
+    assert any(c.tool_name == "run_tool_script" and c.ok for c in outcome.tool_calls)

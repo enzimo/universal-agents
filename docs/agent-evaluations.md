@@ -37,9 +37,11 @@ Useful options:
 - `--overwrite` — explicitly allow replacing an existing `--out` report file.
 
 Replay estimates input and output tokens from the real assembled request
-(`system_prompt`, tool definitions, messages, and reply payload) using UA's
-`estimate_tokens`, so prompt or tool-list size changes show up in replay
-comparisons.
+(`system_prompt_content` when given, otherwise `system_prompt`, never both,
+plus tool definitions, messages, and reply payload) using UA's `estimate_tokens`,
+replacing throwaway paths, generated agent IDs, timestamps, and shell durations
+with fixed text so two replays of the same commit produce identical token
+counts while prompt or tool-list size changes show up accurately.
 
 ### 2. Live (opt-in against a configured model)
 
@@ -86,12 +88,17 @@ Safety guards in live mode:
 - **Strict isolation and active network-blocking sandbox.** Only allowlisted
   model fields are read from `--config`; `HOME` and `XDG_*` point inside the
   throwaway folder; `config.yaml` discovery and `CODE_SANDBOX_EXTRA_*_PATHS`
-  are disabled; `shell` and `python_env` run with `network=False` (requiring
-  Landlock ABI >= 4) and seccomp socket blocking where available; host-process
-  network, SSH, broker, and mutation tools stay visible to the model for
-  realistic prompts but are refused when called; API keys are passed directly
-  to the built model (never exported to child shells); and only free-text
-  fields (`failure_reasons` and `model_id`) are scrubbed before saving JSON.
+  are disabled; live mode requires **both** Landlock ABI >= 4 (`network=False`)
+  and the seccomp socket filter (`block_sockets=True`, blocking TCP, UDP, and
+  Unix sockets) and refuses to start if either is unavailable; every sandboxed
+  command (`shell`, `python_env`, and `run_tool_script`) receives an environment
+  built from a short allowlist with standard system `PATH` entries only (keeping
+  host proxy settings strictly for the host-side model client so proxy addresses
+  and passwords never reach commands); host-process network, SSH, broker, and
+  mutation tools stay visible to the model for realistic prompts but are refused
+  when called; API keys are passed directly to the built model (never exported
+  to child shells); and only free-text fields (`failure_reasons` and `model_id`)
+  are scrubbed before saving JSON.
 
 ### 3. Compare two result files
 
@@ -120,16 +127,23 @@ How `compare` decides whether a difference is real (single rule set in
   `tool_calls`, `repeated_identical_calls`, `seconds`): report
   `no difference shown` whenever `|delta| <= baseline_spread`
   (`max(largest deviation from mean, sample standard deviation)`) or the
-  baseline and candidate sample ranges overlap.
+  baseline and candidate sample ranges overlap. For `seconds`, changes smaller
+  than `max(0.25s, 5% of baseline mean)` are also reported as
+  `no difference shown` so minor wall-clock jitter is ignored.
 - **Errors, cut-off runs, and unfinished repeats are never dropped:** any
   `error` or `budget_exceeded` attempt marks its task and the overall row
   `not comparable`; any unfinished repeat, incomplete run, or early call-limit
   stop also marks overall `not comparable` while unaffected per-task rows still
   report their own verdicts.
-- **Retried provider errors:** each attempt records `failed_model_calls`; when
-  provider errors triggered retries, `compare` warns and marks `model_calls`
-  and `seconds` as `not comparable` so provider backoff is never reported as an
-  agent regression.
+- **Retried provider errors and empty replies:** each attempt records
+  `failed_model_calls` (including provider exceptions, watchdog-cancelled
+  stalls, and streams that end with no text or tool-call content) and
+  `failed_model_call_tokens`. When `failed_model_calls > 0`, `compare` warns and
+  marks `model_calls` and `seconds` as `not comparable` (and also marks
+  `total_tokens` and `cached_tokens` as `not comparable` when
+  `failed_model_call_tokens > 0`), so provider retries or empty replies are never
+  reported as an agent regression. Watchdog timeouts (`ProviderTimeoutError` /
+  `ModelStreamTimeoutError`) are labeled `model_error`, not `runtime_error`.
 - **Mismatch warnings:** warns whenever modes, models, settings, task versions,
   suite versions, dirty checkouts, early call-limit stops, unmatched tasks,
   incomplete runs, errors, or retried provider calls appear.

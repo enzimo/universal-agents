@@ -52,6 +52,10 @@ from ua_kernel.instance_layout import InstanceLayout
 from ua_kernel.model_request_options import (
     OPENAI_CODEX_PROVIDER, XAI_OAUTH_PROVIDER, normalize_litellm_api_mode, normalize_model_provider,
 )
+from ua_kernel.provider_errors import (
+    ModelKeyError, ModelStreamTimeoutError, ProviderConnectivityError, ProviderTimeoutError,
+    classify_provider_error, iter_exception_chain,
+)
 
 _SUPPORTED_LIVE_PROVIDERS = frozenset({"anthropic", "litellm", "openai", "xai"})
 _PERSONAL_SIGNIN_PROVIDERS = frozenset({OPENAI_CODEX_PROVIDER, XAI_OAUTH_PROVIDER})
@@ -84,6 +88,20 @@ _PASS_THROUGH_ENV_VARS = frozenset({
     ENV_CODE_SANDBOX_MODE, "UA_TELEMETRY_BIN", "UA_CEDAR_AUTHORIZER_BINARY",
 })
 _PROXY_ENV_VARS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"})
+_SANDBOX_COMMAND_ALLOWED_ENV_VARS = frozenset({
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SKILLS_DIR", "CI", "DEBIAN_FRONTEND",
+    "GIT_TERMINAL_PROMPT", "PIP_NO_INPUT", "POETRY_NO_INTERACTION", "TERM", "PAGER",
+    "MANPAGER", "GIT_PAGER", "NO_COLOR", "CLICOLOR", "FORCE_COLOR",
+})
+_ESTIMATE_NORMALIZERS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"/tmp/ua-eval-[A-Za-z0-9_-]+"), "/eval-instance"),
+    (re.compile(r"Display Name:\s*[A-Za-z0-9_-]+"), "Display Name: eval-agent-0000"),
+    (re.compile(r"\bagent_id_[0-9a-f]{12}\b"), "agent_id_000000000000"),
+    (re.compile(r"\b\d{8}T\d{6}Z_eval_tu_\d+_\d+_[a-z0-9_]+_[0-9a-f]{16}\b"), "20260101T000000Z_eval_tu_0_0_tool_0000000000000000"),
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b"), "2026-01-01T00:00:00.000000+00:00"),
+    (re.compile(r"Duration Seconds:\s*[0-9.eE+-]+"), "Duration Seconds: 0.0000"),
+    (re.compile(r"\b(eval_[a-z0-9_]+)_r\d+\b"), r"\1_r0"),
+)
 _DIRECT_LITELLM_PROVIDER_ENV_VARS: Mapping[str, str] = {
     "openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openrouter": "OPENROUTER_API_KEY",
     "xai": "XAI_API_KEY", "fireworks_ai": "FIREWORKS_API_KEY", "groq": "GROQ_API_KEY",
@@ -156,18 +174,24 @@ class UsageAccumulator:
     cached_tokens: int = 0
     output_tokens: int = 0
     failed_calls: int = 0
+    failed_call_tokens: int = 0
     last_error: BaseException | None = None
     errors_by_model: dict[int, BaseException] = field(default_factory=dict)
     image_delivered_to_model: bool = False
 
-    def add_usage(self, usage: Mapping[str, Any], *, is_anthropic: bool = False) -> None:
+    def add_usage(self, usage: Mapping[str, Any], *, is_anthropic: bool = False) -> int:
         inp, cached, out = normalize_usage_counts(usage, is_anthropic=is_anthropic)
         self.input_tokens += inp
         self.cached_tokens += cached
         self.output_tokens += out
+        return inp + out
 
-    def record_error(self, model_tag: int, exc: BaseException) -> None:
+    def record_failed_call(self, *, tokens: int = 0) -> None:
         self.failed_calls += 1
+        self.failed_call_tokens += max(0, tokens)
+
+    def record_error(self, model_tag: int, exc: BaseException, *, tokens: int = 0) -> None:
+        self.record_failed_call(tokens=tokens)
         self.last_error = exc
         self.errors_by_model[model_tag] = exc
 
@@ -187,13 +211,23 @@ class UsageAccumulator:
 
 
 def _exception_chain_contains(exc: BaseException, target: BaseException | None) -> bool:
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while target is not None and cur is not None and id(cur) not in seen:
-        if cur is target:
-            return True
-        seen.add(id(cur))
-        cur = cur.__cause__ or cur.__context__
+    return target is not None and any(cur is target for cur in iter_exception_chain(exc))
+
+
+def _is_provider_error(exc: BaseException) -> bool:
+    if any(isinstance(c, (ProviderTimeoutError, ModelStreamTimeoutError, ProviderConnectivityError, ModelKeyError)) for c in iter_exception_chain(exc)):
+        return True
+    cl = classify_provider_error(exc)
+    return cl.timeout or cl.overload or cl.connectivity or cl.key_rejected or cl.model_key
+
+
+def _stream_event_has_content(event: Mapping[str, Any]) -> bool:
+    if event.get("output") is not None:
+        return True
+    if isinstance(start := event.get("contentBlockStart"), Mapping) and isinstance(inner := start.get("start"), Mapping) and isinstance(inner.get("toolUse"), Mapping):
+        return True
+    if isinstance(delta := event.get("contentBlockDelta"), Mapping) and isinstance(inner := delta.get("delta"), Mapping):
+        return isinstance(inner.get("toolUse"), Mapping) or (isinstance(text := inner.get("text"), str) and bool(text.strip()))
     return False
 
 
@@ -245,16 +279,24 @@ def _meter_model(model: Any, *, budget: CallBudget, usage: UsageAccumulator, is_
 
     async def _run_metered(call: Callable[..., AsyncGenerator[Any, None]], *args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
         budget.consume_one()
+        call_tokens, has_content = 0, False
         try:
             async for event in call(*args, **kwargs):
                 if isinstance(event, Mapping):
+                    if _stream_event_has_content(event):
+                        has_content = True
                     meta = event.get("metadata")
                     if isinstance(meta, Mapping) and isinstance(meta.get("usage"), Mapping):
-                        usage.add_usage(meta["usage"], is_anthropic=anthropic_style)
+                        call_tokens += usage.add_usage(meta["usage"], is_anthropic=anthropic_style)
                 yield event
         except Exception as exc:
-            usage.record_error(model_tag, exc)
+            usage.record_error(model_tag, exc, tokens=call_tokens)
             raise
+        except BaseException:
+            usage.record_failed_call(tokens=call_tokens)
+            raise
+        if not has_content:
+            usage.record_failed_call(tokens=call_tokens)
         else:
             usage.record_success(model_tag)
 
@@ -367,15 +409,38 @@ class ScriptedReply:
     error: BaseException | None = None
 
 
+def _normalize_estimate_text(text: str, *, instance_root: str | None = None) -> str:
+    normalized = text
+    if instance_root:
+        for variant in dict.fromkeys((instance_root, str(Path(instance_root).resolve()))):
+            normalized = normalized.replace(variant, "/eval-instance")
+    for pattern, repl in _ESTIMATE_NORMALIZERS:
+        normalized = pattern.sub(repl, normalized)
+    return normalized
+
+
+def _prompt_text_for_estimate(system_prompt: str, system_prompt_content: Any) -> str:
+    if not system_prompt_content:
+        return system_prompt or ""
+    if isinstance(system_prompt_content, str):
+        return system_prompt_content
+    if isinstance(system_prompt_content, Sequence):
+        texts = [b["text"] for b in system_prompt_content if isinstance(b, Mapping) and isinstance(b.get("text"), str)]
+        if texts:
+            return "\n".join(texts)
+    return json.dumps(system_prompt_content, default=str, sort_keys=True)
+
+
 def _estimate_scripted_usage(
-    messages: Sequence[Any], tool_specs: Any, system_prompt: str, system_prompt_content: Any, reply_payloads: Sequence[str],
+    messages: Sequence[Any], tool_specs: Any, system_prompt: str, system_prompt_content: Any,
+    reply_payloads: Sequence[str], *, instance_root: str | None = None,
 ) -> dict[str, int]:
-    parts = [system_prompt] + [
+    parts = [_prompt_text_for_estimate(system_prompt, system_prompt_content)] + [
         json.dumps(x, default=lambda obj: f"<bytes:{len(obj)}>" if isinstance(obj, (bytes, bytearray)) else str(obj), sort_keys=True)
-        for x in (system_prompt_content, tool_specs, list(messages) if messages else None) if x
+        for x in (tool_specs, list(messages) if messages else None) if x
     ]
-    inp = max(1, sum(estimate_tokens(part) for part in parts if part))
-    out = max(1, sum(estimate_tokens(text) for text in reply_payloads if text))
+    inp = max(1, sum(estimate_tokens(_normalize_estimate_text(p, instance_root=instance_root)) for p in parts if p))
+    out = max(1, sum(estimate_tokens(_normalize_estimate_text(t, instance_root=instance_root)) for t in reply_payloads if t))
     return {"inputTokens": inp, "outputTokens": out, "totalTokens": inp + out}
 
 
@@ -483,7 +548,9 @@ class ScriptedEvalModel(Model):
                 {"contentBlockStop": {"contentBlockIndex": 0}},
             ])
             stop_reason = "end_turn"
-        usage = dict(reply.usage) if reply.usage is not None else _estimate_scripted_usage(messages, tool_specs, system_prompt, system_prompt_content, payloads)
+        usage = dict(reply.usage) if reply.usage is not None else _estimate_scripted_usage(
+            messages, tool_specs, system_prompt, system_prompt_content, payloads, instance_root=getattr(self, "_eval_instance_root", None),
+        )
         events.extend([{"messageStop": {"stopReason": stop_reason}}, {"metadata": {"usage": usage, "metrics": {"latencyMs": 1}}}])
         return events
 
@@ -687,13 +754,12 @@ def load_live_model_spec(config_path: str | Path, *, env_file: str | Path | None
 
 
 def require_code_sandbox(env: Mapping[str, str] | None = None) -> None:
-    """Refuse live evaluation runs when the host code sandbox lacks Landlock network isolation."""
+    """Refuse live evaluation runs when Landlock ABI >= 4 or the seccomp socket filter is unavailable."""
     status = code_sandbox_status(env)
     if status.mode == CODE_SANDBOX_OFF or not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
-        raise RuntimeError(
-            f"Live evaluations require an active code sandbox with network isolation (Landlock ABI >= {NETWORK_LANDLOCK_ABI}, "
-            f"got mode={status.mode}, available={status.available}, landlock_abi={status.landlock_abi}): {status.detail}"
-        )
+        raise RuntimeError(f"Live evaluations require an active code sandbox (Landlock ABI >= {NETWORK_LANDLOCK_ABI}, got mode={status.mode}, available={status.available}, abi={status.landlock_abi}): {status.detail}")
+    if not socket_block_available():
+        raise RuntimeError("Live evaluations require the seccomp socket filter (block_sockets) to block UDP and Unix sockets, but it is unavailable on this host.")
 
 
 def _disable_model_retries(model: Any) -> None:
@@ -761,7 +827,7 @@ def validate_live_model_ready(spec: LiveModelSpec, env_values: Mapping[str, str]
 @contextmanager
 def _patch_attempt_models(
     *, model: Any | None, live_spec: LiveModelSpec | None, live_env: Mapping[str, str] | None,
-    budget: CallBudget, usage: UsageAccumulator, is_anthropic_usage: bool | None,
+    budget: CallBudget, usage: UsageAccumulator, is_anthropic_usage: bool | None, instance_root: str | None = None,
 ) -> Iterator[None]:
     import custom_agents.strands_agent as strands_agent_mod
     import custom_agents.strands_model_factory as factory_mod
@@ -774,6 +840,8 @@ def _patch_attempt_models(
             built = copy.copy(model)
             if isinstance(getattr(model, "config", None), Mapping):
                 built.config = dict(model.config)
+            if instance_root is not None:
+                built._eval_instance_root = instance_root
         elif live_spec is not None:
             cfg = replace(
                 factory_cfg,
@@ -793,16 +861,29 @@ def _patch_attempt_models(
         yield
 
 
+def _safe_sandbox_path(raw_path: str | None) -> str:
+    entries = [
+        r for raw in str(raw_path or "").split(os.pathsep)
+        if raw and os.path.isabs(raw) and ".." not in Path(raw).parts
+        and ((r := os.path.realpath(raw)) in {"/bin", "/sbin"} or r.startswith("/usr/"))
+    ]
+    return os.pathsep.join(dict.fromkeys(entries)) if entries else "/usr/local/bin:/usr/bin:/bin"
+
+
 @contextmanager
-def _patch_code_sandbox_no_network() -> Iterator[None]:
-    """Force network=False, unconfined=False, and seccomp socket blocking on eval commands."""
+def _patch_code_sandbox_no_network(*, require_socket_block: bool = False) -> Iterator[None]:
+    """Force allowlisted command env, network=False, unconfined=False, and seccomp socket blocking."""
     import custom_tools.code_sandbox as code_sandbox_mod
     import custom_tools.non_interactive_shell as shell_mod
 
-    raw_prepare, use_socket_block = code_sandbox_mod.prepare_sandboxed_command, socket_block_available()
+    raw_prepare, use_socket_block = code_sandbox_mod.prepare_sandboxed_command, require_socket_block or socket_block_available()
 
     def _isolated_prepare(*args: Any, **kwargs: Any) -> Any:
-        kwargs.update({"network": False, "unconfined": False, **({"block_sockets": True} if use_socket_block else {})})
+        cmd_env = {k: str(v) for k, v in (kwargs.get("env") or {}).items() if k in _SANDBOX_COMMAND_ALLOWED_ENV_VARS}
+        cmd_env["PATH"] = _safe_sandbox_path(cmd_env.get("PATH"))
+        src = os.environ if kwargs.get("settings_env") is None else kwargs["settings_env"]
+        safe_settings = {k: src[k] for k in (ENV_CODE_SANDBOX_MODE, "TEAM_INSTANCE_ROOT", "SECURE_TOOL_BROKER_CREDENTIALS_DIR") if k in src}
+        kwargs.update({"env": cmd_env, "settings_env": safe_settings, "network": False, "unconfined": False, **({"block_sockets": True} if use_socket_block else {})})
         return raw_prepare(*args, **kwargs)
 
     with patch.object(code_sandbox_mod, "prepare_sandboxed_command", _isolated_prepare), patch.object(
@@ -827,6 +908,7 @@ class TurnExecutionOutcome:
     agent: Any | None = None
     image_delivered_to_model: bool = False
     failed_model_calls: int = 0
+    failed_model_call_tokens: int = 0
 
 
 def _extract_answer_text(response_content: Any, sent_messages: Sequence[Any]) -> str:
@@ -907,9 +989,9 @@ def run_agent_turn(
         config["plugins"] = [*list(config.get("plugins") or ()), hook, isolation_plugin]
         started, agent, response, turn_exc = time.perf_counter(), None, None, None
         try:
-            with _patch_code_sandbox_no_network(), _patch_attempt_models(
+            with _patch_code_sandbox_no_network(require_socket_block=is_live), _patch_attempt_models(
                 model=model, live_spec=live_spec, live_env=live_env,
-                budget=budget, usage=usage, is_anthropic_usage=is_anthropic_usage,
+                budget=budget, usage=usage, is_anthropic_usage=is_anthropic_usage, instance_root=str(layout.root),
             ):
                 agent = create_strands_agent(config)
                 agent.team_comms = SimpleNamespace(send_message=_capture_send)
@@ -954,8 +1036,9 @@ def run_agent_turn(
         if budget.exceeded or isinstance(turn_exc, EvalBudgetExceededError):
             outcome, answer_text, failure_reasons = OUTCOME_BUDGET_EXCEEDED, "", ["model_call_budget_exceeded"]
         elif turn_exc is not None:
-            is_model = _exception_chain_contains(turn_exc, usage.last_error)
-            err_obj = usage.last_error if is_model and usage.last_error is not None else turn_exc
+            from_metered = _exception_chain_contains(turn_exc, usage.last_error)
+            is_model = from_metered or _is_provider_error(turn_exc)
+            err_obj = usage.last_error if from_metered and usage.last_error is not None else turn_exc
             label = "model_error" if is_model else "runtime_error"
             outcome, answer_text, failure_reasons = OUTCOME_ERROR, "", [format_exception_failure_reason(err_obj, label=label)]
         elif (main_err := usage.main_model_error(agent)) is not None:
@@ -973,8 +1056,11 @@ def run_agent_turn(
             model_calls=budget.model_calls - calls_before, tool_calls=list(hook.calls),
             repeated_identical_calls=hook.repeated_identical_calls, seconds=time.perf_counter() - started,
             sent_messages=sent_messages, agent=agent, image_delivered_to_model=usage.image_delivered_to_model,
-            failed_model_calls=usage.failed_calls,
+            failed_model_calls=usage.failed_calls, failed_model_call_tokens=usage.failed_call_tokens,
         )
 
-    with isolated_eval_environment(layout, allow_proxy=(model is None and live_spec is not None)):
+    is_live = model is None and live_spec is not None
+    with isolated_eval_environment(layout, allow_proxy=is_live):
+        if is_live:
+            require_code_sandbox()
         return asyncio.run(_run())

@@ -116,7 +116,9 @@ def _run_suite(
                     repeat_index=repeat_index, outcome=final_outcome, passed=(final_outcome == schema.OUTCOME_PASSED),
                     failure_reasons=reasons, input_tokens=outcome.input_tokens, cached_tokens=outcome.cached_tokens,
                     output_tokens=outcome.output_tokens, model_calls=outcome.model_calls,
-                    failed_model_calls=outcome.failed_model_calls, tool_calls=len(outcome.tool_calls),
+                    failed_model_calls=outcome.failed_model_calls,
+                    failed_model_call_tokens=outcome.failed_model_call_tokens,
+                    tool_calls=len(outcome.tool_calls),
                     repeated_identical_calls=outcome.repeated_identical_calls, seconds=outcome.seconds,
                 )
             except Exception as exc:  # noqa: BLE001 - one task failure must not abort the remaining suite

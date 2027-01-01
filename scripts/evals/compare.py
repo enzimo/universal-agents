@@ -8,8 +8,12 @@ Decision rules (single source of truth):
 - Per-task completion: >= 3 repeats/side, ``|delta| * min(n_b, n_c) > 1``, two-sided Fisher exact ``p <= 0.10``
   (no continuous spread gate on binary 0/1 outcomes).
 - Overall completion & numeric metrics: >= 3 repeats/side, ``|delta| > baseline_spread``, non-overlapping ranges
-  (overall completion also requires ``|delta| * min(n_b, n_c) > 1``).
-- Provider retries: when ``failed_model_calls > 0``, ``model_calls`` and ``seconds`` are ``not comparable`` and warned.
+  (overall completion also requires ``|delta| * min(n_b, n_c) > 1``; ``seconds`` also requires
+  ``|delta| >= max(MIN_SECONDS_ABS_DELTA, MIN_SECONDS_REL_DELTA * |baseline_mean|)`` so sub-250 ms or <5% timing
+  jitter is reported as ``no difference shown``).
+- Provider retries: when ``failed_model_calls > 0``, ``model_calls`` and ``seconds`` are ``not comparable`` and warned;
+  when a failed or empty call also consumed tokens (``failed_model_call_tokens > 0``), ``total_tokens`` and
+  ``cached_tokens`` are ``not comparable`` too.
 """
 
 from __future__ import annotations
@@ -25,6 +29,8 @@ from scripts.evals.schema import OUTCOME_BUDGET_EXCEEDED, OUTCOME_ERROR, EvalRun
 MIN_REPEATS_FOR_DECISION = 3
 RECOMMENDED_REPEATS = 5
 FISHER_ALPHA = 0.10
+MIN_SECONDS_ABS_DELTA = 0.25
+MIN_SECONDS_REL_DELTA = 0.05
 
 VERDICT_NO_DIFFERENCE = "no difference shown"
 VERDICT_IMPROVED = "improved"
@@ -38,6 +44,7 @@ _NUMERIC_METRICS: tuple[tuple[str, str, int], ...] = (
     ("tool_calls", "lower", 2), ("repeated_identical_calls", "lower", 2), ("seconds", "lower", 3),
 )
 _RETRY_AFFECTED_METRICS = frozenset({"model_calls", "seconds"})
+_RETRY_TOKEN_METRICS = frozenset({"total_tokens", "cached_tokens"})
 
 
 @dataclass(frozen=True)
@@ -133,6 +140,12 @@ def _retry_incomparable_verdict(base: Sequence[TaskAttemptResult], cand: Sequenc
     return "not comparable: " + "; ".join(parts) if parts else None
 
 
+def _retry_affected_metrics(base: Sequence[TaskAttemptResult], cand: Sequence[TaskAttemptResult]) -> frozenset[str]:
+    if any(int(item.failed_model_call_tokens) > 0 for item in (*base, *cand)):
+        return _RETRY_AFFECTED_METRICS | _RETRY_TOKEN_METRICS
+    return _RETRY_AFFECTED_METRICS
+
+
 def _overall_incomparable_verdict(
     baseline: EvalRunReport, candidate: EvalRunReport, matched_tasks: Sequence[str],
     base_by_task: dict[str, list[TaskAttemptResult]], cand_by_task: dict[str, list[TaskAttemptResult]],
@@ -192,6 +205,7 @@ def _compare_numeric_metric(
     base_mean = statistics.fmean(baseline) if baseline else 0.0
     cand_mean = statistics.fmean(candidate) if candidate else 0.0
     delta, spread = cand_mean - base_mean, baseline_spread(baseline)
+    min_delta = max(MIN_SECONDS_ABS_DELTA, MIN_SECONDS_REL_DELTA * abs(base_mean)) if metric == "seconds" else 0.0
 
     if incomparable is not None:
         verdict = incomparable
@@ -199,6 +213,7 @@ def _compare_numeric_metric(
         len(baseline) < MIN_REPEATS_FOR_DECISION
         or len(candidate) < MIN_REPEATS_FOR_DECISION
         or abs(delta) <= spread
+        or abs(delta) < min_delta
         or _ranges_overlap(baseline, candidate)
     ):
         verdict = VERDICT_NO_DIFFERENCE
@@ -265,7 +280,8 @@ def _collect_warnings(
         if (problem := _incomparable_verdict(base_by_task[tid], cand_by_task[tid])) is not None:
             warnings.append(f"Task {tid!r} is {problem}.")
         if (retry_note := _retry_incomparable_verdict(base_by_task[tid], cand_by_task[tid])) is not None:
-            warnings.append(f"Task {tid!r} call count and time are {retry_note}.")
+            affected = "call count, time, and tokens" if _RETRY_TOKEN_METRICS <= _retry_affected_metrics(base_by_task[tid], cand_by_task[tid]) else "call count and time"
+            warnings.append(f"Task {tid!r} {affected} are {retry_note}.")
     if only_in_baseline:
         warnings.append("Tasks only in baseline (excluded from overall): " + ", ".join(only_in_baseline) + ".")
     if only_in_candidate:
@@ -299,6 +315,7 @@ def _compare_task_group(
 ) -> TaskComparison:
     incomparable = _incomparable_verdict(base_attempts, cand_attempts)
     retry_note = _retry_incomparable_verdict(base_attempts, cand_attempts)
+    retry_metrics = _retry_affected_metrics(base_attempts, cand_attempts)
     completion = _compare_completion(
         baseline_passed=sum(1 for x in base_attempts if x.passed), baseline_total=len(base_attempts),
         candidate_passed=sum(1 for x in cand_attempts if x.passed), candidate_total=len(cand_attempts),
@@ -310,7 +327,7 @@ def _compare_task_group(
         name: _compare_numeric_metric(
             name, direction, [_metric_value(x, name) for x in base_attempts], [_metric_value(x, name) for x in cand_attempts],
             completion_delta=completion.delta,
-            incomparable=incomparable or (retry_note if name in _RETRY_AFFECTED_METRICS else None),
+            incomparable=incomparable or (retry_note if name in retry_metrics else None),
         )
         for name, direction, _prec in _NUMERIC_METRICS
     }
@@ -334,6 +351,7 @@ def _compare_overall(
     cand_all = [attempt for tid in matched_tasks for attempt in cand_by_task[tid]]
     incomparable = _overall_incomparable_verdict(baseline, candidate, matched_tasks, base_by_task, cand_by_task)
     retry_note = _retry_incomparable_verdict(base_all, cand_all)
+    retry_metrics = _retry_affected_metrics(base_all, cand_all)
     base_rates = [sum(1 for t in matched_tasks if base_by_task[t][i].passed) / len(matched_tasks) for i in range(base_n)]
     cand_rates = [sum(1 for t in matched_tasks if cand_by_task[t][i].passed) / len(matched_tasks) for i in range(cand_n)]
     completion = _compare_completion(
@@ -347,7 +365,7 @@ def _compare_overall(
             [sum(_metric_value(base_by_task[t][i], name) for t in matched_tasks) for i in range(base_n)],
             [sum(_metric_value(cand_by_task[t][i], name) for t in matched_tasks) for i in range(cand_n)],
             completion_delta=completion.delta,
-            incomparable=incomparable or (retry_note if name in _RETRY_AFFECTED_METRICS else None),
+            incomparable=incomparable or (retry_note if name in retry_metrics else None),
         )
         for name, direction, _prec in _NUMERIC_METRICS
     }

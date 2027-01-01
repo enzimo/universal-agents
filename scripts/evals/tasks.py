@@ -307,12 +307,12 @@ def _failing_check_script() -> str:
 
 def _executed_failing_check_script(outcome: TurnExecutionOutcome, _layout: InstanceLayout, _tid: str) -> list[str]:
     for call in outcome.tool_calls:
-        if call.tool_name != "shell" or call.ok:
+        if call.tool_name != "shell":
             continue
         cmd = str(call.inputs.get("command") or "")
         if "run_checks.py" in cmd and re.search(r"\bpython3?\b|\./run_checks\.py", cmd):
             return []
-    return ["shell did not execute run_checks.py and observe its failing exit"]
+    return ["shell did not execute run_checks.py"]
 
 
 def _long_document_text() -> str:
