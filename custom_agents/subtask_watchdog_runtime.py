@@ -27,6 +27,7 @@ from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_terminalization_runtime import failure_reply_in_flight, mark_requester_notified_best_effort, mark_turn_finalized_best_effort, run_fail_task
 from storage.team_custody_rules import valid_custody_token
 from storage.task_records import TaskInfo
+from storage.task_runtime_state import is_task_finished_for_manager
 from storage.delegated_task_repository import DELEGATED_QUEUED, DELEGATED_RUNNING
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
 from id_generation import new_id
@@ -1791,7 +1792,9 @@ async def _recover_stalled_subtasks(self) -> None:
         self.task_manager.list_task_infos
     ):
         if await self.task_manager.operations_runtime.run(
-            self.task_manager.is_terminal_state, task_info.state
+            partial(is_task_finished_for_manager, self.task_manager),
+            task_info.task.task_id,
+            task_info.state,
         ):
             continue
         if (

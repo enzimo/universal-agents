@@ -1078,14 +1078,9 @@ def _settled_status(task_manager: Any, task_id: str) -> str | None:
         return HANDBACK_STATUS_CLOSED_CANCELLED
     info = task_manager.get_task_info(task_id)
     if info is not None:
-        from custom_messages.enums import is_subtask_terminal_state
+        from storage.task_runtime_state import is_task_finished_for_manager
 
-        is_done = (
-            is_subtask_terminal_state(info.state)
-            if task_manager.get_parent_task_id(task_id) is not None
-            else task_manager.is_terminal_state(info.state)
-        )
-        if is_done:
+        if is_task_finished_for_manager(task_manager, task_id, info.state):
             return HANDBACK_STATUS_CLOSED_FINISHED
     return None
 

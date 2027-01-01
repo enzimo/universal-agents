@@ -211,7 +211,6 @@ async def _fail_delegated_subtask_after_pause_resolution(
             ProgressState.IN_PROGRESS,
             ProgressState.WAITING,
             ProgressState.PAUSED,
-            ProgressState.PARTIAL,
             ProgressState.RETRYING,
             ProgressState.UNDEFINED,
         },

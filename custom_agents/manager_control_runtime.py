@@ -37,6 +37,7 @@ from custom_messages.contracts.control_v1 import (
     RuntimeWorkSummary,
 )
 from custom_messages.enums import ProgressState
+from storage.task_runtime_state import is_task_finished_for_manager
 
 
 @dataclass(frozen=True)
@@ -156,7 +157,9 @@ async def _runtime_work_roots(agent: Any, canonical_user_id: str) -> list[Any]:
         task_manager.list_task_infos
     ):
         if await task_manager.operations_runtime.run(
-            task_manager.is_terminal_state, task_info.state
+            partial(is_task_finished_for_manager, task_manager),
+            task_info.task.task_id,
+            task_info.state,
         ):
             continue
         if not _runtime_work_owner_matches(task_info, canonical_user_id):

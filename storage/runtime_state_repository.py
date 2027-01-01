@@ -15,7 +15,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     decode_runtime_snapshot,
 )
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
-from custom_messages.enums import ProgressState
+from custom_messages.enums import ProgressState, is_subtask_terminal_state
 from custom_messages.wire.authority_bindings import is_schedule_permit_binding
 from storage.schedule_worker_repository import ScheduleWorkerRepository
 from storage.schedule_occurrences import ensure_occurrence_schema
@@ -1863,6 +1863,21 @@ class _RelationalRuntimeStateRepository:
             for section, record_id in existing.keys() - records.keys():
                 conn.execute(f"DELETE FROM active_task_runtime_records WHERE owner_agent_id = {bind} AND section = {bind} AND record_id = {bind}",
                              (owner_agent_id, section, record_id))
+            delegated_subtask_ids = {
+                record_id
+                for section, record_id in records
+                if section == "subtask_to_parent_map"
+            }
+        else:
+            delegated_subtask_ids = {
+                record_id
+                for section, record_id in existing
+                if section == "subtask_to_parent_map"
+            } | {
+                record_id
+                for section, record_id in records
+                if section == "subtask_to_parent_map"
+            }
         # Competing snapshot owners can admit the same roots in a different
         # model order. Acquire their request-row locks in the same task order
         # before custody checks choose the one holder, instead of deadlocking.
@@ -1887,6 +1902,7 @@ class _RelationalRuntimeStateRepository:
                     team_id,
                     task,
                     previous_state=previous_state,
+                    is_delegated_subtask=record_id in delegated_subtask_ids,
                 )
 
     def _checked_task_snapshot(
@@ -1912,7 +1928,7 @@ class _RelationalRuntimeStateRepository:
 
     def _record_task_outcome(
         self, conn: Any, owner_agent_id: str, team_id: Optional[str], task: TaskSnapshotRecord,
-        *, previous_state: Any,
+        *, previous_state: Any, is_delegated_subtask: bool = False,
     ) -> None:
         """Keep request lifecycle and schedule outcomes in the task's transaction."""
 
@@ -1959,6 +1975,23 @@ class _RelationalRuntimeStateRepository:
                 team_id=team_id,
                 owner_agent_id=owner_agent_id,
                 question_id=task.task_id,
+                now=now_iso,
+            )
+        elif (
+            team_id
+            and is_delegated_subtask
+            and task.state != previous_state
+            and is_subtask_terminal_state(task.state)
+        ):
+            # Delegated subtask records finish in PARTIAL without adding PARTIAL
+            # to TERMINALIZED_TASK_STATES (local root tasks keep PARTIAL runnable).
+            now_iso = datetime.now(timezone.utc).isoformat()
+            close_thread_delegation_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                child_task_id=task.task_id,
                 now=now_iso,
             )
 

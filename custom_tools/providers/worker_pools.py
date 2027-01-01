@@ -381,7 +381,9 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
     task_root = await run(manager.runtime_operations_coordinator.resolve_root_task_id, task_id) if info else None
     if info is None or parent_id is None or task_root != root:
         return _error("That task is not a delegated task of the current request.")
-    if manager.is_terminal_state(info.state) or info.state == ProgressState.PARTIAL:
+    from storage.task_runtime_state import is_task_finished_for_manager
+
+    if is_task_finished_for_manager(manager, task_id, info.state):
         return json.dumps({"task_id": task_id, "status": info.state.value, "note": "Already ended."})
     now = datetime.now(timezone.utc).isoformat()
     from custom_agents.access_runtime import verified_person_id

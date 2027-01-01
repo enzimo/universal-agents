@@ -128,7 +128,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     TaskSnapshotRecord,
 )
 from custom_messages.contracts.task_v1 import access_interrupt_request_ids, entry_written_by_this_task
-from custom_messages.enums import MessageMetaType, ProgressState
+from custom_messages.enums import MessageMetaType, ProgressState, SUBTASK_TERMINAL_STATES
 from custom_messages.records.plans import PlanRecord
 from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
 from storage.tool_setup_run_repository import UnreadableToolSetupRunError
@@ -140,8 +140,6 @@ from storage.tool_setup_run_repository import UnreadableToolSetupRunError
 TERMINAL_STATES = frozenset(
     {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.ABANDONED}
 )
-# Delegated subtask records also finish in PARTIAL when a worker returns a partial result.
-SUBTASK_TERMINAL_STATES = TERMINAL_STATES | frozenset({ProgressState.PARTIAL})
 IDLE_STATES = frozenset(set(ProgressState) - TERMINAL_STATES - RUNNING_STATES)
 
 # Saved statuses these rules read (TaskRuntimeLeaseRecord, RecoverablePauseRecord,

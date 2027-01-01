@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from custom_messages.enums import ProgressState
 
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoverablePauseRecord, RecoveryTaskLink, RuntimeMailboxEventRecord, TaskRuntimeLeaseRecord, TaskStateProjectionRecord, TaskTerminalizationRecord, TurnActionBatchRecord, TurnActionOutboxRecord
+from custom_messages.enums import is_subtask_terminal_state
 from storage.task_records import TaskInfo
 from custom_messages.contracts.task_v1 import TaskQuery
 
@@ -39,6 +40,45 @@ class TaskRuntimeState:
     partial_tool_call_limit_overrides: Dict[str, int] = field(default_factory=dict)
     runtime_resume_directives: Dict[str, str] = field(default_factory=dict)
     human_interaction_blockers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+
+def is_task_finished_in_state(
+    task_state: Optional[TaskRuntimeState],
+    task_id: str,
+    state: Any,
+    *,
+    is_terminal_state: Callable[[Any], bool],
+) -> bool:
+    """Whether ``task_id`` has reached a finished state in ``task_state``.
+
+    Delegated subtask records tracked in ``task_state.subtask_to_parent_map``
+    finish in ``SUBTASK_TERMINAL_STATES`` (including ``ProgressState.PARTIAL``),
+    while local root/runnable tasks keep ``ProgressState.PARTIAL`` non-terminal.
+    """
+    subtask_map = getattr(task_state, "subtask_to_parent_map", None)
+    if subtask_map is not None and task_id in subtask_map:
+        return is_subtask_terminal_state(state)
+    return bool(is_terminal_state(state))
+
+
+def is_task_finished_for_manager(
+    manager: Any,
+    task_id: str,
+    state: Any,
+) -> bool:
+    """Apply the single delegated-vs-local terminal rule for ``task_id`` on ``manager``."""
+    task_state = getattr(manager, "task_state", None)
+    if task_state is None:
+        get_parent = getattr(manager, "get_parent_task_id", None)
+        if callable(get_parent) and get_parent(task_id) is not None:
+            return is_subtask_terminal_state(state)
+    is_terminal = getattr(manager, "is_terminal_state", None)
+    return is_task_finished_in_state(
+        task_state,
+        task_id,
+        state,
+        is_terminal_state=is_terminal if callable(is_terminal) else (lambda _s: False),
+    )
 
 
 

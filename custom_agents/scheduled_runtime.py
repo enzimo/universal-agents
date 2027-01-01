@@ -269,12 +269,14 @@ async def _active_task_for_scheduled_job(
         if task_manager is not None
         else []
     )
-    is_terminal_state = getattr(task_manager, "is_terminal_state", None)
+    from storage.task_runtime_state import is_task_finished_for_manager
+
     for task_info in tasks:
         if not _task_matches_scheduled_job(task_info, scheduled_job_id):
             continue
         state = getattr(task_info, "state", None)
-        if callable(is_terminal_state) and is_terminal_state(state):
+        task_id = str(getattr(getattr(task_info, "task", None), "task_id", "") or "")
+        if task_manager is not None and is_task_finished_for_manager(task_manager, task_id, state):
             continue
         return task_info
     return None

@@ -9,6 +9,7 @@ from storage.task_runtime_state import (
     TurnStartNotes,
     add_runtime_resume_directive,
     forget_task_records,
+    is_task_finished_for_manager,
     release_turn_start_notes,
 )
 from custom_agents.task_state_transitions import (
@@ -2610,12 +2611,9 @@ class TaskManager(
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:
             return False
-        is_terminal_fn = (
-            is_subtask_terminal_state
-            if task_id in self.task_state.subtask_to_parent_map
-            else self.is_terminal_state
-        )
-        if is_terminal_fn(new_state) and not is_terminal_fn(previous_state):
+        if is_task_finished_for_manager(self, task_id, new_state) and not is_task_finished_for_manager(
+            self, task_id, previous_state
+        ):
             self.lifecycle_callbacks.run_terminal_callbacks(
                 task_id, new_state, timestamp, logger=self.logger
             )

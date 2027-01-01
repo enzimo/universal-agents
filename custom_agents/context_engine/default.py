@@ -574,11 +574,18 @@ class DefaultContextEngine:
         if callable(list_for_root):
             held_tasks = list(list_for_root(root_task_id, active_only=False) or ())
             # Prefer an active task carrying a WorkerHandoffPacketV1, then any task for this root.
-            is_terminal = getattr(self.task_manager, "is_terminal_state", None)
+            from storage.task_runtime_state import is_task_finished_for_manager
+
             ordered = sorted(
                 held_tasks,
                 key=lambda info: (
-                    1 if (callable(is_terminal) and is_terminal(getattr(info, "state", None))) else 0,
+                    1
+                    if is_task_finished_for_manager(
+                        self.task_manager,
+                        str(getattr(getattr(info, "task", None), "task_id", "") or ""),
+                        getattr(info, "state", None),
+                    )
+                    else 0,
                 ),
             )
             for info in ordered:

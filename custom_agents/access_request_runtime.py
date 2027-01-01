@@ -638,10 +638,12 @@ DECIDED_ACCESS_CHECK_SECONDS = 60.0
 def _access_waits(agent: Any) -> list[tuple[str, list[str]]]:
     """This agent's unfinished tasks that wait on access requests, with their request ids."""
 
+    from storage.task_runtime_state import is_task_finished_for_manager
+
     manager = agent.task_manager
     waits = []
     for info in manager.list_task_infos():
-        if manager.is_terminal_state(info.state):
+        if is_task_finished_for_manager(manager, info.task.task_id, info.state):
             continue
         blocker = TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker(manager, info.task.task_id)
         if blocker and blocker.get("kind") == ACCESS_REQUEST_BLOCKER:
@@ -652,11 +654,14 @@ def _access_waits(agent: Any) -> list[tuple[str, list[str]]]:
 def _unfinished_confirmed_task_ids(agent: Any) -> list[str]:
     """This agent's unfinished tasks whose custody confirmation has already cleared."""
 
+    from storage.task_runtime_state import is_task_finished_for_manager
+
     manager = agent.task_manager
     return [
         info.task.task_id
         for info in manager.list_task_infos()
-        if not manager.is_terminal_state(info.state) and not getattr(info, "awaiting_custody", False)
+        if not is_task_finished_for_manager(manager, info.task.task_id, info.state)
+        and not getattr(info, "awaiting_custody", False)
     ]
 
 
