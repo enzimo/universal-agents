@@ -19,10 +19,14 @@ provenance here. These crates remain dependencies, outside our workspace members
 The changes are limited to:
 
 - Both normalized `Cargo.toml` files require ZIP 9.1.3.
+- AnyDoc `src/formats/pdf.rs` calls `pdf_inspector::process_pdf_mem_with_options`
+  with `remove_page_numbers: false` and `strip_headers_footers: false` so PDF
+  text blocks starting with `Page N ...` or short multi-page layouts are never
+  deleted silently.
 - Calamine propagates ZIP filename decoding errors in its path cache and
   picture readers. This backports the Rust changes in upstream commit
   [`c15fefe995e890da206b58542b4e45190f564f30`](https://github.com/tafia/calamine/commit/c15fefe995e890da206b58542b4e45190f564f30).
-  Its existing quick-xml version is retained. No AnyDoc Rust source is changed.
+  Its existing quick-xml version is retained.
 
 Run `python scripts/check_vendored_rust.py` to download the original archives,
 verify their checksums, and compare every copied file against the explicit

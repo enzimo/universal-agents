@@ -1302,7 +1302,7 @@ def _plan_inspect_attachment(
         validate_start_char(args.get("start_char", 0))
     except ValueError:
         return ()
-    attachment_id = _non_empty_str(args.get("attachment_id"))
+    attachment_id = _trimmed_str(args.get("attachment_id"))
     path = _non_empty_str(args.get("path"))
     copy_to_workspace = parse_bool_arg(args.get("copy_to_workspace"), default=False)
     if attachment_id:

@@ -26,10 +26,15 @@ from custom_tools.code_sandbox import (
     document_conversion_sandbox_refusal,
 )
 from custom_tools.document_conversion import (
+    DEFAULT_CONVERSION_TIMEOUT_SECONDS,
+    MAX_CONCURRENT_CONVERSIONS,
+    MAX_CONVERSION_MEMORY_BYTES,
+    MAX_CONVERTED_MARKDOWN_BYTES,
     REASON_ANYDOC_UNAVAILABLE,
     REASON_CONVERSION_BUSY,
     REASON_CONVERSION_CANCELLED,
     REASON_CONVERSION_FAILED,
+    REASON_CONVERSION_START_FAILED,
     REASON_CONVERSION_TIMEOUT,
     REASON_DOCUMENT_TOO_COMPLEX,
     REASON_OUTPUT_TOO_LARGE,
@@ -167,6 +172,62 @@ def test_classify_legacy_ole_suffix_with_text_mime_respects_magic_bytes() -> Non
             header=b"not ole",
         )
         assert binary_ct.mode == "convertible"
+
+    # RTF, OOXML ZIP, and PDF bytes wearing a .doc extension stay convertible even with text/* MIME types.
+    rtf_doc_text_rtf = classify_document(
+        filename="memo.doc",
+        content_type="text/rtf",
+        header=b"{\\rtf1\\ansi Hello}",
+    )
+    assert rtf_doc_text_rtf.mode == "convertible"
+    assert rtf_doc_text_rtf.format_name == "rtf"
+
+    rtf_doc_text_rtf_no_header = classify_document(
+        filename="memo.doc",
+        content_type="text/rtf",
+    )
+    assert rtf_doc_text_rtf_no_header.mode == "convertible"
+    assert rtf_doc_text_rtf_no_header.format_name == "rtf"
+
+    rtf_doc_text_plain = classify_document(
+        filename="memo.doc",
+        content_type="text/plain",
+        header=b"{\\rtf1\\ansi Hello}",
+    )
+    assert rtf_doc_text_plain.mode == "convertible"
+    assert rtf_doc_text_plain.format_name == "rtf"
+
+    zip_doc_text_plain = classify_document(
+        filename="memo.doc",
+        content_type="text/plain",
+        header=b"PK\x03\x04\x14\x00\x00\x00",
+    )
+    assert zip_doc_text_plain.mode == "convertible"
+
+    pdf_doc_text_plain = classify_document(
+        filename="memo.doc",
+        content_type="text/plain",
+        header=b"%PDF-1.7\n",
+    )
+    assert pdf_doc_text_plain.mode == "convertible"
+    assert pdf_doc_text_plain.is_pdf is True
+
+    # Extensionless text/plain files with PDF or RTF bytes decide by their bytes before falling back to text.
+    extless_rtf = classify_document(
+        filename="attachment",
+        content_type="text/plain",
+        header=b"{\\rtf1\\ansi Body}",
+    )
+    assert extless_rtf.mode == "convertible"
+    assert extless_rtf.format_name == "rtf"
+
+    extless_pdf = classify_document(
+        filename="attachment",
+        content_type="text/plain",
+        header=b"%PDF-1.4\n",
+    )
+    assert extless_pdf.mode == "convertible"
+    assert extless_pdf.is_pdf is True
 
 
 def test_classify_uses_mime_type_when_suffix_is_missing_or_unknown() -> None:
@@ -454,7 +515,25 @@ def test_page_markdown_max_part_with_full_outline_stays_below_default_tool_resul
     )
     part = page_markdown(sections, start_char=0, max_chars=12000, is_pdf=True)
     assert len(part["outline"]) == MAX_OUTLINE_ENTRIES
-    wrapped = tool_result("success", {"inspection": {"kind": "document_markdown", **part}})
+    # Use the exact inspect_user_attachment 'converted_markdown' payload shape (no 'cached' field).
+    inspection = {"kind": "converted_markdown", "format": "pdf", **part}
+    assert "cached" not in inspection
+    wrapped = tool_result(
+        "success",
+        {
+            "attachment": {
+                "attachment_id": "att_token_budget_check",
+                "filename": "long_multilingual_report.pdf",
+                "content_type": "application/pdf",
+                "kind": "document",
+                "size_bytes": len(sections.encode("utf-8")),
+                "sha256": hashlib.sha256(sections.encode("utf-8")).hexdigest(),
+            },
+            "bytes_returned_inline": 0,
+            "binary_bytes_included": False,
+            "inspection": inspection,
+        },
+    )
     rendered = wrapped["content"][0]["text"]
     limit = AGENT_DEFAULTS.max_tool_result_tokens_per_call.value
     assert limit is not None
@@ -874,9 +953,16 @@ def test_conversion_refuses_when_anydoc_or_sandbox_unavailable_never_runs_unconf
 def test_conversion_handles_timeout_cancel_output_limit_memory_limit_and_pdf_no_text(
     tmp_path: Path,
 ) -> None:
+    from old_file_cleanup import CONVERSION_STAGING_PREFIX, converted_documents_staging_dir
+
     _require_strict_sandbox()
     cache_dir = tmp_path / "cache"
+    staging_dir = converted_documents_staging_dir(cache_dir)
     settings_env = {ENV_CODE_SANDBOX_MODE: "required"}
+
+    def _assert_no_staging_leftovers() -> None:
+        if staging_dir.exists():
+            assert list(staging_dir.glob(f"{CONVERSION_STAGING_PREFIX}*")) == []
 
     # 1. Timeout.
     slow_bin = _write_fake_anydoc(
@@ -895,8 +981,9 @@ def test_conversion_handles_timeout_cancel_output_limit_memory_limit_and_pdf_no_
     assert timed_out.reason == REASON_CONVERSION_TIMEOUT
     assert timed_out.next_step
     assert not list(cache_dir.rglob("*.md"))
+    _assert_no_staging_leftovers()
 
-    # 2. Cancellation.
+    # 2. Cancellation (both before start and mid-flight).
     cancel = threading.Event()
     cancel.set()
     cancelled = convert_document_to_markdown(
@@ -909,6 +996,23 @@ def test_conversion_handles_timeout_cancel_output_limit_memory_limit_and_pdf_no_
     )
     assert cancelled.ok is False
     assert cancelled.reason == REASON_CONVERSION_CANCELLED
+    _assert_no_staging_leftovers()
+
+    cancel_live = threading.Event()
+    cancel_thread = threading.Thread(target=lambda: (time.sleep(0.1), cancel_live.set()), daemon=True)
+    cancel_thread.start()
+    cancelled_live = convert_document_to_markdown(
+        b"cancel-live",
+        staging_extension=".docx",
+        cache_dir=cache_dir,
+        anydoc_binary=slow_bin,
+        settings_env=settings_env,
+        cancel_event=cancel_live,
+    )
+    cancel_thread.join(timeout=2.0)
+    assert cancelled_live.ok is False
+    assert cancelled_live.reason == REASON_CONVERSION_CANCELLED
+    _assert_no_staging_leftovers()
 
     # 3. Output limit (RLIMIT_FSIZE / SIGXFSZ) — must not cache partial output.
     big_out_bin = _write_fake_anydoc(
@@ -957,6 +1061,7 @@ with open(out_path, "wb") as f:
     )
     assert exact_ok.ok is True
     assert len(exact_ok.markdown) == 4096
+    _assert_no_staging_leftovers()
 
     one_over = convert_document_to_markdown(
         b"4097",
@@ -1037,6 +1142,241 @@ sys.exit(1)
     inspection = failed.to_error_inspection()
     assert inspection["kind"] == "conversion_error"
     assert inspection["reason"] == REASON_CONVERSION_FAILED
+    _assert_no_staging_leftovers()
+
+
+def test_conversion_host_errors_and_non_scanned_pdf_empty_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """spawn_error and ENOSPC ask to try again; only image-only PDFs are called scanned."""
+
+    from custom_tools.shell_execution import ProcessResult
+
+    _require_strict_sandbox()
+    cache_dir = tmp_path / "cache"
+    settings_env = {ENV_CODE_SANDBOX_MODE: "required"}
+
+    # (1) spawn_error handled before stderr markers (even with ENOMEM text in stderr).
+    dummy_bin = _write_fake_anydoc(tmp_path / "dummy.py", "pass\n")
+    monkeypatch.setattr(
+        "custom_tools.document_conversion.run_process",
+        lambda *_a, **_kw: ProcessResult(
+            exit_code=1,
+            stdout="",
+            stderr="[Errno 12] Cannot allocate memory",
+            termination_reason="spawn_error",
+            duration_seconds=0.01,
+        ),
+    )
+    spawn_failed = convert_document_to_markdown(
+        b"doc-spawn-err",
+        staging_extension=".docx",
+        cache_dir=cache_dir,
+        anydoc_binary=dummy_bin,
+        settings_env=settings_env,
+    )
+    assert spawn_failed.ok is False
+    assert spawn_failed.reason == REASON_CONVERSION_START_FAILED
+    assert "try inspecting the file again shortly" in spawn_failed.next_step.lower()
+    assert "too large or complex" not in spawn_failed.error.lower()
+
+    # (2) os error 28 / ENOSPC maps to temp_storage_unavailable with try again shortly.
+    monkeypatch.setattr(
+        "custom_tools.document_conversion.run_process",
+        lambda *_a, **_kw: ProcessResult(
+            exit_code=1,
+            stdout="",
+            stderr="anydoc: No space left on device (os error 28)\n",
+            termination_reason="exited",
+            duration_seconds=0.02,
+        ),
+    )
+    enospc = convert_document_to_markdown(
+        b"doc-enospc",
+        staging_extension=".docx",
+        cache_dir=cache_dir,
+        anydoc_binary=dummy_bin,
+        settings_env=settings_env,
+    )
+    assert enospc.ok is False
+    assert enospc.reason == REASON_TEMP_STORAGE_UNAVAILABLE
+    assert "try inspecting the file again shortly" in enospc.next_step.lower()
+
+    # TextBased PDF with 'no extractable text' must NOT be called scanned.
+    monkeypatch.setattr(
+        "custom_tools.document_conversion.run_process",
+        lambda *_a, **_kw: ProcessResult(
+            exit_code=1,
+            stdout="",
+            stderr="anydoc: unsupported input: PDF has no extractable text (TextBased, 2 pages): OCR is required\n",
+            termination_reason="exited",
+            duration_seconds=0.02,
+        ),
+    )
+    text_empty = convert_document_to_markdown(
+        b"%PDF-1.4 text-based-empty",
+        staging_extension=".pdf",
+        is_pdf=True,
+        cache_dir=cache_dir,
+        anydoc_binary=dummy_bin,
+        settings_env=settings_env,
+    )
+    assert text_empty.ok is False
+    assert text_empty.reason == REASON_CONVERSION_FAILED
+    assert "scanned" not in text_empty.error.lower()
+    assert "copy_to_workspace=true" in text_empty.next_step
+
+    # ImageBased / Scanned PDFs are reported as pdf_no_extractable_text (scanned/image-only).
+    for pdf_type in ("ImageBased", "Scanned"):
+        monkeypatch.setattr(
+            "custom_tools.document_conversion.run_process",
+            lambda *_a, _t=pdf_type, **_kw: ProcessResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"anydoc: unsupported input: PDF has no extractable text ({_t}, 2 pages): OCR is required\n",
+                termination_reason="exited",
+                duration_seconds=0.02,
+            ),
+        )
+        scanned = convert_document_to_markdown(
+            f"%PDF-1.4 {pdf_type}".encode("ascii"),
+            staging_extension=".pdf",
+            is_pdf=True,
+            cache_dir=cache_dir,
+            anydoc_binary=dummy_bin,
+            settings_env=settings_env,
+        )
+        assert scanned.ok is False
+        assert scanned.reason == REASON_PDF_NO_TEXT
+        assert "scanned" in scanned.error.lower()
+
+    # Exit 0 with blank output on a PDF must NOT claim the PDF is scanned.
+    monkeypatch.undo()
+    blank_pdf_bin = _write_fake_anydoc(
+        tmp_path / "blank_pdf.py",
+        """
+import sys
+out_path = sys.argv[sys.argv.index("--output") + 1]
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write("   \\n")
+""",
+    )
+    blank_res = convert_document_to_markdown(
+        b"%PDF-1.4 blank-output",
+        staging_extension=".pdf",
+        is_pdf=True,
+        cache_dir=cache_dir,
+        anydoc_binary=blank_pdf_bin,
+        settings_env=settings_env,
+    )
+    assert blank_res.ok is False
+    assert blank_res.reason == REASON_CONVERSION_FAILED
+    assert "scanned" not in blank_res.error.lower()
+
+
+def test_conversion_sandbox_policy_limits_and_default_semaphore_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify default sandbox policy limits and peak concurrency enforced by the default semaphore."""
+
+    from custom_tools import document_conversion
+
+    _require_strict_sandbox()
+    cache_dir = tmp_path / "cache"
+    settings_env = {ENV_CODE_SANDBOX_MODE: "required"}
+
+    captured_policies: list[dict[str, Any]] = []
+    real_run_process = document_conversion.run_process
+
+    def _spy_run_process(request: Any, **kwargs: Any) -> Any:
+        # argv is (python, -I, -S, code_sandbox_exec.py, policy_json, anydoc, ...)
+        captured_policies.append(json.loads(request.argv[4]))
+        return real_run_process(request, **kwargs)
+
+    monkeypatch.setattr(document_conversion, "run_process", _spy_run_process)
+
+    ok_bin = _write_fake_anydoc(
+        tmp_path / "policy_anydoc.py",
+        """
+import sys
+out_path = sys.argv[sys.argv.index("--output") + 1]
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write("# Policy verified\\n")
+""",
+    )
+    res = convert_document_to_markdown(
+        b"policy-check-bytes",
+        staging_extension=".docx",
+        cache_dir=cache_dir,
+        anydoc_binary=ok_bin,
+        settings_env=settings_env,
+    )
+    assert res.ok is True
+    assert len(captured_policies) == 1
+    policy = captured_policies[0]
+    assert policy["network"] is False
+    assert policy["block_sockets"] is True
+    assert policy["max_file_bytes"] == MAX_CONVERTED_MARKDOWN_BYTES + 1
+    assert policy["max_memory_bytes"] == MAX_CONVERSION_MEMORY_BYTES
+    assert policy["max_cpu_seconds"] > DEFAULT_CONVERSION_TIMEOUT_SECONDS
+    assert policy["parent_pid"] == os.getpid()
+    assert len(policy["write"]) == 1 and policy["write"][0].endswith("/out")
+    assert any(p.endswith("/in") for p in policy["read"])
+    assert str(cache_dir.resolve()) not in policy["read"]
+    assert str(cache_dir.resolve()) not in policy["write"]
+
+    # Peak concurrent executions using the default module-level _CONVERSION_SEMAPHORE.
+    monkeypatch.setattr(document_conversion, "run_process", real_run_process)
+    slow_ok_bin = _write_fake_anydoc(
+        tmp_path / "peak_anydoc.py",
+        """
+import sys, time
+time.sleep(0.2)
+out_path = sys.argv[sys.argv.index("--output") + 1]
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write("# Concurrent\\n")
+""",
+    )
+    state_lock = threading.Lock()
+    active = 0
+    peak = 0
+    barrier = threading.Barrier(5)
+
+    def _counting_run_process(request: Any, **kwargs: Any) -> Any:
+        nonlocal active, peak
+        with state_lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            return real_run_process(request, **kwargs)
+        finally:
+            with state_lock:
+                active -= 1
+
+    monkeypatch.setattr(document_conversion, "run_process", _counting_run_process)
+    outcomes: list[Any] = []
+
+    def _worker(idx: int) -> None:
+        barrier.wait(timeout=5.0)
+        outcomes.append(
+            convert_document_to_markdown(
+                f"concurrent-doc-{idx}".encode("utf-8"),
+                staging_extension=".docx",
+                cache_dir=cache_dir,
+                anydoc_binary=slow_ok_bin,
+                settings_env=settings_env,
+                timeout_seconds=10.0,
+            )
+        )
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert len(outcomes) == 5 and all(o.ok for o in outcomes)
+    assert peak == MAX_CONCURRENT_CONVERSIONS
 
 
 def test_conversion_evicts_cache_when_source_deleted_mid_conversion_and_rejects_symlink_output(
@@ -1440,7 +1780,7 @@ def _blob_attachment(att_id: str, filename: str, data: bytes, content_type: str)
 
 
 def test_inspect_user_attachment_pages_text_pdf_office_handles_eviction_and_stop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """End-to-end tool checks for paging, sandboxed conversion, cache isolation, eviction, and stop."""
 
@@ -1538,24 +1878,31 @@ with open(out_path, "w", encoding="utf-8") as f:
         assert past["returned_chars"] == 0
 
         # 3. Office (.docx) converts in sandbox, caches on first read, reuses cache on page 2+.
+        # 'cached' is omitted from the tool result and logged instead.
         docx_parts: list[str] = []
         cursor = 0
-        seen_cached: list[bool] = []
-        while True:
-            res = inspect_user_attachment._tool_func(
-                attachment_id="att_docx", start_char=cursor, max_chars=500
-            )
-            assert res["status"] == "success"
-            insp = json.loads(res["content"][0]["text"])["inspection"]
-            assert insp["kind"] == "converted_markdown"
-            assert insp["format"] == "docx"
-            seen_cached.append(insp["cached"])
-            docx_parts.append(insp["text"])
-            if not insp["truncated"]:
-                break
-            cursor = insp["next_start_char"]
-        assert seen_cached[0] is False
-        assert all(seen_cached[1:])
+        with caplog.at_level("INFO", logger="custom_tools.user_attachment_tools"):
+            while True:
+                res = inspect_user_attachment._tool_func(
+                    attachment_id="att_docx", start_char=cursor, max_chars=500
+                )
+                assert res["status"] == "success"
+                insp = json.loads(res["content"][0]["text"])["inspection"]
+                assert insp["kind"] == "converted_markdown"
+                assert insp["format"] == "docx"
+                assert "cached" not in insp
+                docx_parts.append(insp["text"])
+                if not insp["truncated"]:
+                    break
+                cursor = insp["next_start_char"]
+        conv_logs = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "event=document_conversion_completed" in rec.getMessage()
+        ]
+        assert len(conv_logs) == len(docx_parts) and len(conv_logs) > 1
+        assert "cached=False" in conv_logs[0]
+        assert all("cached=True" in msg for msg in conv_logs[1:])
         assert "".join(docx_parts).startswith("# Converted .docx\n\nQuarterly numbers")
 
         # 4. PDF pages through sandboxed anydoc conversion with PDF_CONVERSION_NOTE.
@@ -1928,10 +2275,218 @@ def test_resolve_real_anydoc_discovery_order_and_missing_override(tmp_path: Path
     ) == (str(override_bin.resolve()), True)
 
 
+def _build_minimal_xlsx(sheet_name: str, header_a: str, header_b: str, val_a: str, val_b: str) -> bytes:
+    """Build a minimal valid OOXML .xlsx workbook using only the standard library."""
+
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        "</Types>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/>'
+        "</Relationships>"
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheets><sheet name="{escape(sheet_name)}" sheetId="1" r:id="rId1"/></sheets>'
+        "</workbook>"
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/>'
+        "</Relationships>"
+    )
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>"
+        '<row r="1">'
+        f'<c r="A1" t="inlineStr"><is><t>{escape(header_a)}</t></is></c>'
+        f'<c r="B1" t="inlineStr"><is><t>{escape(header_b)}</t></is></c>'
+        "</row>"
+        '<row r="2">'
+        f'<c r="A2" t="inlineStr"><is><t>{escape(val_a)}</t></is></c>'
+        f'<c r="B2" t="inlineStr"><is><t>{escape(val_b)}</t></is></c>'
+        "</row>"
+        "</sheetData></worksheet>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("xl/workbook.xml", workbook)
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet)
+    return buf.getvalue()
+
+
+def _build_minimal_pptx(title: str, bullet: str) -> bytes:
+    """Build a minimal valid OOXML .pptx presentation using only the standard library."""
+
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/ppt/presentation.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
+        '<Override PartName="/ppt/slides/slide1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
+        "</Types>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="ppt/presentation.xml"/>'
+        "</Relationships>"
+    )
+    presentation = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+        "</p:presentation>"
+    )
+    pres_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" '
+        'Target="slides/slide1.xml"/>'
+        "</Relationships>"
+    )
+    slide = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        "<p:cSld><p:spTree>"
+        "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
+        "<p:grpSpPr/>"
+        "<p:sp>"
+        "<p:nvSpPr><p:cNvPr id=\"2\" name=\"Title\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>"
+        "<p:spPr/>"
+        "<p:txBody><a:bodyPr/><a:lstStyle/>"
+        f"<a:p><a:r><a:t>{escape(title)}</a:t></a:r></a:p>"
+        f"<a:p><a:r><a:t>{escape(bullet)}</a:t></a:r></a:p>"
+        "</p:txBody>"
+        "</p:sp>"
+        "</p:spTree></p:cSld></p:sld>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("ppt/presentation.xml", presentation)
+        zf.writestr("ppt/_rels/presentation.xml.rels", pres_rels)
+        zf.writestr("ppt/slides/slide1.xml", slide)
+    return buf.getvalue()
+
+
+def _build_minimal_odt(heading: str, body: str) -> bytes:
+    """Build a minimal valid OpenDocument .odt archive using only the standard library."""
+
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    manifest = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">'
+        '<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.text"/>'
+        '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>'
+        "</manifest:manifest>"
+    )
+    content = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content '
+        'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" '
+        'office:version="1.2">'
+        "<office:body><office:text>"
+        f'<text:h text:outline-level="1">{escape(heading)}</text:h>'
+        f"<text:p>{escape(body)}</text:p>"
+        "</office:text></office:body></office:document-content>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mimetype", "application/vnd.oasis.opendocument.text", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/manifest.xml", manifest)
+        zf.writestr("content.xml", content)
+    return buf.getvalue()
+
+
+def _build_minimal_epub(title: str, body: str) -> bytes:
+    """Build a minimal valid EPUB archive using only the standard library."""
+
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    container = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        "<rootfiles>"
+        '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        "</rootfiles></container>"
+    )
+    opf = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<dc:identifier id="uid">urn:uuid:11111111-1111-1111-1111-111111111111</dc:identifier>'
+        f"<dc:title>{escape(title)}</dc:title>"
+        "<dc:language>en</dc:language>"
+        "</metadata>"
+        "<manifest>"
+        '<item id="ch1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>'
+        "</manifest>"
+        '<spine><itemref idref="ch1"/></spine>'
+        "</package>"
+    )
+    chapter = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Ch1</title></head>'
+        f"<body><h1>{escape(title)}</h1><p>{escape(body)}</p></body></html>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container)
+        zf.writestr("OEBPS/content.opf", opf)
+        zf.writestr("OEBPS/chapter1.xhtml", chapter)
+    return buf.getvalue()
+
+
 def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Real anydoc inside Landlock+seccomp at default limits converts a 400-page PDF, a .docx, and rejects an image-only PDF."""
+    """Real anydoc inside Landlock+seccomp converts 400-page/edge PDFs, Office/ODF/RTF/EPUB files, and rejects image-only PDFs."""
 
     from custom_tools.runtime_context import _agent_ctx
     from custom_tools.user_attachment_tools import inspect_user_attachment
@@ -1947,7 +2502,7 @@ def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
 
     # Build a 400-page PDF with 25 lines per page (~1 MB) so conversion exercises the
     # allocator/thread-pool bounds (MALLOC_ARENA_MAX/RAYON_NUM_THREADS) under the default
-    # 512 MiB RLIMIT_AS; avoid starting lines with "Page N", which PDF extraction strips.
+    # 512 MiB RLIMIT_AS.
     page_count = 400
     entry_lines_per_page = 24
     pages = [
@@ -1962,22 +2517,80 @@ def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
         for i in range(1, page_count + 1)
     ]
     pdf_bytes = _build_minimal_pdf(pages)
+    # PDF whose pages start with "Page N ..." joined to text at normal line spacing,
+    # and a multi-page PDF with only 2 lines per page — no text may be lost.
+    page_prefix_pdf = _build_minimal_pdf(
+        [
+            [
+                "Page 1 of 3 Executive Summary",
+                "Revenue grew 18 percent year over year across all core regions.",
+                "Operating margin held steady despite infrastructure upgrades.",
+            ],
+            [
+                "Page 2 Detailed Financial Notes",
+                "Capital spending stayed inside the approved quarterly budget.",
+                "Deferred obligations decreased by four million dollars.",
+            ],
+            [
+                "Page 3 Appendix and Risks",
+                "Supply chain lead times returned to baseline expectations.",
+                "Customer renewal rates remained above ninety-five percent.",
+            ],
+        ]
+    )
+    two_line_pdf = _build_minimal_pdf(
+        [
+            [f"Page {n} Status Bulletin", f"Milestone item {n} verified cleanly for deployment."]
+            for n in range(1, 6)
+        ]
+    )
     docx_bytes = _build_minimal_docx(
         "Quarterly Briefing",
         "All sandboxed document conversion checks completed cleanly.",
     )
+    xlsx_bytes = _build_minimal_xlsx("Metrics", "Region", "Revenue", "North", "4200")
+    pptx_bytes = _build_minimal_pptx("Board Deck", "Sandboxed presentation extraction succeeded.")
+    odt_bytes = _build_minimal_odt("ODT Summary", "OpenDocument text conversion verified cleanly.")
+    rtf_bytes = (
+        b"{\\rtf1\\ansi\\deff0 {\\fonttbl{\\f0 Arial;}}\\f0\\fs24 "
+        b"RTF Quarterly Memo\\par All RTF conversion checks passed.\\par}"
+    )
+    epub_bytes = _build_minimal_epub("EPUB Handbook", "Sandboxed EPUB chapter body verified.")
     image_pdf_bytes = _build_image_only_pdf()
 
     attachments: list[Any] = []
     payloads: dict[str, bytes] = {}
     for att_id, filename, ctype, raw in (
         ("att_real_pdf", "operations_400p.pdf", "application/pdf", pdf_bytes),
+        ("att_page_prefix_pdf", "page_prefix.pdf", "application/pdf", page_prefix_pdf),
+        ("att_two_line_pdf", "two_line_pages.pdf", "application/pdf", two_line_pdf),
         (
             "att_real_docx",
             "briefing.docx",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             docx_bytes,
         ),
+        (
+            "att_real_xlsx",
+            "metrics.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            xlsx_bytes,
+        ),
+        (
+            "att_real_pptx",
+            "deck.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            pptx_bytes,
+        ),
+        (
+            "att_real_odt",
+            "summary.odt",
+            "application/vnd.oasis.opendocument.text",
+            odt_bytes,
+        ),
+        ("att_real_rtf", "memo.rtf", "application/rtf", rtf_bytes),
+        ("att_rtf_as_doc", "legacy_rtf.doc", "text/plain", rtf_bytes),
+        ("att_real_epub", "handbook.epub", "application/epub+zip", epub_bytes),
         ("att_real_img_pdf", "scanned_only.pdf", "application/pdf", image_pdf_bytes),
     ):
         att, b64 = _blob_attachment(att_id, filename, raw, ctype)
@@ -1988,36 +2601,43 @@ def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
     try:
         # 1. 400-page PDF at default limits with all cores available, paged completely in parts.
         parts: list[str] = []
-        seen_cached: list[bool] = []
         cursor = 0
         total_chars = -1
-        while True:
-            res = inspect_user_attachment._tool_func(
-                attachment_id="att_real_pdf", start_char=cursor, max_chars=12000
-            )
-            assert res["status"] == "success", res
-            insp = json.loads(res["content"][0]["text"])["inspection"]
-            assert insp["kind"] == "converted_markdown", insp
-            assert insp["format"] == "pdf"
-            assert insp["note"] == PDF_CONVERSION_NOTE
-            assert insp["start_char"] == cursor
-            if cursor == 0:
-                total_chars = insp["total_chars"]
-            else:
-                assert insp["total_chars"] == total_chars
-            seen_cached.append(insp["cached"])
-            parts.append(insp["text"])
-            if not insp["truncated"]:
-                assert insp["next_start_char"] is None
-                break
-            assert insp["next_start_char"] == insp["end_char"]
-            cursor = insp["next_start_char"]
+        caplog.clear()
+        with caplog.at_level("INFO", logger="custom_tools.user_attachment_tools"):
+            while True:
+                res = inspect_user_attachment._tool_func(
+                    attachment_id="att_real_pdf", start_char=cursor, max_chars=12000
+                )
+                assert res["status"] == "success", res
+                insp = json.loads(res["content"][0]["text"])["inspection"]
+                assert insp["kind"] == "converted_markdown", insp
+                assert insp["format"] == "pdf"
+                assert insp["note"] == PDF_CONVERSION_NOTE
+                assert "cached" not in insp
+                assert insp["start_char"] == cursor
+                if cursor == 0:
+                    total_chars = insp["total_chars"]
+                else:
+                    assert insp["total_chars"] == total_chars
+                parts.append(insp["text"])
+                if not insp["truncated"]:
+                    assert insp["next_start_char"] is None
+                    break
+                assert insp["next_start_char"] == insp["end_char"]
+                cursor = insp["next_start_char"]
 
         reconstructed = "".join(parts)
         assert len(reconstructed) == total_chars
         assert len(parts) > 1
-        assert seen_cached[0] is False
-        assert all(seen_cached[1:])
+        pdf_logs = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "event=document_conversion_completed" in rec.getMessage()
+        ]
+        assert len(pdf_logs) == len(parts)
+        assert "cached=False" in pdf_logs[0]
+        assert all("cached=True" in msg for msg in pdf_logs[1:])
 
         # Reconstructed text must match the cached .md file on disk exactly and contain every page marker in order.
         pdf_sha_hex = hashlib.sha256(pdf_bytes).hexdigest()
@@ -2040,14 +2660,52 @@ def test_real_anydoc_end_to_end_400_page_pdf_docx_and_image_only_pdf(
         assert past["past_end"] is True
         assert past["returned_chars"] == 0
 
-        # 2. Small .docx converts cleanly to Markdown with heading and body.
-        docx_res = inspect_user_attachment._tool_func(attachment_id="att_real_docx")
-        assert docx_res["status"] == "success", docx_res
-        docx_insp = json.loads(docx_res["content"][0]["text"])["inspection"]
-        assert docx_insp["kind"] == "converted_markdown", docx_insp
-        assert docx_insp["format"] == "docx"
-        assert "Quarterly Briefing" in docx_insp["text"]
-        assert "sandboxed document conversion checks completed cleanly" in docx_insp["text"]
+        # 1b. PDF with "Page N ..." joined to text preserves every heading and body line.
+        prefix_insp = json.loads(
+            inspect_user_attachment._tool_func(attachment_id="att_page_prefix_pdf")["content"][0]["text"]
+        )["inspection"]
+        assert prefix_insp["kind"] == "converted_markdown", prefix_insp
+        for expected in (
+            "Page 1 of 3 Executive Summary",
+            "Revenue grew 18 percent",
+            "Page 2 Detailed Financial Notes",
+            "Capital spending stayed inside",
+            "Page 3 Appendix and Risks",
+            "Customer renewal rates remained",
+        ):
+            assert expected in prefix_insp["text"], f"Lost text {expected!r} in:\n{prefix_insp['text']}"
+
+        # 1c. 5-page PDF with only 2 lines per page preserves every line on every page.
+        two_line_insp = json.loads(
+            inspect_user_attachment._tool_func(attachment_id="att_two_line_pdf")["content"][0]["text"]
+        )["inspection"]
+        assert two_line_insp["kind"] == "converted_markdown", two_line_insp
+        for n in range(1, 6):
+            assert f"Page {n} Status Bulletin" in two_line_insp["text"]
+            assert f"Milestone item {n} verified cleanly" in two_line_insp["text"]
+
+        # 2. Additional supported formats (.docx, .xlsx, .pptx, .odt, .rtf, .doc-with-RTF-bytes, .epub).
+        for att_id, expected_fmt, expected_snippets in (
+            (
+                "att_real_docx",
+                "docx",
+                ("Quarterly Briefing", "sandboxed document conversion checks completed cleanly"),
+            ),
+            ("att_real_xlsx", "xlsx", ("Region", "Revenue", "North", "4200")),
+            ("att_real_pptx", "pptx", ("Board Deck", "Sandboxed presentation extraction succeeded")),
+            ("att_real_odt", "odt", ("ODT Summary", "OpenDocument text conversion verified cleanly")),
+            ("att_real_rtf", "rtf", ("RTF Quarterly Memo", "All RTF conversion checks passed")),
+            ("att_rtf_as_doc", "rtf", ("RTF Quarterly Memo", "All RTF conversion checks passed")),
+            ("att_real_epub", "epub", ("EPUB Handbook", "Sandboxed EPUB chapter body verified")),
+        ):
+            fmt_res = inspect_user_attachment._tool_func(attachment_id=att_id)
+            assert fmt_res["status"] == "success", (att_id, fmt_res)
+            fmt_insp = json.loads(fmt_res["content"][0]["text"])["inspection"]
+            assert fmt_insp["kind"] == "converted_markdown", (att_id, fmt_insp)
+            assert fmt_insp["format"] == expected_fmt
+            assert "cached" not in fmt_insp
+            for snippet in expected_snippets:
+                assert snippet in fmt_insp["text"], (att_id, snippet, fmt_insp["text"])
 
         # 3. Image-only PDF returns pdf_no_extractable_text.
         img_res = inspect_user_attachment._tool_func(attachment_id="att_real_img_pdf")

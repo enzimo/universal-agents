@@ -48,7 +48,7 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.code_sandbox_contract import (
@@ -169,36 +169,77 @@ def landlock_abi() -> int:
     return abi if abi > 0 else 0
 
 
-def socket_block_available() -> bool:
-    """Whether this host can apply the seccomp-bpf socket filter (blocking UDP, TCP, and other sockets).
+_SocketBlockState = Literal["available", "unavailable", "transient"]
 
-    Runs ``code_sandbox_exec.py --check-socket-block`` once per process so the
-    check works safely in multithreaded runtimes and proves the real filter
-    installs and rejects ``socket(AF_INET, SOCK_DGRAM)`` with ``EPERM``.
+
+def _probe_socket_block() -> _SocketBlockState:
+    """Probe whether this host can apply the seccomp-bpf socket filter.
+
+    Caches a definitive answer (available, or helper ran and exited 126 because
+    the filter is unsupported). Start errors, timeouts, and abnormal crashes
+    are logged and NOT cached so a transient host problem does not disable
+    sandboxing for the lifetime of the process.
     """
 
     global _socket_block_cache
     with _status_lock:
         if _socket_block_cache is not None:
-            return _socket_block_cache
+            return "available" if _socket_block_cache else "unavailable"
     if sys.platform != "linux" or platform.machine().lower() not in _SUPPORTED_MACHINES:
-        available = False
-    else:
-        try:
-            helper = _helper_path()
-            completed = subprocess.run(
-                [sys.executable, "-I", "-S", str(helper), "--check-socket-block"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            available = completed.returncode == 0
-        except (CodeSandboxUnavailable, OSError, subprocess.SubprocessError):
-            available = False
-    with _status_lock:
-        _socket_block_cache = available
-    return available
+        with _status_lock:
+            _socket_block_cache = False
+        return "unavailable"
+    try:
+        helper = _helper_path()
+        completed = subprocess.run(
+            [sys.executable, "-I", "-S", str(helper), "--check-socket-block"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (CodeSandboxUnavailable, OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "Seccomp socket filter check could not complete; not caching failure. "
+            "event=code_sandbox_socket_block_check_failed error=%s",
+            exc,
+        )
+        return "transient"
+    if completed.returncode == 0:
+        with _status_lock:
+            _socket_block_cache = True
+        return "available"
+    if completed.returncode == SANDBOX_FAILURE_EXIT_CODE:
+        with _status_lock:
+            _socket_block_cache = False
+        return "unavailable"
+    logger.warning(
+        "Seccomp socket filter check ended unexpectedly; not caching failure. "
+        "event=code_sandbox_socket_block_check_failed exit_code=%d",
+        completed.returncode,
+    )
+    return "transient"
+
+
+def socket_block_available() -> bool:
+    """Whether this host can apply the seccomp-bpf socket filter (blocking UDP, TCP, and other sockets).
+
+    Runs ``code_sandbox_exec.py --check-socket-block`` once per process (when
+    the helper runs to a definitive answer) so the check works safely in
+    multithreaded runtimes and proves the real filter installs and rejects
+    ``socket(AF_INET, SOCK_DGRAM)`` with ``EPERM``.
+    """
+
+    return _probe_socket_block() == "available"
+
+
+_DEFAULT_SOCKET_BLOCK_AVAILABLE = socket_block_available
+
+
+def _socket_block_state() -> _SocketBlockState:
+    if socket_block_available is _DEFAULT_SOCKET_BLOCK_AVAILABLE:
+        return _probe_socket_block()
+    return "available" if socket_block_available() else "unavailable"
 
 
 def _strict_sandbox_refusal(
@@ -222,7 +263,13 @@ def _strict_sandbox_refusal(
             f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
             f"{next_step}"
         )
-    if not socket_block_available():
+    sock_state = _socket_block_state()
+    if sock_state == "transient":
+        return (
+            f"{subject} could not check the seccomp socket filter on this host right now "
+            f"(the check timed out or could not start); try again shortly. {next_step}"
+        )
+    if sock_state != "available":
         return (
             f"{subject} need a seccomp socket filter so {subject_clause} cannot open UDP or other "
             f"network sockets; this system cannot apply it. {next_step}"
@@ -447,6 +494,8 @@ def sandbox_policy(
     block_sockets: bool = False,
     max_file_bytes: int | None = None,
     max_memory_bytes: int | None = None,
+    max_cpu_seconds: int | None = None,
+    parent_pid: int | None = None,
 ) -> dict[str, Any]:
     """Paths granted to one sandboxed command, and whether it may use the network.
 
@@ -461,13 +510,18 @@ def sandbox_policy(
     locations are checked for them, not the task's folders. Both ``task_roots``
     and ``granted_read_roots`` are checked independently for symbolic links and
     instance-private locations before they reach the Landlock launcher.
-    ``max_file_bytes`` (``RLIMIT_FSIZE``) and ``max_memory_bytes``
-    (``RLIMIT_AS``) are optional positive-integer kernel resource limits; when
-    either is set, ``code_sandbox_exec.py`` also sets ``RLIMIT_CORE`` to 0.
+    ``max_file_bytes`` (``RLIMIT_FSIZE``), ``max_memory_bytes``
+    (``RLIMIT_AS``), and ``max_cpu_seconds`` (``RLIMIT_CPU``) are optional
+    positive-integer kernel resource limits; when any is set,
+    ``code_sandbox_exec.py`` also sets ``RLIMIT_CORE`` to 0. When
+    ``parent_pid`` is set, the launcher requests ``PR_SET_PDEATHSIG`` with
+    ``SIGKILL`` so an orphaned child dies with its parent.
     """
 
     validated_file_bytes = _validate_positive_limit(max_file_bytes, "max_file_bytes")
     validated_memory_bytes = _validate_positive_limit(max_memory_bytes, "max_memory_bytes")
+    validated_cpu_seconds = _validate_positive_limit(max_cpu_seconds, "max_cpu_seconds")
+    validated_parent_pid = _validate_positive_limit(parent_pid, "parent_pid")
     instance_protected = _protected_roots(env, [])
     layout = _instance_layout(env)
     roots = _without_protected_parents(
@@ -504,6 +558,8 @@ def sandbox_policy(
         **({"block_sockets": True} if block_sockets else {}),
         **({"max_file_bytes": validated_file_bytes} if validated_file_bytes is not None else {}),
         **({"max_memory_bytes": validated_memory_bytes} if validated_memory_bytes is not None else {}),
+        **({"max_cpu_seconds": validated_cpu_seconds} if validated_cpu_seconds is not None else {}),
+        **({"parent_pid": validated_parent_pid} if validated_parent_pid is not None else {}),
     }
 
 
@@ -554,6 +610,8 @@ def prepare_sandboxed_command(
     block_sockets: bool = False,
     max_file_bytes: int | None = None,
     max_memory_bytes: int | None = None,
+    max_cpu_seconds: int | None = None,
+    parent_pid: int | None = None,
 ) -> SandboxedCommand:
     """Wrap one command in the sandbox, or return it unchanged when disabled.
 
@@ -571,6 +629,8 @@ def prepare_sandboxed_command(
 
     validated_file_bytes = _validate_positive_limit(max_file_bytes, "max_file_bytes")
     validated_memory_bytes = _validate_positive_limit(max_memory_bytes, "max_memory_bytes")
+    validated_cpu_seconds = _validate_positive_limit(max_cpu_seconds, "max_cpu_seconds")
+    validated_parent_pid = _validate_positive_limit(parent_pid, "parent_pid")
     settings = os.environ if settings_env is None else settings_env
     if unconfined:
         return SandboxedCommand(argv=argv, env=dict(env), sandbox=CODE_SANDBOX_UNCONFINED)
@@ -591,11 +651,18 @@ def prepare_sandboxed_command(
             "internet access for this work, so code cannot run here: tell the person, who can lift "
             "the block, or ask the operator to run a newer kernel."
         )
-    if block_sockets and not socket_block_available():
-        raise CodeSandboxUnavailable(
-            "This system cannot apply the seccomp socket filter needed to block UDP and other "
-            "non-local sockets."
-        )
+    if block_sockets:
+        sock_state = _socket_block_state()
+        if sock_state == "transient":
+            raise CodeSandboxUnavailable(
+                "Could not verify the seccomp socket filter on this host right now "
+                "(the check timed out or could not start); try again shortly."
+            )
+        if sock_state != "available":
+            raise CodeSandboxUnavailable(
+                "This system cannot apply the seccomp socket filter needed to block UDP and other "
+                "non-local sockets."
+            )
     helper = _helper_path()
     owned = scratch_dir is None
     scratch_dir = tempfile.mkdtemp(prefix="ua-code-sandbox-") if scratch_dir is None else scratch_dir
@@ -611,6 +678,8 @@ def prepare_sandboxed_command(
             block_sockets=block_sockets,
             max_file_bytes=validated_file_bytes,
             max_memory_bytes=validated_memory_bytes,
+            max_cpu_seconds=validated_cpu_seconds,
+            parent_pid=validated_parent_pid,
         )
         child_env, dropped = _without_ungranted_path_variables(env, policy)
         if dropped:

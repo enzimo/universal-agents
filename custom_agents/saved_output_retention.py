@@ -134,6 +134,7 @@ from old_file_cleanup import (
     remove_listed_file,
     remove_old_files,
     retention_cutoff,
+    sweep_converted_documents,
 )
 from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,
@@ -215,6 +216,10 @@ class OutputRetentionResult:
     deletes_from: float | None = None
     # On real runs that marked tracked outputs for soft deletion: when permanent removal may start.
     soft_delete_recoverable_until: float | None = None
+    # Tracked separately so converted-document cache cleanup failures prevent
+    # last_success_at from advancing even during grace-period dry runs or when
+    # output_retention_days is 0 (when converted_documents is omitted from kinds).
+    converted_documents_failed: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -516,8 +521,9 @@ def _prune_converted_documents(
     try:
         _remove_old_converted_documents(
             layout.converted_documents_dir,
-            retention_cutoff(cache_days, moment),
-            counts,
+            max_age_days=cache_days,
+            moment=moment,
+            counts=counts,
         )
     except Exception:
         counts.failed = True
@@ -578,7 +584,8 @@ def remove_old_outputs(
     result = OutputRetentionResult(retention_days=retention_days, dry_run=dry_run)
     moment = datetime.now(timezone.utc).timestamp() if now is None else now
     if not result.enabled:
-        _prune_converted_documents(layout, retention_days=retention_days, moment=moment)
+        converted_counts = _prune_converted_documents(layout, retention_days=retention_days, moment=moment)
+        result.converted_documents_failed = converted_counts.failed
         logger.info(
             "Saved tool output cleanup is turned off. event=output_retention_disabled retention_days=%s",
             retention_days,
@@ -708,6 +715,7 @@ def remove_old_outputs(
             counts.failed,
         )
     converted_counts = _prune_converted_documents(layout, retention_days=retention_days, moment=moment)
+    result.converted_documents_failed = converted_counts.failed
     if not dry_run:
         result.kinds.append(converted_counts)
     if not dry_run and result.soft_deleted_items > 0:
@@ -800,7 +808,7 @@ def write_run_record(path: Path, result: OutputRetentionResult, *, now: datetime
 
     moment = (now or datetime.now(timezone.utc)).isoformat()
     previous = read_run_record(path)
-    succeeded = not any(kind.failed for kind in result.kinds)
+    succeeded = not any(kind.failed for kind in result.kinds) and not result.converted_documents_failed
     record: dict[str, Any] = {
         "record_version": RUN_RECORD_VERSION,
         "first_recorded_at": previous.get("first_recorded_at") or moment,
@@ -1257,19 +1265,20 @@ def _remove_old_artifact_records(
 
 
 def _remove_old_converted_documents(
-    converted_dir: Path, cutoff: float, counts: OutputsRemoved
+    converted_dir: Path,
+    *,
+    max_age_days: int,
+    moment: float,
+    counts: OutputsRemoved,
 ) -> None:
-    """Delete cached converted Markdown files older than ``cutoff`` without following links."""
+    """Delete expired converted Markdown caches and abandoned staging folders without following links."""
 
-    try:
-        root = safe_open.open_root(converted_dir)
-    except UnsafePath as exc:
-        note_open_failure(counts, converted_dir, exc)
-        return
-    try:
-        remove_old_files(root, converted_dir, cutoff, counts)
-    finally:
-        os.close(root)
+    sweep_converted_documents(
+        converted_dir,
+        max_age_days=max_age_days,
+        now=moment,
+        counts=counts,
+    )
     counts.items_removed = counts.files_removed
 
 

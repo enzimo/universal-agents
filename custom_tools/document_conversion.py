@@ -22,8 +22,10 @@ Security and caching invariants:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import logging
+import math
 import os
 import re
 import shutil
@@ -48,7 +50,11 @@ from custom_tools.code_sandbox_exec import SANDBOX_FAILURE_EXIT_CODE
 from custom_tools.document_reading import CONVERTIBLE_SUFFIX_TO_FORMAT
 from custom_tools.shell_execution import CancelSignal, ProcessRequest, run_process
 from old_file_cleanup import (
+    CONVERSION_STAGING_LOCK_FILENAME,
+    CONVERSION_STAGING_PREFIX,
     CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
+    converted_documents_staging_dir,
+    ensure_private_staging_dir,
     remove_converted_document_cache,
 )
 from runtime_settings.code_sandbox_contract import CodeSandboxUnavailable
@@ -75,6 +81,7 @@ DEFAULT_CONVERTED_CACHE_MAX_AGE_SECONDS = (
 
 REASON_ANYDOC_UNAVAILABLE = "anydoc_unavailable"
 REASON_SANDBOX_UNAVAILABLE = "sandbox_unavailable"
+REASON_CONVERSION_START_FAILED = "conversion_start_failed"
 REASON_CONVERSION_TIMEOUT = "conversion_timeout"
 REASON_CONVERSION_BUSY = "conversion_busy"
 REASON_CONVERSION_CANCELLED = "conversion_cancelled"
@@ -86,6 +93,7 @@ REASON_TEMP_STORAGE_UNAVAILABLE = "temp_storage_unavailable"
 REASON_SOURCE_DELETED = "source_deleted"
 REASON_SOURCE_CHECK_FAILED = "source_check_failed"
 
+_CONVERSION_RAYON_THREADS = 2
 _DEFAULT_CONVERTER_PATH = "/usr/local/bin:/usr/bin:/bin"
 _SANDBOX_SETTINGS_KEYS = (
     ENV_CODE_SANDBOX_MODE,
@@ -108,7 +116,13 @@ _FSIZE_STDERR_MARKERS = (
     "os error 27",
     "efbig",
 )
+_ENOSPC_STDERR_MARKERS = (
+    "no space left on device",
+    "os error 28",
+    "enospc",
+)
 _PDF_NO_TEXT_MARKER = "no extractable text"
+_PDF_IMAGE_ONLY_TYPE_RE = re.compile(r"\((?:imagebased|imageonly|scanned)\b")
 _SANDBOX_LAUNCHER_PREFIX = "code sandbox: "
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
@@ -419,7 +433,7 @@ def _classify_process_failure(
     content_sha256: str,
     version_hash: str,
 ) -> ConversionResult:
-    if termination_reason == "timeout":
+    if termination_reason == "timeout" or exit_code == 128 + signal.SIGXCPU:
         return _failure(
             REASON_CONVERSION_TIMEOUT,
             f"Document conversion timed out after {timeout_seconds:g} seconds.",
@@ -437,6 +451,19 @@ def _classify_process_failure(
             "Stop work for this cancelled task.",
             content_sha256=content_sha256,
             version_hash=version_hash,
+        )
+    if termination_reason == "spawn_error":
+        detail = _sanitize_diagnostic(stderr, redact_paths=redact_paths)
+        return _failure(
+            REASON_CONVERSION_START_FAILED,
+            "The document converter process could not be started on this host right now.",
+            (
+                "Try inspecting the file again shortly, or use copy_to_workspace=true if you "
+                "have shell access."
+            ),
+            content_sha256=content_sha256,
+            version_hash=version_hash,
+            detail=detail,
         )
 
     if exit_code == SANDBOX_FAILURE_EXIT_CODE and _has_sandbox_launcher_error(stderr):
@@ -468,6 +495,18 @@ def _classify_process_failure(
             version_hash=version_hash,
         )
 
+    if any(marker in lowered for marker in _ENOSPC_STDERR_MARKERS):
+        return _failure(
+            REASON_TEMP_STORAGE_UNAVAILABLE,
+            "This host ran out of temporary storage while converting the document.",
+            (
+                "Try inspecting the file again shortly, or tell the person this host "
+                "had a temporary storage error while converting the file."
+            ),
+            content_sha256=content_sha256,
+            version_hash=version_hash,
+        )
+
     if (
         exit_code in (128 + signal.SIGABRT, 128 + signal.SIGKILL)
         or any(marker in lowered for marker in _OOM_STDERR_MARKERS)
@@ -488,16 +527,30 @@ def _classify_process_failure(
         )
 
     # anydoc detects PDF format from content regardless of the staged filename extension.
+    # Say "scanned or image-only" only when the converter specifically reports an image-only PDF.
     if _PDF_NO_TEXT_MARKER in lowered:
+        if _PDF_IMAGE_ONLY_TYPE_RE.search(lowered):
+            return _failure(
+                REASON_PDF_NO_TEXT,
+                (
+                    "This PDF has no extractable text (it appears to be scanned or image-only), "
+                    "and OCR is not performed automatically."
+                ),
+                "Tell the person the PDF contains no searchable text and needs OCR or a text-based version.",
+                content_sha256=content_sha256,
+                version_hash=version_hash,
+            )
+        detail = _sanitize_diagnostic(stderr, redact_paths=redact_paths)
         return _failure(
-            REASON_PDF_NO_TEXT,
+            REASON_CONVERSION_FAILED,
+            "This PDF did not produce usable text during conversion (its font encodings or layout could not be extracted).",
             (
-                "This PDF has no extractable text (it appears to be scanned or image-only), "
-                "and OCR is not performed automatically."
+                "Use copy_to_workspace=true if you have shell access to inspect the PDF with "
+                "another tool, or ask the person for a text-based copy."
             ),
-            "Tell the person the PDF contains no searchable text and needs OCR or a text-based version.",
             content_sha256=content_sha256,
             version_hash=version_hash,
+            detail=detail,
         )
 
     detail = _sanitize_diagnostic(stderr, redact_paths=redact_paths)
@@ -576,12 +629,18 @@ def convert_document_to_markdown(
     minimal_settings = _minimal_sandbox_settings(settings_env)
     sandbox_refusal = document_conversion_sandbox_refusal(minimal_settings)
     if sandbox_refusal is not None:
+        is_transient = "try again" in sandbox_refusal.lower()
         return _failure(
             REASON_SANDBOX_UNAVAILABLE,
             sandbox_refusal,
             (
-                "Use copy_to_workspace=true and the convert-documents-to-markdown skill if you "
-                "have shell access, or tell the person this host cannot convert the file safely."
+                "Try inspecting the file again shortly, or use copy_to_workspace=true and the "
+                "convert-documents-to-markdown skill if you have shell access."
+                if is_transient
+                else (
+                    "Use copy_to_workspace=true and the convert-documents-to-markdown skill if you "
+                    "have shell access, or tell the person this host cannot convert the file safely."
+                )
             ),
             content_sha256=content_sha256,
         )
@@ -695,11 +754,28 @@ def _run_sandboxed_conversion(
     on_spawn: Callable[[int], None] | None,
     verify_source_live: Callable[[], bool] | None,
 ) -> ConversionResult:
+    staging_parent: Path | None = None
     work_root: Path | None = None
+    lock_fd: int | None = None
     try:
         try:
-            base_tmp = os.path.realpath(tempfile.gettempdir())
-            work_root = Path(tempfile.mkdtemp(prefix="ua-anydoc-", dir=base_tmp))
+            staging_parent = ensure_private_staging_dir(
+                converted_documents_staging_dir(cache_dir)
+            )
+            work_root = Path(
+                tempfile.mkdtemp(prefix=CONVERSION_STAGING_PREFIX, dir=str(staging_parent))
+            )
+            # Hold an exclusive flock on .conversion.lock for the entire lifetime of
+            # work_root (including teardown) so abandoned-folder sweeps never delete a
+            # folder a live conversion is using, while a crashed process releases the
+            # lock automatically and lets the sweep reclaim it immediately.
+            lock_fd = os.open(
+                str(work_root / CONVERSION_STAGING_LOCK_FILENAME),
+                os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o600,
+            )
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(lock_fd, f"{os.getpid()}\n".encode("ascii"))
             in_dir = work_root / "in"
             out_dir = work_root / "out"
             os.mkdir(in_dir, 0o700)
@@ -738,8 +814,13 @@ def _run_sandboxed_conversion(
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "MALLOC_ARENA_MAX": "1",
-            "RAYON_NUM_THREADS": "2",
+            "RAYON_NUM_THREADS": str(_CONVERSION_RAYON_THREADS),
         }
+        # RLIMIT_CPU sums CPU time across all threads (RAYON_NUM_THREADS=2), so
+        # scale slightly above timeout_seconds * threads; combined with parent_pid
+        # (PR_SET_PDEATHSIG), an orphaned converter ends on its own even if the
+        # agent process is SIGKILLed.
+        max_cpu_seconds = max(2, math.ceil(timeout_seconds * _CONVERSION_RAYON_THREADS) + 5)
         try:
             command = prepare_sandboxed_command(
                 (resolved_bin, str(input_file), "--output", str(output_file)),
@@ -754,14 +835,22 @@ def _run_sandboxed_conversion(
                 block_sockets=True,
                 max_file_bytes=max_output_bytes + 1,
                 max_memory_bytes=max_memory_bytes,
+                max_cpu_seconds=max_cpu_seconds,
+                parent_pid=os.getpid(),
             )
         except CodeSandboxUnavailable as exc:
+            is_transient = "try again" in str(exc).lower()
             return _failure(
                 REASON_SANDBOX_UNAVAILABLE,
                 str(exc),
                 (
-                    "Use copy_to_workspace=true and the convert-documents-to-markdown skill if "
-                    "you have shell access, or tell the person this host cannot convert the file."
+                    "Try inspecting the file again shortly, or use copy_to_workspace=true and the "
+                    "convert-documents-to-markdown skill if you have shell access."
+                    if is_transient
+                    else (
+                        "Use copy_to_workspace=true and the convert-documents-to-markdown skill if "
+                        "you have shell access, or tell the person this host cannot convert the file."
+                    )
                 ),
                 content_sha256=content_sha256,
                 version_hash=version_hash,
@@ -791,7 +880,13 @@ def _run_sandboxed_conversion(
             on_spawn=on_spawn,
         )
 
-        redact_paths = (str(in_dir), str(out_dir), str(work_root), resolved_bin)
+        redact_paths = (
+            str(in_dir),
+            str(out_dir),
+            str(work_root),
+            str(staging_parent),
+            resolved_bin,
+        )
         if process_result.termination_reason != "exited" or process_result.exit_code != 0:
             link_refusal = sandbox_link_refusal_path(
                 command, process_result.exit_code, process_result.stderr
@@ -846,12 +941,12 @@ def _run_sandboxed_conversion(
         markdown = markdown_bytes.decode("utf-8", errors="replace")
         if is_pdf and not markdown.strip():
             return _failure(
-                REASON_PDF_NO_TEXT,
+                REASON_CONVERSION_FAILED,
+                "This PDF produced no readable text during conversion.",
                 (
-                    "This PDF has no extractable text (it appears to be scanned or image-only), "
-                    "and OCR is not performed automatically."
+                    "Use copy_to_workspace=true if you have shell access to inspect the PDF with "
+                    "another tool, or ask the person for another copy."
                 ),
-                "Tell the person the PDF contains no searchable text and needs OCR or a text-based version.",
                 content_sha256=content_sha256,
                 version_hash=version_hash,
             )
@@ -877,8 +972,15 @@ def _run_sandboxed_conversion(
             version_hash=version_hash,
         )
     finally:
+        # Remove work_root while still holding lock_fd so an abandoned-folder
+        # sweep can never observe the lock released before teardown finishes.
         if work_root is not None:
             shutil.rmtree(work_root, ignore_errors=True)
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 __all__ = [
@@ -895,6 +997,7 @@ __all__ = [
     "REASON_CONVERSION_BUSY",
     "REASON_CONVERSION_CANCELLED",
     "REASON_CONVERSION_FAILED",
+    "REASON_CONVERSION_START_FAILED",
     "REASON_CONVERSION_TIMEOUT",
     "REASON_DOCUMENT_TOO_COMPLEX",
     "REASON_OUTPUT_TOO_LARGE",

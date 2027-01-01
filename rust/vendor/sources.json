@@ -10,7 +10,8 @@
       "version": "0.1.9",
       "archive_sha256": "93a8b0dbecf79be9329111093b493d256db2a573ed3f1cc827c96bdbbe32a936",
       "patched_files": {
-        "Cargo.toml": "4e69c8b79ddc0920d0a3e485ac2136daedd3cc32f6170bdc93a49f23772b5352"
+        "Cargo.toml": "4e69c8b79ddc0920d0a3e485ac2136daedd3cc32f6170bdc93a49f23772b5352",
+        "src/formats/pdf.rs": "daa924593a4efc7379c1613ecdf8f974783ecc9fec6528e536888d521ed0d85e"
       }
     },
     {

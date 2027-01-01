@@ -723,3 +723,167 @@ def test_sandbox_exec_rejects_invalid_resource_limit_in_policy_json(tmp_path: Pa
     )
     assert ran.returncode == SANDBOX_FAILURE_EXIT_CODE
     assert "invalid max_memory_bytes limit" in ran.stderr
+
+
+def test_socket_block_transient_error_not_cached_and_definitive_no_is_cached(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Start errors and timeouts are logged, not cached, and ask to try again; exit 126 is cached."""
+
+    monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: code_sandbox.NETWORK_LANDLOCK_ABI)
+    monkeypatch.setattr(code_sandbox, "_socket_block_cache", None)
+
+    calls = 0
+
+    def _timeout_then_succeed(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise subprocess.TimeoutExpired(cmd="check", timeout=10)
+        if calls == 2:
+            raise OSError("Resource temporarily unavailable")
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(code_sandbox.subprocess, "run", _timeout_then_succeed)
+
+    with caplog.at_level("WARNING", logger="custom_tools.code_sandbox"):
+        refusal_timeout = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
+        assert refusal_timeout is not None
+        assert "try again" in refusal_timeout.lower()
+        assert code_sandbox._socket_block_cache is None
+
+        refusal_oserror = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
+        assert refusal_oserror is not None
+        assert "try again" in refusal_oserror.lower()
+        assert code_sandbox._socket_block_cache is None
+
+        # Third call succeeds and caches True.
+        assert code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"}) is None
+        assert code_sandbox._socket_block_cache is True
+        assert calls == 3
+        # Fourth call uses cached True without re-running subprocess.
+        assert code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"}) is None
+        assert calls == 3
+
+    assert caplog.text.count("event=code_sandbox_socket_block_check_failed") == 2
+
+    # When the helper runs and exits 126 (definitive refusal), cache False and do not re-run.
+    monkeypatch.setattr(code_sandbox, "_socket_block_cache", None)
+    fail_calls = 0
+
+    def _definitive_no(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal fail_calls
+        fail_calls += 1
+        return subprocess.CompletedProcess(
+            args=[],
+            returncode=SANDBOX_FAILURE_EXIT_CODE,
+            stdout="",
+            stderr="code sandbox: could not apply seccomp socket filter\n",
+        )
+
+    monkeypatch.setattr(code_sandbox.subprocess, "run", _definitive_no)
+    refusal_no = code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"})
+    assert refusal_no is not None
+    assert "cannot apply it" in refusal_no
+    assert "try again" not in refusal_no.lower()
+    assert code_sandbox._socket_block_cache is False
+    assert fail_calls == 1
+    assert code_sandbox.document_conversion_sandbox_refusal({ENV_CODE_SANDBOX_MODE: "required"}) is not None
+    assert fail_calls == 1
+
+
+@requires_landlock
+def test_sandbox_enforces_max_cpu_seconds_and_parent_death_signal(tmp_path: Path) -> None:
+    """RLIMIT_CPU stops CPU-bound children and PR_SET_PDEATHSIG kills children when their parent dies."""
+
+    import signal
+    import time
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # Invalid max_cpu_seconds / parent_pid values are rejected.
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="max_cpu_seconds"):
+            sandbox_policy(
+                task_roots=(),
+                scratch_dir=str(scratch),
+                env={"PATH": "/usr/bin:/bin"},
+                max_cpu_seconds=bad,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="parent_pid"):
+            sandbox_policy(
+                task_roots=(),
+                scratch_dir=str(scratch),
+                env={"PATH": "/usr/bin:/bin"},
+                parent_pid=bad,  # type: ignore[arg-type]
+            )
+
+    # 1. RLIMIT_CPU kills a busy-looping sandboxed child quickly.
+    prepared = prepare_sandboxed_command(
+        (sys.executable, "-c", "x = 0\nwhile True:\n    x += 1\n"),
+        task_roots=(),
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        settings_env={ENV_CODE_SANDBOX_MODE: "required"},
+        network=False,
+        scratch_dir=str(scratch),
+        max_cpu_seconds=1,
+    )
+    ran = subprocess.run(
+        prepared.argv,
+        env=prepared.env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert ran.returncode in (-signal.SIGXCPU, 128 + signal.SIGXCPU, -signal.SIGKILL, 128 + signal.SIGKILL)
+
+    # 2. PR_SET_PDEATHSIG kills the sandboxed child when its spawning parent is SIGKILLed.
+    child_scratch = tmp_path / "pdeath_scratch"
+    child_scratch.mkdir()
+    launcher = (
+        "import os, subprocess, sys, time\n"
+        "from custom_tools.code_sandbox import ENV_CODE_SANDBOX_MODE, prepare_sandboxed_command\n"
+        "cmd = prepare_sandboxed_command(\n"
+        "    (sys.executable, '-c', 'import time; time.sleep(60)'),\n"
+        "    task_roots=(),\n"
+        "    env={'PATH': os.environ.get('PATH', '/usr/bin:/bin')},\n"
+        "    settings_env={ENV_CODE_SANDBOX_MODE: 'required'},\n"
+        "    network=False,\n"
+        f"    scratch_dir={str(child_scratch)!r},\n"
+        "    parent_pid=os.getpid(),\n"
+        ")\n"
+        "proc = subprocess.Popen(cmd.argv, env=cmd.env, start_new_session=True)\n"
+        "print(proc.pid, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    parent_proc = subprocess.Popen(
+        [sys.executable, "-c", launcher],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert parent_proc.stdout is not None
+        pid_line = parent_proc.stdout.readline().strip()
+        assert pid_line.isdigit(), f"unexpected output: {pid_line!r}"
+        child_pid = int(pid_line)
+        # Give code_sandbox_exec.py a moment to install PR_SET_PDEATHSIG and exec sleep.
+        time.sleep(0.3)
+        os.kill(parent_proc.pid, signal.SIGKILL)
+        parent_proc.wait(timeout=5)
+        deadline = time.monotonic() + 5.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert not alive, f"sandboxed child {child_pid} survived parent SIGKILL"
+    finally:
+        if parent_proc.poll() is None:
+            parent_proc.kill()
+            parent_proc.wait(timeout=5)

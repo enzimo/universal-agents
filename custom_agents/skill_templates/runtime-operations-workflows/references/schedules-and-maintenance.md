@@ -144,9 +144,11 @@ marked for recoverable deletion before permanent file removal; the run records
 the counts and bytes per kind; for the first 7 days after retention becomes
 active it only counts them, and administrators get an Inbox notice and a Status
 page note with the date; disposable converted document caches in
-`state/converted_documents/` are always pruned after at most 7 days or
-`output_retention_days` when shorter, even when saved output retention is off
-or in its grace period), runs
+`state/converted_documents/` and abandoned converter staging folders are always
+pruned after at most 7 days or `output_retention_days` when shorter, even when
+saved output retention is off or in its grace period, and are also swept
+independently by team services on startup and periodically so they still expire
+when the maintenance schedule is turned off), runs
 batched manager database row retention and fail-closed execution artifact
 mark-and-sweep (configured under `retention.*` in **Settings → Team → File
 Retention**, with a 3-day count-only dry run and one silent administrator Inbox

@@ -22,7 +22,7 @@ from typing import Any, Dict, Optional
 from strands import tool
 from strands.types.tools import ToolContext
 
-from access_control.call_arg_rules.common import validate_start_char
+from access_control.call_arg_rules.common import parse_bool_arg, validate_start_char
 from custom_agents.conversation_attachments import (
     UPLOAD_FILE_MISSING,
     UPLOAD_GONE_MESSAGE,
@@ -153,7 +153,7 @@ def _copy_into_task_folder(upload: TaskUpload) -> Path:
 def inspect_user_attachment(
     attachment_id: str = "",
     path: str = "",
-    start_char: int = 0,
+    start_char: Any = 0,
     max_chars: int = DEFAULT_MAX_CHARS,
     max_lines: int = DEFAULT_MAX_LINES,
     copy_to_workspace: bool = False,
@@ -186,10 +186,14 @@ def inspect_user_attachment(
         offset = validate_start_char(start_char)
     except ValueError as exc:
         return tool_result("error", {"error": str(exc)})
+    clean_attachment_id = str(attachment_id or "").strip()
+    copy_requested = parse_bool_arg(copy_to_workspace, default=False)
+    if copy_requested and not clean_attachment_id:
+        return tool_result("error", {"error": "copy_to_workspace needs an attachment_id."})
     requested_chars = _safe_int(max_chars, default=DEFAULT_MAX_CHARS, minimum=1, maximum=HARD_MAX_CHARS)
     requested_lines = _safe_int(max_lines, default=DEFAULT_MAX_LINES, minimum=1, maximum=HARD_MAX_LINES)
-    resolved_attachment_id = attachment_id
-    if attachment_id and attachment_id.strip():
+    resolved_attachment_id = clean_attachment_id
+    if clean_attachment_id:
         from custom_agents.label_intent import LabelIntentError, resolve_target_reference
         from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
 
@@ -198,7 +202,7 @@ def inspect_user_attachment(
             try:
                 resolved_attachment_id = resolve_target_reference(
                     agent,
-                    attachment_id,
+                    clean_attachment_id,
                     expected_kind=LABEL_KIND_ATTACHMENT,
                     require_open=False,
                 )
@@ -214,10 +218,8 @@ def inspect_user_attachment(
     content_type = str(summary.get("content_type") or mimetypes.guess_type(source.path.name)[0] or "")
     payload: Dict[str, Any] = {"attachment": summary, "bytes_returned_inline": 0, "binary_bytes_included": False}
     if source.upload is None:
-        if copy_to_workspace:
-            return tool_result("error", {"error": "copy_to_workspace needs an attachment_id."})
         payload["local_path"] = str(source.path)  # the path the caller named, in the task's folders
-    if copy_to_workspace and source.upload is not None:
+    if copy_requested and source.upload is not None:
         try:
             copied = _copy_into_task_folder(source.upload)
         except (OSError, file_access.PathPolicyError, BlobError) as exc:
@@ -252,6 +254,12 @@ def inspect_user_attachment(
         )
     payload["inspection"] = inspection
     return tool_result("success", payload)
+
+
+# Keep start_char declared as an integer in the LLM tool schema while using `Any`
+# in the signature so Strands' Pydantic input model does not coerce bool/str/float
+# inputs before validate_start_char rejects them identically to the access planner.
+inspect_user_attachment.tool_spec["inputSchema"]["json"]["properties"]["start_char"]["type"] = "integer"
 
 
 @dataclass(frozen=True)
@@ -411,10 +419,15 @@ def _inspection(
     )
     if not conversion.ok:
         return conversion.to_error_inspection()
+    logger.info(
+        "Document converted for inspection. event=document_conversion_completed "
+        "format=%s cached=%s",
+        classification.format_name,
+        conversion.cached,
+    )
     return {
         "kind": "converted_markdown",
         "format": classification.format_name,
-        "cached": conversion.cached,
         **page_markdown(
             conversion.markdown,
             start_char=start_char,

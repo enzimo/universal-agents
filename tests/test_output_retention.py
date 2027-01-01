@@ -1274,3 +1274,64 @@ def test_grace_week_deletes_expired_converted_documents_and_excludes_them_from_n
     _title, summary = notices[0]
     assert "about 1 items" in summary
     assert "converted document caches" not in summary
+
+
+def test_converted_document_cleanup_failure_prevents_advancing_last_success_at_in_grace_and_zero_mode(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """A converted_documents prune failure must never advance last_success_at in dry-run or retention_days=0."""
+
+    from custom_agents.saved_output_retention import grace_notice, read_run_record, remove_old_outputs_and_record
+    from old_file_cleanup import CONVERTED_DOCUMENTS_MAX_AGE_DAYS
+
+    old_8d = NOW - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 1) * SECONDS_PER_DAY
+    blocked_dir = layout.converted_documents_dir / ("a" * 64)
+    blocked_file = _file(blocked_dir / "v1.md", "cannot remove", mtime=old_8d)
+    # Remove write+execute permission on the cache subfolder so unlink/open fails for non-root.
+    os.chmod(blocked_dir, 0o000)
+    try:
+        # 1. With retention_days=0, last_success_at must remain None on cleanup failure.
+        res_0 = remove_old_outputs_and_record(
+            layout,
+            retention_days=0,
+            conversation_records=store,
+            now=NOW,
+            notify_grace=lambda _r: None,
+        )
+        assert res_0.converted_documents_failed is True
+        record_0 = read_run_record(layout.output_retention_record_path)
+        assert record_0["last_success_at"] is None
+
+        # 2. During the 7-day grace week (dry_run=True), grace notice still omits converted_documents
+        #    AND last_success_at must still not advance!
+        _tool_result(layout, "task_grace_fail", EXPIRED)
+        notices: list[tuple[str, str]] = []
+        res_grace = remove_old_outputs_and_record(
+            layout,
+            retention_days=90,
+            conversation_records=store,
+            now=NOW + 60,
+            notify_grace=lambda r: notices.append(grace_notice(r)),
+        )
+        assert res_grace.dry_run is True
+        assert res_grace.converted_documents_failed is True
+        assert all(kind.kind != OutputKind.CONVERTED_DOCUMENTS for kind in res_grace.kinds)
+        assert len(notices) == 1
+        assert "converted document caches" not in notices[0][1]
+        record_grace = read_run_record(layout.output_retention_record_path)
+        assert record_grace["last_success_at"] is None
+    finally:
+        os.chmod(blocked_dir, 0o700)
+
+    # 3. Once permissions are restored, cleanup deletes the expired entry and advances last_success_at.
+    res_ok = remove_old_outputs_and_record(
+        layout,
+        retention_days=90,
+        conversation_records=store,
+        now=NOW + 120,
+        notify_grace=lambda _r: None,
+    )
+    assert res_ok.converted_documents_failed is False
+    assert not blocked_file.exists()
+    record_ok = read_run_record(layout.output_retention_record_path)
+    assert record_ok["last_success_at"] is not None

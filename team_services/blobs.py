@@ -62,7 +62,7 @@ from custom_transport.protocol1.blobs import (
 )
 from custom_transport.protocol1.work_blobs import sha256_hex_from_b64url
 from default_values import AGENT_DEFAULTS
-from old_file_cleanup import remove_converted_document_cache
+from old_file_cleanup import remove_converted_document_cache, sweep_converted_documents
 from storage.blob_index_repository import (
     AllowedRequestHolderRole,
     BlobIndexRepository,
@@ -656,6 +656,7 @@ class BlobService:
             pending_completed += await self.retry_pending_deletes()
         unindexed_deleted = await self._cleanup_unindexed_metadata(sweep.metadata_entries, now=now)
         await self._sweep_deleted_converted_caches(sweep.metadata_entries)
+        await self._sweep_expired_converted_documents(now=now)
 
         return BlobMaintenanceReport(
             pending_deletes_completed=pending_completed,
@@ -685,6 +686,26 @@ class BlobService:
         )
         for sha256 in deleted_shas:
             await self._evict_converted_cache(sha256)
+
+    def _sweep_expired_converted_documents_sync(self, moment: float) -> None:
+        if self._converted_documents_dir is None:
+            return
+        try:
+            sweep_converted_documents(self._converted_documents_dir, now=moment)
+        except Exception as exc:
+            self._logger.warning(
+                "Could not sweep expired converted-document caches or abandoned staging folders. "
+                "event=blob_converted_cache_sweep_failed team=%s error=%s",
+                self._team_id,
+                exc,
+            )
+
+    async def _sweep_expired_converted_documents(self, *, now: datetime) -> None:
+        """Prune expired converted-document caches and abandoned staging folders independent of the maintenance schedule."""
+
+        if self._converted_documents_dir is None:
+            return
+        await asyncio.to_thread(self._sweep_expired_converted_documents_sync, now.timestamp())
 
     # -- internal locked helpers -------------------------------------------------------------
 

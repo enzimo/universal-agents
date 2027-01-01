@@ -54,9 +54,19 @@ _STRUCTURED_TEXT_SUFFIXES: frozenset[str] = frozenset(
     {".csv", ".json", ".xml", ".yaml", ".yml"}
 )
 
-# Legacy OLE2 compound-document magic bytes and suffixes that occasionally
-# collide with plain-text filenames (such as README.doc or gettext .pot files).
+# Legacy OLE2 compound-document magic bytes, known convertible container
+# signatures, and legacy suffixes that occasionally collide with plain-text
+# filenames (such as README.doc or gettext .pot files).
 OLE_COMPOUND_SIGNATURE: bytes = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+RTF_SIGNATURE: bytes = b"{\\rtf"
+ZIP_SIGNATURE: bytes = b"PK\x03\x04"
+PDF_SIGNATURE: bytes = b"%PDF-"
+CONVERTIBLE_MAGIC_SIGNATURES: tuple[bytes, ...] = (
+    OLE_COMPOUND_SIGNATURE,
+    RTF_SIGNATURE,
+    ZIP_SIGNATURE,
+    PDF_SIGNATURE,
+)
 LEGACY_OLE_SUFFIXES: frozenset[str] = frozenset(
     {".doc", ".pot", ".ppt", ".pps", ".xls"}
 )
@@ -157,6 +167,26 @@ def normalize_content_type(content_type: str) -> str:
     return str(content_type or "").split(";", 1)[0].strip().lower()
 
 
+def _classification_from_bytes(header: bytes) -> DocumentClassification | None:
+    """Classify unambiguous convertible formats directly from leading magic bytes."""
+
+    if header.startswith(PDF_SIGNATURE):
+        return DocumentClassification(
+            mode="convertible",
+            staging_extension=".pdf",
+            format_name="pdf",
+            is_pdf=True,
+        )
+    if header.startswith(RTF_SIGNATURE):
+        return DocumentClassification(
+            mode="convertible",
+            staging_extension=".rtf",
+            format_name="rtf",
+            is_pdf=False,
+        )
+    return None
+
+
 def classify_document(
     *,
     filename: str = "",
@@ -167,12 +197,14 @@ def classify_document(
 
     A recognized filename suffix decides first so files like ``report.csv``
     uploaded with ``application/vnd.ms-excel`` stay plain text, while ``.rtf``
-    sent as ``text/plain`` converts through ``anydoc``. When ``content_type``
-    is ``text/*``, the suffix is a legacy OLE binary one (``.doc``, ``.pot``,
-    ``.ppt``, ``.pps``, ``.xls``), and leading ``header`` bytes are provided
-    that do not start with ``OLE_COMPOUND_SIGNATURE``, the file stays plain
-    text so files like ``README.doc`` and gettext ``messages.pot`` keep working.
-    The MIME type is used only when the suffix is missing or unknown.
+    sent as ``text/plain`` converts through ``anydoc``. When leading ``header``
+    bytes are provided, unambiguous convertible signatures (``%PDF-``,
+    ``{\\rtf``) decide before falling back to plain text, and a legacy OLE
+    suffix (``.doc``, ``.pot``, ``.ppt``, ``.pps``, ``.xls``) with a non-
+    convertible ``text/*`` MIME type stays plain text only when its header does
+    not start with a known convertible container signature (OLE2, RTF, ZIP, or
+    PDF) so files like ``README.doc`` and gettext ``messages.pot`` keep working
+    while RTF/OOXML/PDF files wearing a ``.doc`` extension still convert.
     """
 
     suffix = Path(str(filename or "")).suffix.lower()
@@ -181,14 +213,22 @@ def classify_document(
         return DocumentClassification(mode="text")
     convertible = CONVERTIBLE_SUFFIX_TO_FORMAT.get(suffix)
     if convertible is not None:
+        if header is not None:
+            from_bytes = _classification_from_bytes(header)
+            if from_bytes is not None:
+                return from_bytes
         if (
             suffix in LEGACY_OLE_SUFFIXES
             and normalized_ct.startswith("text/")
+            and normalized_ct not in CONVERTIBLE_CONTENT_TYPES
             and header is not None
-            and not header.startswith(OLE_COMPOUND_SIGNATURE)
+            and not any(header.startswith(sig) for sig in CONVERTIBLE_MAGIC_SIGNATURES)
         ):
             return DocumentClassification(mode="text")
-        ext, fmt = convertible
+        if normalized_ct == "text/rtf" and suffix in LEGACY_OLE_SUFFIXES:
+            ext, fmt = CONVERTIBLE_CONTENT_TYPES[normalized_ct]
+        else:
+            ext, fmt = convertible
         return DocumentClassification(
             mode="convertible",
             staging_extension=ext,
@@ -198,6 +238,10 @@ def classify_document(
 
     convertible = CONVERTIBLE_CONTENT_TYPES.get(normalized_ct)
     if convertible is not None:
+        if header is not None:
+            from_bytes = _classification_from_bytes(header)
+            if from_bytes is not None:
+                return from_bytes
         ext, fmt = convertible
         return DocumentClassification(
             mode="convertible",
@@ -205,6 +249,10 @@ def classify_document(
             format_name=fmt,
             is_pdf=(fmt == "pdf"),
         )
+    if header is not None:
+        from_bytes = _classification_from_bytes(header)
+        if from_bytes is not None:
+            return from_bytes
     if normalized_ct.startswith("text/") or normalized_ct in TEXT_CONTENT_TYPES:
         return DocumentClassification(mode="text")
     return DocumentClassification(mode="metadata_only")
