@@ -48,6 +48,7 @@ from runtime_settings.values import whole_number
 from runtime_settings.repeated_call_guard_contract import (
     DEFAULT_REPEATED_CALL_GUARD,
     REPEATED_CALL_GUARD_MODES,
+    REPEATED_CALL_GUARD_OFF,
 )
 from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION, TOOL_PRESENTATIONS
 
@@ -193,11 +194,30 @@ def check_tool_presentation(value: Optional[str]) -> Optional[str]:
     raise ValueError(f"agent.tool_presentation must be one of {', '.join(TOOL_PRESENTATIONS)}, not {value!r}.")
 
 
-def check_repeated_call_guard(value: Optional[str]) -> Optional[str]:
-    """``agent.repeated_call_guard`` must name one of the known guard modes (or be unset in overrides)."""
+def check_repeated_call_guard(value: Any, *, allow_none: bool = False) -> Optional[str]:
+    """``agent.repeated_call_guard`` must name one of the known guard modes (or be unset in overrides).
 
-    if value is None or value in REPEATED_CALL_GUARD_MODES:
-        return value
+    YAML 1.1 parsers (including PyYAML ``safe_load``) decode an unquoted ``off`` as the boolean
+    ``False``, so ``False`` is normalized to ``"off"``. ``True`` is refused because it does not
+    name a mode (``observe`` vs ``enforce``).
+    """
+
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(
+            f"agent.repeated_call_guard must be one of {', '.join(REPEATED_CALL_GUARD_MODES)}, not {value!r}."
+        )
+    if value is False:
+        return REPEATED_CALL_GUARD_OFF
+    if value is True:
+        raise ValueError(
+            f"agent.repeated_call_guard must be one of {', '.join(REPEATED_CALL_GUARD_MODES)}, not {value!r}."
+        )
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in REPEATED_CALL_GUARD_MODES:
+            return cleaned
     raise ValueError(
         f"agent.repeated_call_guard must be one of {', '.join(REPEATED_CALL_GUARD_MODES)}, not {value!r}."
     )
@@ -546,10 +566,12 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     def _known_tool_presentation(cls, value: Optional[str]) -> Optional[str]:
         return check_tool_presentation(value)
 
-    @field_validator("repeated_call_guard")
+    @field_validator("repeated_call_guard", mode="before")
     @classmethod
-    def _known_repeated_call_guard(cls, value: Optional[str]) -> Optional[str]:
-        return check_repeated_call_guard(value)
+    def _known_repeated_call_guard(cls, value: Any) -> str:
+        resolved = check_repeated_call_guard(value, allow_none=False)
+        assert resolved is not None
+        return resolved
 
     @model_validator(mode="after")
     def _valid_wait_limits(self) -> "AgentRuntimeDefaultsSettings":
@@ -729,10 +751,10 @@ class AgentRuntimeOverrideSettings(BaseModel):
     def _known_tool_presentation(cls, value: Optional[str]) -> Optional[str]:
         return check_tool_presentation(value)
 
-    @field_validator("repeated_call_guard")
+    @field_validator("repeated_call_guard", mode="before")
     @classmethod
-    def _known_repeated_call_guard(cls, value: Optional[str]) -> Optional[str]:
-        return check_repeated_call_guard(value)
+    def _known_repeated_call_guard_override(cls, value: Any) -> Optional[str]:
+        return check_repeated_call_guard(value, allow_none=True)
 
     @field_validator("conversation_compactor", mode="before")
     @classmethod

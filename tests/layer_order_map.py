@@ -393,6 +393,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.reasoning_summary_recovery": "DP2t",
     "custom_agents.record_busy_enrichment": "DP12",
     "custom_agents.relayed_task_controls": "DP3",
+    "custom_agents.repeated_call_guard": "DP2t",
     "custom_agents.request_prompt_context": "DP2t",
     "custom_agents.runtime_budget_policy": "DP2t",
     "custom_agents.runtime_configuration_context": "DP9c",
