@@ -2282,15 +2282,16 @@ since proxy keep-alive pings keep an idle stream's bytes flowing. A stopped call
 is a provider timeout: failover, or a failed task with a plain timeout message.
 A reply the provider reports as ended early is never a finished one. The model
 adapter reports why it ended (`custom_agents.openai_reasoning_responses_model`
-puts an incomplete reply ahead of any tool call in it, and treats a stream that
-closes without a final event as a dropped connection), and Strands runs no tool
-call of such a reply. The turn fails with `ua_kernel.turn_errors.ModelReplyUnfinished`,
-raised by `turn_tool_stop`: `invoke_with_tool_stop` for the output limit, and
+puts an incomplete reply ahead of any tool call in it, and reports a stream that
+closes without a final event as the connection error the SDK raises for a
+dropped connection), and Strands runs no tool call of such a reply. The turn
+fails with `ua_kernel.turn_errors.ModelReplyUnfinished`, raised by `turn_tool_stop`: `invoke_with_tool_stop` for the output limit, and
 `refuse_unfinished_reply` for a safety filter or a full context window, which
-Strands returns like a finished answer. The Strands messages of a failed turn
-are cleared, so the error itself, which the conversation keeps, names the tool
-calls that were cut off; that is how the model's next turn knows. UA does not
-ask the model to continue by itself.
+Strands returns like a finished answer. Before the turn fails, it reads a
+correction the person sent in the meantime and calls the model again with it.
+The Strands messages of a failed turn are cleared, so the error itself, which
+the conversation keeps, names the tool calls that did not run; that is how the
+model's next turn knows. UA does not ask the model to continue by itself.
 A main-lane task claims the task manager's main slot
 (`current_in_progress_task_id`) by moving to IN_PROGRESS before its turn; a
 parallel request moves to IN_PROGRESS in its own lane without taking that

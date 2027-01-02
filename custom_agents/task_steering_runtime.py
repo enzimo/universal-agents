@@ -120,7 +120,7 @@ from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.ports.turn_context import TaskWork
 from runtime_hosting.agent_execution import current_lane
 from ua_kernel.ports.tool_stop import ToolStopHandle
-from ua_kernel.turn_errors import TurnActionRefused
+from ua_kernel.turn_errors import ModelReplyUnfinished, TurnActionRefused
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, settle_failed_turn
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from ua_kernel.shared_work_text import SHARED_WORK_WAIT_KIND, SHARED_WORK_WAIT_RESPONSE_KIND
@@ -1121,15 +1121,23 @@ async def _call_until_guidance_read(
     registry.mark_turn_active(session.task_id)
     try:
         while True:
-            result = await invoke_with_tool_stop(
-                session.strands_agent,
-                prompt,
-                tool_stop=tool_stop,
-                invoke_kwargs=session.invoke_kwargs,
-                callback_handler=session.callback_handler,
-                logger=agent.logger,
-            )
-            if call_paused(result):
+            result: Any = None
+            cut_off: Optional[ModelReplyUnfinished] = None
+            try:
+                result = await invoke_with_tool_stop(
+                    session.strands_agent,
+                    prompt,
+                    tool_stop=tool_stop,
+                    invoke_kwargs=session.invoke_kwargs,
+                    callback_handler=session.callback_handler,
+                    logger=agent.logger,
+                )
+            except ModelReplyUnfinished as error:
+                # The output limit: fail only when no guidance is waiting.
+                if tool_stop.is_requested():
+                    raise
+                cut_off = error
+            if cut_off is None and call_paused(result):
                 return result
             hold_outcome = await wait_for_steering_hold_before_commit(
                 agent,
@@ -1144,6 +1152,8 @@ async def _call_until_guidance_read(
                 )
             guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
             if not guidance:
+                if cut_off is not None:
+                    raise cut_off
                 refuse_unfinished_reply(result, tool_stop, agent.logger)
                 return result
             agent.logger.info(

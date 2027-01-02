@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any, Dict, Optional, get_args
 
 from strands.hooks import AfterModelCallEvent, AfterToolCallEvent, HookRegistry
 
+from access_catalog.tool_use_unwrap import unwrap_tool_use
 from custom_agents.structured_llm_messages import (
     CompatibleTurnActionType,
     CompatibleWorkerTurnDecision,
@@ -55,6 +57,19 @@ RUNTIME_OWNED_ID_FIELDS = {
     "task_state",
     "to_routing_path",
 }
+
+
+def tool_names_in_reply(message: Any) -> list[str]:
+    """The tools a model reply calls, each once, without the turn's answer, which means nothing to a reader.
+
+    A call through ``call_tool`` counts as the tool it names. When the reply
+    was cut off before that name could be read, ``call_tool`` itself is named.
+    """
+
+    content = (message.get("content") if isinstance(message, Mapping) else None) or []
+    calls = [block["toolUse"] for block in content if "toolUse" in block]
+    names = [unwrap_tool_use(call).name or str(call.get("name") or "") for call in calls]
+    return [name for name in dict.fromkeys(names) if name and name not in STRUCTURED_OUTPUT_TOOL_NAMES]
 
 
 def _compact_debug_preview(value: Any, *, max_chars: int = 1200) -> str:
@@ -272,16 +287,12 @@ class RuntimeGuardrailsPlugin:
         """Keep the names of the tool calls in a reply the output limit cut off.
 
         Only this hook sees them: Strands then takes the calls out of the
-        message and raises. ``turn_tool_stop`` puts the names in the turn's
-        error. A turn's answer is a tool call too, but means nothing to a reader.
+        message and raises. ``turn_tool_stop`` puts the names in the turn's error.
         """
 
-        content = event.stop_response.message.get("content") or [] if event.stop_response else []
-        names = [str(block["toolUse"].get("name") or "") for block in content if "toolUse" in block]
+        message = event.stop_response.message if event.stop_response else None
         request_state = event.invocation_state.setdefault("request_state", {})
-        request_state[CUT_OFF_TOOLS_STATE_KEY] = [
-            name for name in dict.fromkeys(names) if name and name not in STRUCTURED_OUTPUT_TOOL_NAMES
-        ]
+        request_state[CUT_OFF_TOOLS_STATE_KEY] = tool_names_in_reply(message)
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
         if self._is_structured_output_tool(event):

@@ -329,12 +329,13 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
         )
         return finish_reason
 
-    def _ended_without_final_event(self, tool_calls: Iterable[dict[str, str]]) -> httpx2.RemoteProtocolError:
+    def _ended_without_final_event(self, response: Any, tool_calls: Iterable[dict[str, str]]) -> openai.APIConnectionError:
         """The error for a stream that closed before saying how the reply ended.
 
         What arrived may stop anywhere, so it is neither an answer nor a tool
-        call to run. This is the error the HTTP client raises when it notices a
-        dropped connection itself, so both are handled the same way.
+        call to run. This is the error the SDK raises, with the same cause, when
+        the connection drops in the middle of a reply, so both are handled the
+        same way: the provider counts as unreachable.
         """
 
         logger.warning(
@@ -343,7 +344,9 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
             self.config.get("model_id"),
             [call["name"] for call in tool_calls],
         )
-        return httpx2.RemoteProtocolError("The model's reply stream ended before its final event.")
+        error = openai.APIConnectionError(request=response.response.request)
+        error.__cause__ = httpx2.RemoteProtocolError("The model's reply stream ended before its final event.")
+        return error
 
     async def stream(
         self,
@@ -496,7 +499,7 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                         )
                         break
                 else:
-                    raise self._ended_without_final_event(tool_calls.values())
+                    raise self._ended_without_final_event(response, tool_calls.values())
             except (openai.APIError, _OpenAIResponsesStreamError) as error:
                 error_kind = classify_openai_error(error)
                 if error_kind == "throttling":
