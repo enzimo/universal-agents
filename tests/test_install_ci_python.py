@@ -52,7 +52,7 @@ def test_a_lock_without_uv_is_refused() -> None:
 def test_only_the_runtime_install_check_still_uses_pip() -> None:
     lines = [
         line.strip()
-        for name in ("tests.yml", "security-quality.yml", "dependency-audit.yml")
+        for name in ("tests.yml", "security-quality.yml", "dependency-audit.yml", "publish-docs.yml")
         for line in (WORKFLOWS / name).read_text(encoding="utf-8").splitlines()
         if "pip install" in line
     ]

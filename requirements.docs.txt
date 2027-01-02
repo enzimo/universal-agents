@@ -1,0 +1,4 @@
+# Documentation build environment (MkDocs + Material theme only), constrained to
+# requirements-dev.lock.txt by scripts/regenerate_python_lockfiles.sh.
+mkdocs>=1.6.1,<2  # MkDocs 2.0 breaks the Material theme; lift after the theme upgrade.
+mkdocs-material>=9.8.2

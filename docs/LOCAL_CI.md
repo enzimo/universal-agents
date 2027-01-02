@@ -116,9 +116,15 @@ on candidates that are published.
 
 A manual **Test Profiles** run leaves out the two parts that mostly repeat others:
 the upgrade profile (the fast tests again, on the previous minor version's
-databases) and the image stages (26 minutes without a cache). Release candidates
-always run both. Tick **release_checks** when starting a run by hand to include
-them, for example after changing a store's tables or a Dockerfile.
+databases) and the standalone image-stage check (`docs-image-build`). Release
+candidates always run the upgrade profile in `tests.yml`, while
+`publish-container.yml` builds the full `Dockerfile.bundle` (including
+`user-docs-builder`, `rust-tools-builder`, and `external-rust-tools-builder`) on
+`ua-heavy` and `ua-macos` so those stages are not built twice on `ua-heavy`. Tick
+**release_checks** when starting a manual run to include both the upgrade profile
+and standalone `docs-image-build`, for example after changing a store's tables or
+a Dockerfile. `user-docs-builder` installs the slim `requirements.docs.lock.txt`
+lock file (MkDocs and Material only) instead of the full development lock.
 
 `nightly-checks.yml` runs **Test Profiles** (without those two parts) and
 **Security Quality** on `main` at 01:00 Chicago time, so that a broken test on
