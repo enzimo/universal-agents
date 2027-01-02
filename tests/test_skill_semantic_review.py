@@ -254,6 +254,9 @@ def _failures():
                            "model_timed_out", "", "ReadTimeout"),
         "unreachable": (ReviewModel(error=httpx.ConnectError("All connection attempts failed")),
                         "model_unreachable", "", "ConnectError"),
+        "throttling an adapter reported as an overflow": (
+            ReviewModel(error=ContextWindowOverflowException("Throttling error: Too many tokens, please wait")),
+            "model_busy", "", "ContextWindowOverflowException"),
         "busy": (ReviewModel(error=RuntimeError("Error code: 429 - rate limit exceeded")), "model_busy", "",
                  "RuntimeError"),
         "provider refused the key": (

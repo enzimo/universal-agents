@@ -1,11 +1,25 @@
+import json
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.error import HTTPError
 
+import anthropic
 import httpx
+import httpx2
+import nats.js.errors
 import openai
 import pytest
-from strands.types.exceptions import EventLoopException, ModelThrottledException
+from botocore.exceptions import ConnectionClosedError
+from google.genai.errors import ServerError
+from litellm.exceptions import ContextWindowExceededError
+from strands.types.exceptions import (
+    ContextWindowOverflowException,
+    EventLoopException,
+    ModelNetworkException,
+    ModelThrottledException,
+)
 
 from custom_agents import model_failover_runtime
 from custom_agents.model_keys import HttpModelKeyBroker, ModelKeys, ModelKeyUnavailableError
@@ -207,3 +221,71 @@ def test_classify_provider_error_frozen_golden_parity_table() -> None:
 
     for case_name, err, expected in golden_cases:
         assert classify_provider_error(err) == expected, case_name
+
+
+# Provider errors as plain data (type name, message, status, code, cause) with the flags each must
+# get, so a check in any language can read the same table.
+_PROVIDER_CASES = json.loads(
+    (Path(__file__).parent / "fixtures" / "provider_error_cases.json").read_text(encoding="utf-8")
+)["cases"]
+
+
+def _error_from_case(spec: dict[str, Any]) -> BaseException:
+    error: Any = type(spec["type"], (Exception,), {})(spec["message"])
+    for field in ("status_code", "code"):
+        if field in spec:
+            setattr(error, field, spec[field])
+    if "error_type" in spec:
+        error.type = spec["error_type"]
+    if "http_code" in spec:  # provider SDK errors that keep the status only here also keep a body
+        error.code, error.body = spec["http_code"], None
+    if "response_http_status" in spec:  # botocore keeps its response as a dictionary
+        error.response = {"ResponseMetadata": {"HTTPStatusCode": spec["response_http_status"]}}
+    if "cause" in spec:
+        error.__cause__ = _error_from_case(spec["cause"])
+    if "context" in spec:
+        error.__context__ = _error_from_case(spec["context"])
+    return error
+
+
+def _flags(error: BaseException) -> list[str]:
+    classified = vars(classify_provider_error(error))
+    return sorted(name for name, value in classified.items() if value is True)
+
+
+@pytest.mark.parametrize("case", _PROVIDER_CASES, ids=lambda case: f"{case['provider']}: {case['case']}")
+def test_provider_error_cases(case) -> None:
+    assert _flags(_error_from_case(case["error"])) == case["flags"]
+
+
+def _caused(error: BaseException, cause: BaseException) -> BaseException:
+    error.__cause__ = cause
+    return error
+
+
+def test_the_libraries_own_exceptions_are_recognised() -> None:
+    """The table names types as text; this fails when a library renames one the classifier relies on."""
+
+    request = httpx2.Request("POST", "https://model.example/v1")
+    wait, overflow = ["failover_eligible", "overload"], ["context_overflow"]
+    cases = (
+        (ModelThrottledException("slow down"), wait),
+        (ModelNetworkException("no answer"), ["connectivity", "failover_eligible"]),
+        (ContextWindowOverflowException("limit reached"), overflow),
+        (EventLoopException(ContextWindowOverflowException("limit reached")), overflow),
+        (ContextWindowExceededError("limit reached", model="m", llm_provider="p"), overflow),
+        (httpx.RemoteProtocolError("ended"), wait),
+        (httpx2.RemoteProtocolError("ended"), wait),
+        (httpx2.ReadError(""), wait),
+        (_caused(openai.APIConnectionError(request=request), httpx2.ReadError("")), wait),
+        (_caused(anthropic.APIConnectionError(request=request), httpx2.ConnectError("")), ["connectivity", "failover_eligible"]),
+        (_caused(ModelNetworkException("WriteError"), httpx2.WriteError("")), wait),
+        (ConnectionClosedError(endpoint_url="https://model.example"), wait),
+        (ServerError(502, {"message": "<html></html>", "status": "X"}), wait),
+        (openai.APIError("slow down", request=request, body={"code": "429"}), wait),
+        (openai.APIError("x", request=request, body={"type": "insufficient_quota"}), ["failover_eligible", "out_of_credit"]),
+        (nats.js.errors.ServiceUnavailableError(code=503, err_code=10008), []),
+        (anthropic.APIStatusError("x", response=httpx2.Response(529, request=request), body=None), wait),
+    )
+    for error, flags in cases:
+        assert _flags(error) == flags, repr(error)

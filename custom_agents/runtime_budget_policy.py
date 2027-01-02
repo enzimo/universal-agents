@@ -208,7 +208,7 @@ def runtime_pause_prompt(friendly_reason: str) -> str:
 
 def provider_overload_pause_prompt(friendly_reason: str) -> str:
     return (
-        f"The model endpoint reported a recoverable overload error:\n{friendly_reason}\n\n"
+        f"The model provider could not complete the request:\n{friendly_reason}\n\n"
         "Reply with one of these options:\n"
         "- 1 - retry now\n"
         "- 2 - try in 5 mins\n"

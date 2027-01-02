@@ -22,7 +22,7 @@ from config_loader import (
 from custom_agents._ports import MODEL_RUNTIME_REFRESH_PORT
 from custom_agents.model_keys import last_call_used_personal_key
 from custom_agents.person_model_runtime import person_model_active
-from ua_kernel.provider_errors import ModelKeyError, classify_provider_error, iter_exception_chain
+from ua_kernel.provider_errors import classify_provider_error
 from runtime_settings.runtime_paths import agent_layout
 from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.model_request_options import (
@@ -37,11 +37,6 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
-
-try:  # pragma: no cover - import location is SDK-version dependent.
-    from strands.types.exceptions import ModelThrottledException
-except Exception:  # pragma: no cover
-    ModelThrottledException = ()  # type: ignore[assignment]
 
 try:  # pragma: no cover - fcntl is available on supported Unix deployments.
     import fcntl
@@ -732,10 +727,6 @@ def _provider_error_summary(error: BaseException, *, max_chars: int = 700) -> st
 
 
 def is_failover_eligible_error(agent: Any, error: BaseException) -> bool:
-    if any(isinstance(current, ModelKeyError) for current in iter_exception_chain(error)):
-        return False
-    if isinstance(error, ModelThrottledException):
-        return True
     return classify_provider_error(error).failover_eligible
 
 

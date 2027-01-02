@@ -170,7 +170,7 @@ The launcher passes `team.env` values only to the processes it starts, so a
 shell opened with `docker exec` does not show them; look in the file. To use the saved key instead, remove the variable from
 `team.env` (or its secret file) and restart the container.
 
-**When a provider rejects a key** (expired, revoked or out of credit), the
+**When a provider rejects a key** (expired or revoked), the
 request stops and you are told whose key it was and who fixes it.
 Administrators get an Inbox notice. An administrator runs `/auth model` and
 saves a working key; this works even while no agent can reach its model.
@@ -285,6 +285,17 @@ changing the primary model invalidates the lease immediately; a failure from a
 request that was already in flight applies the new primary without creating a
 new lease for the superseded model. Disabling failover also clears an active
 lease while retaining provider-health history.
+
+## When a Provider Refuses or Drops a Call
+
+- **Rate limit, overload, gateway error (502, 503, 529) or dropped
+  connection:** UA uses a configured fallback model. Without one, a worker
+  waits and retries, and your own request offers retry choices.
+- **Account out of credit or quota:** UA uses a configured fallback model.
+  Without one, a worker's task fails at once, because waiting does not add
+  credit, and your own request pauses so you can add credit and retry.
+- **Conversation too long for the model:** UA compacts the conversation and
+  tries again, unless the turn has already used a tool.
 
 ## LiteLLM Connection Failures
 

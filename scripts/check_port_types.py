@@ -121,7 +121,7 @@ CONSUMER_MYPY_ERROR_BASELINE: dict[str, int] = {
     "custom_agents/lead_steering_runtime.py": 2,
     "custom_agents/live_controls.py": 6,
     "custom_agents/mcp_hosting_changes.py": 2,
-    "custom_agents/model_failover_runtime.py": 10,
+    "custom_agents/model_failover_runtime.py": 9,
     "custom_agents/person_model_runtime.py": 1,
     "custom_agents/protocol1_work.py": 1,
     "custom_agents/relayed_task_controls.py": 1,
