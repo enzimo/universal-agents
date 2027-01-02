@@ -67,6 +67,12 @@ DEFAULT_CREATE_TIMEOUT_SECONDS = 120
 DEFAULT_INSTALL_TIMEOUT_SECONDS = 900
 DEFAULT_RUN_TIMEOUT_SECONDS = 300
 MAX_TEXT_RESULT_CHARS = 20000
+# Both files sit in a folder agents' code can write, and trusted code reads
+# them whole on every action, so each read has a limit: a file of any size
+# there must not take that much memory in the process every person's work
+# shares. A manifest is a few KB; the largest Python file inspected is 4 MB.
+MANIFEST_MAX_BYTES = 1024 * 1024
+PYTHON_SOURCE_MAX_BYTES = 4 * 1024 * 1024
 
 
 def _utc_now() -> str:
@@ -186,7 +192,7 @@ def _default_python_executable(explicit: str | None = None) -> str:
 def _load_manifest(env_dir: Path) -> dict[str, Any]:
     manifest_path = env_dir / "manifest.json"
     try:
-        loaded = json.loads(file_access.read_text(manifest_path)[1])
+        loaded = json.loads(file_access.read_text(manifest_path, max_bytes=MANIFEST_MAX_BYTES)[1])
     except FileNotFoundError:
         return {}
     except Exception as exc:
@@ -257,7 +263,7 @@ def inspect_python_source(
 def _inspect_file_if_python(path: Path, env_dir: Path) -> dict[str, Any] | None:
     if path.suffix != ".py":
         return None
-    _location, source = file_access.read_text(path)
+    _location, source = file_access.read_text(path, max_bytes=PYTHON_SOURCE_MAX_BYTES)
     return inspect_python_source(
         source, path=_relative_to_env(env_dir, path), base_dir=env_dir
     )

@@ -22,7 +22,7 @@ from html import unescape
 from html.parser import HTMLParser
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urljoin
 
 from strands import tool
@@ -954,9 +954,153 @@ def _bounded_records(records: List[Dict[str, Any]], *, max_items: int) -> Dict[s
     }
 
 
+# Markup scanning. Saved pages are untrusted and up to INSPECT_MAX_FILE_BYTES
+# long, and a tool call shares its process with every other person's work.
+# Patterns such as ``<a\b[^>]*>(.*?)</a>`` or ``<[^>]+>`` search to the end of
+# the text again from every opening that has no closing, so a page of bare
+# ``<a>`` or ``<`` took time quadratic in its size, inside one regular
+# expression call that keeps every other thread waiting. The helpers below find
+# the same tags with ``str.find``, each character looked at a bounded number of
+# times, and stop as soon as nothing later in the text can match.
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_SKIPPED_BLOCK_TAGS = ("script", "style", "noscript", "svg")
+_HEADING_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6")
+
+
+def _ascii_lower(text: str) -> str:
+    """``text`` with ASCII letters lowered and every index unchanged (``str.lower`` can change the length)."""
+
+    return text.lower() if text.isascii() else text.translate(_ASCII_LOWER)
+
+
+def _ends_tag_name(lower: str, index: int) -> bool:
+    """Whether a tag name ends before ``index``, as ``\\b`` after the name requires."""
+
+    return index >= len(lower) or not (lower[index].isalnum() or lower[index] == "_")
+
+
+def _tag_blocks(
+    text: str, lower: str, tags: tuple[str, ...], *, opening_tag: bool
+) -> Iterator[tuple[str, int, int, int, int]]:
+    """Each ``<tag ...>body</tag>`` of ``tags`` in document order, never overlapping.
+
+    Yields ``(tag, start, body_start, body_end, end)``. With ``opening_tag``
+    the body starts after the opening tag's ``>``; without it, right after the
+    tag's name. The body ends at the first closing tag after it. ``lower`` is
+    ``_ascii_lower(text)``.
+    """
+
+    openings = {tag: "<" + tag for tag in tags}
+    closings = {tag: "</" + tag + ">" for tag in tags}
+    next_opening = {tag: lower.find(openings[tag]) for tag in tags}
+    position = 0
+    while True:
+        tag, start = "", -1
+        for name in tags:
+            index = next_opening[name]
+            if index != -1 and index < position:
+                index = next_opening[name] = lower.find(openings[name], position)
+            if index != -1 and (start == -1 or index < start):
+                tag, start = name, index
+        if start == -1:
+            return
+        name_end = start + len(openings[tag])
+        if not _ends_tag_name(lower, name_end):  # "<address" is not "<a"
+            next_opening[tag] = lower.find(openings[tag], start + 1)
+            continue
+        body_start = name_end
+        if opening_tag:
+            tag_end = lower.find(">", name_end)
+            if tag_end == -1:
+                return  # no ">" follows, so no later opening tag ends either
+            body_start = tag_end + 1
+        body_end = lower.find(closings[tag], body_start)
+        if body_end == -1:
+            next_opening[tag] = -1  # nothing closes this tag from here on
+            continue
+        end = body_end + len(closings[tag])
+        yield tag, start, body_start, body_end, end
+        position = end
+
+
+def _tag_attributes(text: str, lower: str, tag: str) -> Iterator[str]:
+    """The attribute text of each ``<tag ...>`` in document order."""
+
+    opening = "<" + tag
+    position = 0
+    while True:
+        start = lower.find(opening, position)
+        if start == -1:
+            return
+        name_end = start + len(opening)
+        if not _ends_tag_name(lower, name_end):
+            position = start + 1
+            continue
+        tag_end = lower.find(">", name_end)
+        if tag_end == -1:
+            return
+        yield text[name_end:tag_end]
+        position = tag_end + 1
+
+
+def _element_texts(text: str, lower: str, tag: str) -> Iterator[str]:
+    """The trimmed text of each ``<tag>...</tag>`` whose opening tag has no attributes, in document order."""
+
+    opening, closing = f"<{tag}>", f"</{tag}>"
+    position = 0
+    while True:
+        start = lower.find(opening, position)
+        if start == -1:
+            return
+        body_start = start + len(opening)
+        body_end = lower.find(closing, body_start)
+        if body_end == -1:
+            return
+        yield text[body_start:body_end].strip()
+        position = body_end + len(closing)
+
+
+def _without_blocks(text: str, tags: tuple[str, ...]) -> str:
+    """``text`` with each ``<tag ...>...</tag>`` block of ``tags`` replaced by a space."""
+
+    kept: List[str] = []
+    position = 0
+    for _tag, start, _body_start, _body_end, end in _tag_blocks(text, _ascii_lower(text), tags, opening_tag=False):
+        kept.extend((text[position:start], " "))
+        position = end
+    if not kept:
+        return text
+    kept.append(text[position:])
+    return "".join(kept)
+
+
+def _without_tags(text: str) -> str:
+    """``text`` with each ``<...>`` tag replaced by a space; ``<>`` and a ``<`` that never closes stay."""
+
+    kept: List[str] = []
+    position = 0
+    while True:
+        start = text.find("<", position)
+        if start == -1:
+            break
+        end = text.find(">", start + 1)
+        if end == -1:
+            break  # no ">" follows, so nothing later is a tag either
+        if end == start + 1:
+            kept.append(text[position:end])  # "<>" is not a tag
+            position = end
+            continue
+        kept.extend((text[position:start], " "))
+        position = end + 1
+    if not kept:
+        return text
+    kept.append(text[position:])
+    return "".join(kept)
+
+
 def _clean_html_text(text: str, *, max_chars: int) -> Dict[str, Any]:
-    without_scripts = re.sub(r"(?is)<(script|style|noscript|svg)\b.*?</\1>", " ", text)
-    without_tags = re.sub(r"(?s)<[^>]+>", " ", without_scripts)
+    without_tags = _without_tags(_without_blocks(text, _SKIPPED_BLOCK_TAGS))
     cleaned = re.sub(r"\s+", " ", unescape(without_tags)).strip()
     excerpt, truncated = _truncate_text(cleaned, max_chars)
     return {"text": excerpt, "returned_chars": len(excerpt), "truncated": truncated}
@@ -1015,7 +1159,10 @@ class _MarkdownExtractor(HTMLParser):
 
     def markdown(self) -> str:
         text = "".join(self.parts)
-        text = re.sub(r"[ \t]+\n", "\n", text)
+        # Trailing blanks before each newline. ``[ \t]+\n`` is quadratic on a
+        # long run of blanks that no newline follows (a link address may hold one).
+        *ended_lines, last_line = text.split("\n")
+        text = "\n".join([*(line.rstrip(" \t") for line in ended_lines), last_line])
         text = re.sub(r"\n{3,}", "\n\n", text)
         lines = [line.strip() for line in text.splitlines()]
         return "\n".join(line for line in lines if line).strip()
@@ -1030,13 +1177,23 @@ def _html_to_markdown(text: str, *, base_url: str, max_chars: int) -> Dict[str, 
 
 
 def _extract_tag_text(text: str, tag: str) -> str:
-    match = re.search(rf"(?is)<{tag}\b[^>]*>(.*?)</{tag}>", text)
-    return _strip_tags(match.group(1)) if match else ""
+    for _tag, _start, body_start, body_end, _end in _tag_blocks(text, _ascii_lower(text), (tag,), opening_tag=True):
+        return _strip_tags(text[body_start:body_end])
+    return ""
+
+
+def _attributes(attribute_text: str) -> Dict[str, str]:
+    """The quoted attributes of one tag, names lowered and values unescaped."""
+
+    return {
+        attr.group("name").lower(): unescape(attr.group("value")).strip()
+        for attr in _ATTR_RE.finditer(attribute_text)
+    }
 
 
 def _extract_meta_content(text: str, names: set[str]) -> str:
-    for match in re.finditer(r"(?is)<meta\b(?P<attrs>[^>]*)>", text):
-        attrs = {attr.group("name").lower(): unescape(attr.group("value")).strip() for attr in _ATTR_RE.finditer(match.group("attrs"))}
+    for attribute_text in _tag_attributes(text, _ascii_lower(text), "meta"):
+        attrs = _attributes(attribute_text)
         meta_name = (attrs.get("name") or attrs.get("property") or "").lower()
         if meta_name in names and attrs.get("content"):
             return attrs["content"]
@@ -1047,10 +1204,12 @@ def _extract_page_preview(text: str, *, base_url: str, max_items: int, max_chars
     title = _extract_tag_text(text, "title")
     description = _extract_meta_content(text, {"description", "og:description", "twitter:description"})
     headings: List[Dict[str, Any]] = []
-    for match in re.finditer(r"(?is)<h([1-6])\b[^>]*>(.*?)</h\1>", text):
-        heading = _strip_tags(match.group(2))
+    for tag, _start, body_start, body_end, _end in _tag_blocks(
+        text, _ascii_lower(text), _HEADING_TAGS, opening_tag=True
+    ):
+        heading = _strip_tags(text[body_start:body_end])
         if heading:
-            headings.append({"level": int(match.group(1)), "text": heading})
+            headings.append({"level": int(tag[1]), "text": heading})
         if len(headings) >= max_items:
             break
     cleaned = _clean_html_text(text, max_chars=max_chars)
@@ -1082,12 +1241,16 @@ def _extract_urls_from_text(text: str, *, base_url: str, query: str, max_items: 
     return _bounded_records(records, max_items=max_items)
 
 
-_LINK_RE = re.compile(r"(?is)<a\b(?P<attrs>[^>]*)>(?P<body>.*?)</a>")
-_ATTR_RE = re.compile(r"(?is)\b(?P<name>[a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?P<quote>[\"'])(?P<value>.*?)(?P=quote)")
+# A name starts only where no name character comes before it. With ``\b`` every
+# ``a`` of ``a-a-a-...`` started a name that ran to the end of the run and then
+# found no ``=``, which is quadratic in the length of the run.
+_ATTR_RE = re.compile(
+    r"(?is)(?<![-a-zA-Z0-9_:.])(?P<name>[a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?P<quote>[\"'])(?P<value>.*?)(?P=quote)"
+)
 
 
 def _strip_tags(text: str) -> str:
-    return re.sub(r"\s+", " ", unescape(re.sub(r"(?s)<[^>]+>", " ", text))).strip()
+    return re.sub(r"\s+", " ", unescape(_without_tags(text))).strip()
 
 
 def _extract_links_from_html(text: str, *, base_url: str, query: str, max_items: int) -> Dict[str, Any]:
@@ -1095,12 +1258,12 @@ def _extract_links_from_html(text: str, *, base_url: str, query: str, max_items:
     seen: set[tuple[str, str]] = set()
     seen_urls: set[str] = set()
     records: List[Dict[str, Any]] = []
-    for match in _LINK_RE.finditer(text):
-        attrs = {attr.group("name").lower(): unescape(attr.group("value")).strip() for attr in _ATTR_RE.finditer(match.group("attrs"))}
+    for _tag, start, body_start, body_end, _end in _tag_blocks(text, _ascii_lower(text), ("a",), opening_tag=True):
+        attrs = _attributes(text[start + len("<a") : body_start - 1])
         href = attrs.get("href") or ""
         if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
             continue
-        text_value = _strip_tags(match.group("body"))
+        text_value = _strip_tags(text[body_start:body_end])
         absolute_url = urljoin(base_url, href) if base_url else href
         key = (absolute_url, text_value)
         if key in seen:
@@ -1138,26 +1301,28 @@ def _extract_links_from_html(text: str, *, base_url: str, query: str, max_items:
 def _extract_sitemap_urls_from_text(text: str, *, query: str, max_items: int) -> Dict[str, Any]:
     terms = _normalized_terms(query)
     records: List[Dict[str, Any]] = []
-    for block in re.findall(r"(?is)<url\b.*?</url>", text):
-        loc_match = re.search(r"(?is)<loc>\s*(.*?)\s*</loc>", block)
-        if not loc_match:
+    lower = _ascii_lower(text)
+    for _tag, start, _body_start, _body_end, end in _tag_blocks(text, lower, ("url",), opening_tag=False):
+        block, block_lower = text[start:end], lower[start:end]
+        location = next(_element_texts(block, block_lower, "loc"), None)
+        if location is None:
             continue
         record = {
-            "url": unescape(_strip_tags(loc_match.group(1))),
+            "url": unescape(_strip_tags(location)),
             "lastmod": "",
             "changefreq": "",
             "priority": "",
         }
         for field in ("lastmod", "changefreq", "priority"):
-            field_match = re.search(rf"(?is)<{field}>\s*(.*?)\s*</{field}>", block)
-            if field_match:
-                record[field] = unescape(_strip_tags(field_match.group(1)))
+            value = next(_element_texts(block, block_lower, field), None)
+            if value is not None:
+                record[field] = unescape(_strip_tags(value))
         if _matches_terms(record, terms):
             records.append(record)
 
     if not records:
         seen: set[str] = set()
-        for loc in re.findall(r"(?is)<loc>\s*(.*?)\s*</loc>", text):
+        for loc in _element_texts(text, lower, "loc"):
             url = unescape(_strip_tags(loc))
             if not url or url in seen:
                 continue
