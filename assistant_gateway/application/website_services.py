@@ -1187,7 +1187,7 @@ class WebsiteSessionApplication:
                 return clean_cid, None, None
 
             conv_row = self._session_repository.get_session_conversation(clean_cid)
-            if conv_row is not None and conv_row.owner_canonical_user_id:
+            if conv_row is not None:
                 decision = private_access(
                     person_id=clean_owner,
                     owner_id=conv_row.owner_canonical_user_id,
@@ -1195,7 +1195,14 @@ class WebsiteSessionApplication:
                     resource_id=clean_cid,
                     action=PRIVATE_READ,
                 )
-                if not decision.allowed:
+                if not decision.allowed or not self._private_authorizer.can_access(
+                    actor_canonical_user_id=clean_owner,
+                    owner_canonical_user_id=conv_row.owner_canonical_user_id,
+                    resource_type=RESOURCE_CONVERSATION,
+                    resource_id=clean_cid,
+                    action=PRIVATE_READ,
+                    team_id=self._team_id,
+                ):
                     return None, None, None
 
         if clean_task_id is not None and self._request_repository is not None:
@@ -1936,11 +1943,12 @@ class WebsiteTranscriptApplication:
         before_cursor: str | None,
         limit: int,
     ) -> WebTranscriptHistoryPageV1 | None:
-        if self._visible_session(session_key, owner_canonical_user_id) is None:
+        session = self._visible_session(session_key, owner_canonical_user_id)
+        if session is None:
             return None
         page = self._transcript.history_page(
             owner_canonical_user_id=owner_canonical_user_id,
-            session_key=session_key,
+            session_key=session.session_key,
             before_cursor=before_cursor,
             limit=limit,
         )

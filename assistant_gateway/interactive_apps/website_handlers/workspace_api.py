@@ -17,6 +17,7 @@ import re
 from typing import Any, get_args
 
 from aiohttp import web
+from multidict import MultiDict
 
 from assistant_gateway.application.website_application import (
     WebObjectiveControlRequestV1,
@@ -80,6 +81,19 @@ _STATUS_ERROR_CODES: dict[int, str] = {
 _EMPTY_TASK_INVENTORY_DIGEST = contract_sha256({"tasks": []})
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MAX_STORE_INTEGER = (1 << 63) - 1
+_MAX_IDENTIFIER_CHARS = 240
+_VALID_TASK_VIEWS = frozenset({"active", "finished"})
+_CHAT_JSON_STRING_FIELDS = (
+    "message",
+    "client_request_id",
+    "session_key",
+    "session_id",
+    "conversation_id",
+)
+_CHAT_MULTIPART_JSON_FIELDS = frozenset(
+    {"knowledge_view", "referenced_conversation_ids"}
+)
 _VALID_OBJECTIVE_ACTIONS = frozenset(
     str(action)
     for action in get_args(WebObjectiveControlRequestV1.model_fields["action"].annotation)
@@ -239,8 +253,206 @@ def workspace_error_middleware() -> Any:
     return middleware
 
 
+def _parse_bounded_query_int(
+    raw: str | None,
+    *,
+    name: str,
+    default: int,
+    min_value: int,
+    max_value: int = _MAX_STORE_INTEGER,
+) -> int:
+    """Parse a bounded non-overflowing integer query parameter or raise 400."""
+
+    if raw is None or raw == "":
+        return default
+    text = raw.strip()
+    if not text:
+        return default
+    # Reject huge digit strings before int() so Python's 4300-digit limit never leaks a 500.
+    if len(text) > 24:
+        raise WorkspaceApiError(
+            400,
+            "bad_request",
+            f"{name} must be an integer between {min_value} and {max_value}.",
+        )
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise WorkspaceApiError(
+            400,
+            "bad_request",
+            f"{name} must be an integer.",
+        ) from exc
+    if value < min_value or value > max_value:
+        raise WorkspaceApiError(
+            400,
+            "bad_request",
+            f"{name} must be between {min_value} and {max_value}.",
+        )
+    return value
+
+
+def _validated_identifier(
+    raw: Any,
+    *,
+    name: str,
+    required: bool = False,
+) -> str:
+    """Validate an identifier string (bounded length, no ASCII control characters)."""
+
+    if raw is None:
+        if required:
+            raise WorkspaceApiError(400, "bad_request", f"{name} is required.")
+        return ""
+    if not isinstance(raw, str):
+        raise WorkspaceApiError(400, "bad_request", f"{name} must be a string.")
+    if _CONTROL_CHAR_RE.search(raw):
+        raise WorkspaceApiError(
+            400,
+            "bad_request",
+            f"{name} must not contain control characters.",
+        )
+    cleaned = raw.strip()
+    if required and not cleaned:
+        raise WorkspaceApiError(400, "bad_request", f"{name} must not be empty.")
+    if len(cleaned) > _MAX_IDENTIFIER_CHARS:
+        raise WorkspaceApiError(
+            400,
+            "bad_request",
+            f"{name} must be at most {_MAX_IDENTIFIER_CHARS} characters.",
+        )
+    return cleaned
+
+
+def _validated_optional_string(payload: dict[str, Any], name: str) -> str:
+    """Read an optional string field from a JSON object, rejecting non-string values."""
+
+    raw = payload.get(name)
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise WorkspaceApiError(400, "bad_request", f"{name} must be a string.")
+    return raw.strip()
+
+
+def _optional_bool_field(payload: dict[str, Any], name: str) -> bool | None:
+    raw = payload.get(name)
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise WorkspaceApiError(400, "bad_request", f"{name} must be a boolean.")
+    return raw
+
+
+def _optional_nonneg_int_field(payload: dict[str, Any], name: str) -> int | None:
+    raw = payload.get(name)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise WorkspaceApiError(400, "bad_request", f"{name} must be an integer.")
+    if raw < 0 or raw > _MAX_STORE_INTEGER:
+        raise WorkspaceApiError(
+            400,
+            "bad_request",
+            f"{name} must be between 0 and {_MAX_STORE_INTEGER}.",
+        )
+    return raw
+
+
+def _optional_string_list_field(payload: dict[str, Any], name: str) -> list[str] | None:
+    raw = payload.get(name)
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise WorkspaceApiError(
+            400,
+            "bad_request",
+            f"{name} must be a list of strings.",
+        )
+    return list(raw)
+
+
+def _normalize_inbox_decision_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Strictly validate inbox decision JSON fields before delegating to the inbox handler."""
+
+    normalized: dict[str, Any] = {}
+    for text_field in ("choice", "note"):
+        raw = payload.get(text_field)
+        if raw is not None and not isinstance(raw, str):
+            raise WorkspaceApiError(400, "bad_request", f"{text_field} must be a string.")
+        if raw is not None:
+            normalized[text_field] = raw
+
+    keep = _optional_bool_field(payload, "keep")
+    if keep is not None:
+        normalized["keep"] = keep
+
+    keep_hours = _optional_nonneg_int_field(payload, "keep_hours")
+    if keep_hours is not None:
+        normalized["keep_hours"] = keep_hours
+
+    kept = _optional_string_list_field(payload, "kept_item_ids")
+    if kept is not None:
+        normalized["kept_item_ids"] = kept
+
+    # Omit hand_on when absent or explicitly null so the inbox handler receives hand_on=None.
+    hand_on = _optional_bool_field(payload, "hand_on")
+    if hand_on is not None:
+        normalized["hand_on"] = hand_on
+
+    return normalized
+
+
+def _is_upload_field(value: Any) -> bool:
+    return hasattr(value, "file") and hasattr(value, "filename")
+
+
+def _normalize_multipart_part(key_name: str, value: Any) -> Any:
+    """Validate one multipart form field, decoding UTF-8 JSON parts and rejecting raw binary text fields."""
+
+    if _is_upload_field(value) or not isinstance(value, (bytes, bytearray)):
+        return value
+    if key_name in _CHAT_MULTIPART_JSON_FIELDS:
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                f"{key_name} must be valid UTF-8 JSON.",
+            ) from exc
+    raise WorkspaceApiError(
+        400,
+        "bad_request",
+        f"{key_name} must be a text field.",
+    )
+
+
+def _merged_session_reference(raw_session_key: str, raw_session_id: str) -> str:
+    if raw_session_key and raw_session_id and raw_session_key != raw_session_id:
+        raise WorkspaceApiError(
+            400,
+            "bad_request",
+            "session_key and session_id must match when both are provided.",
+        )
+    return raw_session_key or raw_session_id
+
+
+def _close_upload_handles(uploads: list[Any]) -> None:
+    """Close spooled upload file handles so rejected or finished multipart sends never leak FDs."""
+
+    for upload in uploads:
+        source = getattr(upload, "file", None)
+        close = getattr(source, "close", None)
+        if callable(close):
+            try:
+                close()
+            except OSError:
+                continue
+
+
 class _WorkspaceRequestProxy:
-    """Thin request proxy supplying default query/JSON values and verified session to reused handlers."""
+    """Thin request proxy supplying default query/JSON/form values and verified session to reused handlers."""
 
     def __init__(
         self,
@@ -249,6 +461,7 @@ class _WorkspaceRequestProxy:
         verified_session: WebChatSession,
         query_overrides: dict[str, str] | None = None,
         json_override: dict[str, Any] | None = None,
+        post_override: Any = None,
     ) -> None:
         self._inner = inner
         self.verified_session = verified_session
@@ -258,10 +471,16 @@ class _WorkspaceRequestProxy:
             else inner.query
         )
         self._json_override = json_override
+        self._post_override = post_override
 
     @property
     def query(self) -> Any:
         return self._query
+
+    async def post(self) -> Any:
+        if self._post_override is not None:
+            return self._post_override
+        return await self._inner.post()
 
     def get(self, key: Any, default: Any = None) -> Any:
         return self._inner.get(key, default)
@@ -313,8 +532,8 @@ class WebsiteWorkspaceApiHandlers:
         workspace_signed_in = operations.WebsiteSignedInHandlersOperations(
             _json_payload=self._read_json_payload,
             _permission_json_response=workspace_json_response,
-            _require_permission_browser_session=self.auth.require_workspace_session,
-            _require_permission_write_authority=self.auth.require_workspace_session,
+            _require_permission_browser_session=self._require_workspace_session,
+            _require_permission_write_authority=self._require_workspace_session,
         )
         self.inbox = WebsiteAccessInboxHandlers(
             application=application,
@@ -337,7 +556,7 @@ class WebsiteWorkspaceApiHandlers:
         )
         self.conversation.operations = operations.WebsiteConversationHandlersOperations(
             _json_payload=self._read_json_payload,
-            _require_web_chat_session=self.auth.require_workspace_session,
+            _require_web_chat_session=self._require_workspace_session,
             _required_web_chat_owner=access._required_web_chat_owner,
             _web_session_owner_scope=access._web_session_owner_scope,
         )
@@ -350,11 +569,11 @@ class WebsiteWorkspaceApiHandlers:
             _json_payload=self._read_json_payload,
             _permission_api_context=self.auth.permission_api_context,
             _permission_json_response=workspace_json_response,
-            _require_permission_browser_session=self._require_controls_session,
-            _require_permission_write_authority=self._require_controls_session,
+            _require_permission_browser_session=self._require_workspace_session,
+            _require_permission_write_authority=self._require_workspace_session,
         )
 
-    def _require_controls_session(self, request: web.Request) -> WebChatSession:
+    def _require_workspace_session(self, request: web.Request) -> WebChatSession:
         """Reuse the already-authenticated session carried by _WorkspaceRequestProxy (C21)."""
 
         if isinstance(request, _WorkspaceRequestProxy):
@@ -462,7 +681,8 @@ class WebsiteWorkspaceApiHandlers:
 
     async def handle_auth(self, request: web.Request) -> web.Response:
         payload = await self._access._json_payload(request)
-        token = str(payload.get("token") or "").strip()
+        raw_token = payload.get("token")
+        token = raw_token.strip() if isinstance(raw_token, str) else ""
         if not token:
             self._logger.info(
                 "Rejected external workspace sign-in with missing token. "
@@ -577,7 +797,15 @@ class WebsiteWorkspaceApiHandlers:
     # -- inbox & access map -----------------------------------------------------
 
     async def handle_inbox_list(self, request: web.Request) -> web.Response:
-        return await self.inbox.list(request)
+        web_session = self.auth.require_workspace_session(request)
+        _parse_bounded_query_int(
+            request.query.get("offset"), name="offset", default=0, min_value=0
+        )
+        _parse_bounded_query_int(
+            request.query.get("limit"), name="limit", default=20, min_value=1
+        )
+        proxied = _WorkspaceRequestProxy(request, verified_session=web_session)
+        return await self.inbox.list(proxied)  # type: ignore[arg-type]
 
     async def handle_inbox_counts(self, request: web.Request) -> web.Response:
         return await self.inbox.counts(request)
@@ -594,15 +822,23 @@ class WebsiteWorkspaceApiHandlers:
         return raw_id.strip()
 
     async def handle_inbox_review(self, request: web.Request) -> web.Response:
-        self.auth.require_workspace_session(request)
+        web_session = self.auth.require_workspace_session(request)
         self._validated_request_id(request)
-        return await self.inbox.review(request)
+        proxied = _WorkspaceRequestProxy(request, verified_session=web_session)
+        return await self.inbox.review(proxied)  # type: ignore[arg-type]
 
     async def handle_inbox_decide(self, request: web.Request) -> web.Response:
         web_session = self.auth.require_workspace_session(request)
         request_id = self._validated_request_id(request)
         owner = str(web_session.canonical_user_id or "").strip()
-        response = await self.inbox.decide(request)
+        raw_payload = await self._access._json_payload(request)
+        normalized_payload = _normalize_inbox_decision_payload(raw_payload)
+        proxied = _WorkspaceRequestProxy(
+            request,
+            verified_session=web_session,
+            json_override=normalized_payload,
+        )
+        response = await self.inbox.decide(proxied)  # type: ignore[arg-type]
         if response.status == 200:
             self._logger.info(
                 "Access Inbox decision applied through external workspace API. "
@@ -632,15 +868,23 @@ class WebsiteWorkspaceApiHandlers:
         return response
 
     async def handle_access_map(self, request: web.Request) -> web.Response:
-        return await self.access_map.view(request)
+        web_session = self.auth.require_workspace_session(request)
+        _parse_bounded_query_int(
+            request.query.get("offset"), name="offset", default=0, min_value=0
+        )
+        proxied = _WorkspaceRequestProxy(request, verified_session=web_session)
+        return await self.access_map.view(proxied)  # type: ignore[arg-type]
 
     # -- sessions & chat --------------------------------------------------------
 
     async def handle_sessions_list(self, request: web.Request) -> web.Response:
+        web_session = self.auth.require_workspace_session(request)
         view = str(request.query.get("view") or "").strip().lower()
+        proxied = _WorkspaceRequestProxy(request, verified_session=web_session)
         if view == "archived":
             return await self.conversation._handle_web_chat_archived_sessions(
-                request, include_truncated=True
+                proxied,  # type: ignore[arg-type]
+                include_truncated=True,
             )
         if view not in {"", "active"}:
             raise WorkspaceApiError(
@@ -649,7 +893,8 @@ class WebsiteWorkspaceApiHandlers:
                 "view must be 'active' or 'archived'.",
             )
         return await self.conversation._handle_web_chat_sessions(
-            request, include_truncated=True
+            proxied,  # type: ignore[arg-type]
+            include_truncated=True,
         )
 
     async def handle_session_create(self, request: web.Request) -> web.Response:
@@ -697,9 +942,141 @@ class WebsiteWorkspaceApiHandlers:
     ) -> web.StreamResponse:
         return await self.conversation._handle_web_chat_attachment(request)
 
+    async def _canonicalize_session_candidate(self, owner: str, candidate: str) -> str | None:
+        if not candidate or not owner:
+            return None
+        canonical = await asyncio.to_thread(
+            self.auth.resolve_owned_web_chat_session_key,
+            owner,
+            candidate,
+        )
+        return canonical if canonical is not None and canonical != candidate else None
+
+    async def _prepare_multipart_chat_request(
+        self,
+        request: web.Request,
+        *,
+        web_session: WebChatSession,
+        owner: str,
+    ) -> tuple[_WorkspaceRequestProxy, list[Any]]:
+        if request.content_type != "multipart/form-data":
+            raise WorkspaceApiError(
+                415,
+                "unsupported_media_type",
+                "Multipart chat requests must use multipart/form-data.",
+            )
+        if not getattr(getattr(self.settings, "attachments", None), "enabled", True):
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "Web Chat attachments are disabled.",
+            )
+        try:
+            raw_form = await request.post()
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "Malformed multipart/form-data payload.",
+            ) from exc
+
+        uploads = [value for _, value in raw_form.items() if _is_upload_field(value)]
+        try:
+            normalized_form: MultiDict[Any] = MultiDict()
+            raw_session_key = ""
+            raw_session_id = ""
+            for key, value in raw_form.items():
+                key_name = str(key)
+                normalized_value = _normalize_multipart_part(key_name, value)
+                normalized_form.add(key_name, normalized_value)
+                if not _is_upload_field(normalized_value):
+                    if key_name == "session_key":
+                        raw_session_key = str(normalized_value).strip()
+                    elif key_name == "session_id":
+                        raw_session_id = str(normalized_value).strip()
+
+            candidate = _merged_session_reference(raw_session_key, raw_session_id)
+            canonical = await self._canonicalize_session_candidate(owner, candidate)
+            if canonical is not None:
+                normalized_form.popall("session_key", None)
+                normalized_form.popall("session_id", None)
+                normalized_form.add("session_key", canonical)
+            return (
+                _WorkspaceRequestProxy(
+                    request,
+                    verified_session=web_session,
+                    post_override=normalized_form,
+                ),
+                uploads,
+            )
+        except BaseException:
+            _close_upload_handles(uploads)
+            raise
+
+    async def _prepare_json_chat_request(
+        self,
+        request: web.Request,
+        *,
+        web_session: WebChatSession,
+        owner: str,
+    ) -> tuple[_WorkspaceRequestProxy, list[Any]]:
+        payload = await self._access._json_payload(request)
+        for field_name in _CHAT_JSON_STRING_FIELDS:
+            raw_val = payload.get(field_name)
+            if raw_val is not None and not isinstance(raw_val, str):
+                raise WorkspaceApiError(
+                    400,
+                    "bad_request",
+                    f"{field_name} must be a string.",
+                )
+        candidate = _merged_session_reference(
+            str(payload.get("session_key") or "").strip(),
+            str(payload.get("session_id") or "").strip(),
+        )
+        normalized_payload = dict(payload)
+        canonical = await self._canonicalize_session_candidate(owner, candidate)
+        if canonical is not None:
+            normalized_payload["session_key"] = canonical
+            if "session_id" in normalized_payload:
+                normalized_payload["session_id"] = canonical
+        return (
+            _WorkspaceRequestProxy(
+                request,
+                verified_session=web_session,
+                json_override=normalized_payload,
+            ),
+            [],
+        )
+
+    async def _prepare_chat_request(
+        self,
+        request: web.Request,
+        *,
+        web_session: WebChatSession,
+        owner: str,
+    ) -> tuple[_WorkspaceRequestProxy, list[Any]]:
+        """Validate JSON or multipart chat input and canonicalize any thread alias."""
+
+        if request.content_type.startswith("multipart/"):
+            return await self._prepare_multipart_chat_request(
+                request, web_session=web_session, owner=owner
+            )
+        return await self._prepare_json_chat_request(
+            request, web_session=web_session, owner=owner
+        )
+
     async def handle_chat(self, request: web.Request) -> web.Response:
-        owner = self.auth.session_person(request) or ""
-        response = await self.conversation._handle_web_chat_message(request)
+        web_session = self.auth.require_workspace_session(request)
+        owner = str(web_session.canonical_user_id or "").strip()
+        proxied, uploads = await self._prepare_chat_request(
+            request,
+            web_session=web_session,
+            owner=owner,
+        )
+        try:
+            response = await self.conversation._handle_web_chat_message(proxied)  # type: ignore[arg-type]
+        finally:
+            _close_upload_handles(uploads)
         if response.status == 200 and owner:
             self.broker.notify(owner, domains=(DOMAIN_THREAD_STATUS,))
         return response
@@ -743,41 +1120,62 @@ class WebsiteWorkspaceApiHandlers:
         )
         return await self.controls._handle_web_chat_objectives(proxied)  # type: ignore[arg-type]
 
+    async def _resolve_control_session_key(
+        self,
+        request: web.Request,
+        *,
+        web_session: WebChatSession,
+        owner: str,
+        explicit_session_key: str,
+    ) -> str:
+        """Validate an explicit session_key or resolve the user's default thread for control actions."""
+
+        if explicit_session_key:
+            ctx = await asyncio.to_thread(
+                self.auth.permission_api_context,
+                request,
+                web_session,
+                session_key=explicit_session_key,
+            )
+            return ctx.session_key
+        resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
+        if resolved_key is None:
+            raise WorkspaceApiError(
+                409,
+                "no_thread",
+                "Create a Web Chat thread first or specify session_key.",
+            )
+        return resolved_key
+
     async def handle_objective_control(self, request: web.Request) -> web.Response:
         web_session = self.auth.require_workspace_session(request)
         owner = str(web_session.canonical_user_id or "").strip()
+        _validated_identifier(
+            request.match_info.get("objective_id"),
+            name="objective_id",
+            required=True,
+        )
         payload = await self._access._json_payload(request)
-        raw_action = str(payload.get("action") or "").strip().lower()
+        raw_action = _validated_optional_string(payload, "action").lower()
         if raw_action not in _VALID_OBJECTIVE_ACTIONS:
             raise WorkspaceApiError(
                 400,
                 "bad_request",
                 "action must be one of pause, resume, stop, abandon, or delete.",
             )
-        digest = str(payload.get("expected_record_digest") or "").strip()
+        digest = _validated_optional_string(payload, "expected_record_digest")
         if not _DIGEST_RE.fullmatch(digest):
             raise WorkspaceApiError(
                 400,
                 "bad_request",
                 "expected_record_digest must be a 64-character lowercase hex digest.",
             )
-        session_key = str(payload.get("session_key") or "").strip()
-        if session_key:
-            await asyncio.to_thread(
-                self.auth.permission_api_context,
-                request,
-                web_session,
-                session_key=session_key,
-            )
-        else:
-            resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
-            if resolved_key is None:
-                raise WorkspaceApiError(
-                    409,
-                    "no_thread",
-                    "Create a Web Chat thread first or specify session_key.",
-                )
-            session_key = resolved_key
+        session_key = await self._resolve_control_session_key(
+            request,
+            web_session=web_session,
+            owner=owner,
+            explicit_session_key=_validated_optional_string(payload, "session_key"),
+        )
         normalized_payload = {
             **payload,
             "session_key": session_key,
@@ -797,6 +1195,24 @@ class WebsiteWorkspaceApiHandlers:
     async def handle_tasks_list(self, request: web.Request) -> web.Response:
         web_session = self.auth.require_workspace_session(request)
         owner = str(web_session.canonical_user_id or "").strip()
+        raw_view = str(request.query.get("view") or "").strip().lower()
+        if raw_view and raw_view not in _VALID_TASK_VIEWS:
+            raise WorkspaceApiError(
+                400,
+                "bad_request",
+                "view must be 'active' or 'finished'.",
+            )
+        _parse_bounded_query_int(
+            request.query.get("offset"), name="offset", default=0, min_value=0
+        )
+        _parse_bounded_query_int(
+            request.query.get("limit"), name="limit", default=20, min_value=1
+        )
+        explicit_agent_id = _validated_identifier(
+            request.query.get("agent_id"),
+            name="agent_id",
+            required=False,
+        )
         session_key = str(request.query.get("session_key") or "").strip()
         if session_key:
             # Always validate explicit session_key ownership & Web Chat channel even if no agent is observed (F2/F11).
@@ -806,7 +1222,7 @@ class WebsiteWorkspaceApiHandlers:
                 web_session,
                 session_key=session_key,
             )
-        agent_id = str(request.query.get("agent_id") or "").strip()
+        agent_id = explicit_agent_id
         if not agent_id:
             agent_id = (await self._default_task_agent_id()) or ""
         if not session_key:
@@ -847,7 +1263,7 @@ class WebsiteWorkspaceApiHandlers:
         web_session = self.auth.require_workspace_session(request)
         owner = str(web_session.canonical_user_id or "").strip()
         payload = await self._access._json_payload(request)
-        raw_action = str(payload.get("action") or "").strip().lower()
+        raw_action = _validated_optional_string(payload, "action").lower()
         if raw_action not in {"cancel", "remove", "purge"}:
             raise WorkspaceApiError(
                 400,
@@ -855,7 +1271,7 @@ class WebsiteWorkspaceApiHandlers:
                 "action must be one of cancel, remove, or purge.",
             )
         normalized_action = "remove" if raw_action == "cancel" else raw_action
-        digest = str(payload.get("inventory_digest") or "").strip()
+        digest = _validated_optional_string(payload, "inventory_digest")
         if not _DIGEST_RE.fullmatch(digest):
             raise WorkspaceApiError(
                 400,
@@ -865,37 +1281,24 @@ class WebsiteWorkspaceApiHandlers:
         raw_task_id = payload.get("task_id")
         task_id: str | None = None
         if raw_task_id is not None:
-            if not isinstance(raw_task_id, str) or not raw_task_id.strip():
-                raise WorkspaceApiError(
-                    400,
-                    "bad_request",
-                    "task_id must be a non-empty string when provided.",
-                )
-            task_id = raw_task_id.strip()
+            task_id = _validated_identifier(raw_task_id, name="task_id", required=True)
         if normalized_action == "remove" and not task_id:
             raise WorkspaceApiError(
                 400,
                 "bad_request",
                 "task_id is required when action is cancel or remove.",
             )
-        session_key = str(payload.get("session_key") or "").strip()
-        if session_key:
-            await asyncio.to_thread(
-                self.auth.permission_api_context,
-                request,
-                web_session,
-                session_key=session_key,
-            )
-        else:
-            resolved_key = await asyncio.to_thread(self.auth.default_session_key, owner)
-            if resolved_key is None:
-                raise WorkspaceApiError(
-                    409,
-                    "no_thread",
-                    "Create a Web Chat thread first or specify session_key.",
-                )
-            session_key = resolved_key
-        agent_id = str(payload.get("agent_id") or "").strip()
+        session_key = await self._resolve_control_session_key(
+            request,
+            web_session=web_session,
+            owner=owner,
+            explicit_session_key=_validated_optional_string(payload, "session_key"),
+        )
+        agent_id = _validated_identifier(
+            payload.get("agent_id"),
+            name="agent_id",
+            required=False,
+        )
         if not agent_id:
             agent_id = (await self._default_task_agent_id()) or ""
             if not agent_id:

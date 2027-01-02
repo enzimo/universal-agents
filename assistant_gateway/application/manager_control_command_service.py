@@ -350,7 +350,13 @@ class GatewayManagerControlCommandService:
         command = request.command.strip()
         if command == "/mcp" or command.startswith("/mcp "):
             return await self._execute_mcp_control(request)
-        schedule_selection = _parse_schedule_control(command)
+        try:
+            schedule_selection = _parse_schedule_control(command)
+        except ValueError as error:
+            return ManagerControlCommandResult(
+                session_key=request.current_session_key,
+                text=str(error),
+            )
         if schedule_selection is not None:
             from assistant_gateway.application.schedule_management import ScheduleControlRefused
             from assistant_gateway.application.team_commands import TeamCommandRefused
@@ -376,7 +382,13 @@ class GatewayManagerControlCommandService:
                     session_key=request.current_session_key,
                     text=SCHEDULE_CONTROL_UNVERIFIED_TEXT,
                 )
-        selection = _parse_runtime_control(command)
+        try:
+            selection = _parse_runtime_control(command)
+        except ValueError as error:
+            return ManagerControlCommandResult(
+                session_key=request.current_session_key,
+                text=str(error),
+            )
         if isinstance(selection, str):
             return ManagerControlCommandResult(
                 session_key=request.current_session_key,

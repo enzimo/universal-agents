@@ -445,22 +445,33 @@ class WorkspaceAuthSupport:
             return ()
         return tuple(str(role) for role in person.roles)
 
-    def _is_owned_web_chat_session(self, owner: str, session_key: str) -> bool:
-        """Verify ``session_key`` is an existing Web Chat session (website/web-chat) owned by ``owner`` (F2)."""
+    def resolve_owned_web_chat_session_key(
+        self, owner: str, session_key: str
+    ) -> str | None:
+        """Resolve ``session_key`` (or thread alias) to its canonical Web Chat session_key if owned by ``owner``."""
 
-        if not session_key or not self.application.sessions.can_access_web_chat_session(
-            session_key=session_key,
+        normalized = str(session_key or "").strip()
+        if not normalized or not self.application.sessions.can_access_web_chat_session(
+            session_key=normalized,
             owner_canonical_user_id=owner,
             allow_missing=False,
         ):
-            return False
-        details = self.application.sessions.get_session_details(session_key)
+            return None
+        details = self.application.sessions.get_session_details(normalized)
         if details is None:
-            return False
-        return (
-            details.channel_name == self.channel_name
-            and details.chat_id == WEB_CHAT_CHAT_ID
-        )
+            return None
+        if (
+            details.channel_name != self.channel_name
+            or details.chat_id != WEB_CHAT_CHAT_ID
+        ):
+            return None
+        canonical_key = str(getattr(details, "session_key", "") or "").strip()
+        return canonical_key or normalized
+
+    def _is_owned_web_chat_session(self, owner: str, session_key: str) -> bool:
+        """Verify ``session_key`` is an existing Web Chat session (website/web-chat) owned by ``owner`` (F2)."""
+
+        return self.resolve_owned_web_chat_session_key(owner, session_key) is not None
 
     def default_session_key(self, owner: str) -> str | None:
         """Return the owner's most recent existing Web Chat thread without creating one.
@@ -511,10 +522,11 @@ class WorkspaceAuthSupport:
                 text="Sign in with a registered user account to use this endpoint."
             )
         normalized_key = str(session_key or "").strip()
-        if not self._is_owned_web_chat_session(owner, normalized_key):
+        canonical_key = self.resolve_owned_web_chat_session_key(owner, normalized_key)
+        if canonical_key is None:
             raise web.HTTPNotFound(text="Thread not found.")
         return GatewayRouteContextV1(
-            session_key=normalized_key,
+            session_key=canonical_key,
             channel_name=self.channel_name,
             user_id=owner,
             chat_id=WEB_CHAT_CHAT_ID,
