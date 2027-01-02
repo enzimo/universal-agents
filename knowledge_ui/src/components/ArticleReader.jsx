@@ -15,7 +15,8 @@ import {
   resolveArticleHashTarget,
 } from "../workspace/renderRuntime.mjs";
 import { formatRefusalMessage } from "../workspace/proposals.mjs";
-import { canMoveFocusFrom } from "../workspace/focus.mjs";
+import { canMoveFocusFrom, disarmOnLeave } from "../workspace/focus.mjs";
+import { SHORTCUT_KEYS, formatShortcut } from "../workspace/shortcuts.mjs";
 import { extractArticleSelection } from "../workspace/viewContext.mjs";
 import { ReviewFlagList } from "./DiffBlock.jsx";
 
@@ -512,6 +513,7 @@ export function ArticleReader({
                 type="button"
                 className="kb-btn kb-btn-danger kb-btn-sm"
                 disabled={actionBusy}
+                {...disarmOnLeave(confirmRevert, () => setConfirmRevert(false))}
                 onClick={() => {
                   if (!confirmRevert) {
                     setConfirmRevert(true);
@@ -590,6 +592,7 @@ export function ArticleReader({
                 className={`kb-btn kb-btn-sm${confirmArchive ? " kb-btn-danger" : ""}`}
                 disabled={actionBusy}
                 aria-busy={actionBusy ? "true" : undefined}
+                {...disarmOnLeave(confirmArchive, () => setConfirmArchive(false))}
                 onClick={() => {
                   if (!confirmArchive) {
                     setConfirmArchive(true);
@@ -856,7 +859,7 @@ export function ArticleReader({
               onAskSelection?.(captured);
             }}
           >
-            Ask about this <kbd>⌘J</kbd>
+            Ask about this <kbd>{formatShortcut(SHORTCUT_KEYS.ask)}</kbd>
           </button>
         </div>
       ) : null}

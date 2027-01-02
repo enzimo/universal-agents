@@ -5,6 +5,7 @@
 
 import { renderMarkdownToSafeHtml } from "../markdown/reader.mjs";
 import { stripFrontMatter } from "../visual_language/index.mjs";
+import { isApplePlatform } from "./shortcuts.mjs";
 
 export const ASK_QUICK_ACTIONS = Object.freeze([
   Object.freeze({ id: "explain", label: "Explain this", prompt: "Explain this" }),
@@ -12,8 +13,6 @@ export const ASK_QUICK_ACTIONS = Object.freeze([
   Object.freeze({ id: "sources", label: "Find sources", prompt: "Find sources for this" }),
   Object.freeze({ id: "edit", label: "Suggest an edit", prompt: "Suggest an edit here" }),
 ]);
-
-const APPLE_PLATFORM_RE = /Mac|iPhone|iPad|iPod/;
 
 const ASK_SEND_SHORTCUT_MAC = Object.freeze({
   modifier: "metaKey",
@@ -45,15 +44,7 @@ export const SECTION_CHIP_INFO_SUMMARY =
  * matching Web Chat's `sendModifier` detection (`chat.js`).
  */
 export function getAskSendShortcut(platform) {
-  const resolvedPlatform =
-    platform !== undefined
-      ? String(platform || "")
-      : typeof navigator !== "undefined" && navigator
-        ? String(navigator.platform || "")
-        : "";
-  return APPLE_PLATFORM_RE.test(resolvedPlatform)
-    ? ASK_SEND_SHORTCUT_MAC
-    : ASK_SEND_SHORTCUT_OTHER;
+  return isApplePlatform(platform) ? ASK_SEND_SHORTCUT_MAC : ASK_SEND_SHORTCUT_OTHER;
 }
 
 /**

@@ -14,3 +14,21 @@ export function canMoveFocusFrom(allowedElements = []) {
   }
   return allowedElements.some(el => Boolean(el) && (active === el || el.contains?.(active)));
 }
+
+/**
+ * Props for a two-step confirmation button (for example "Archive", then
+ * "Confirm archive"). While the button is armed, moving focus away or pressing
+ * Escape disarms it, so a stray click later cannot run the destructive action.
+ */
+export function disarmOnLeave(armed, disarm) {
+  if (!armed) return {};
+  return {
+    onBlur: () => disarm(),
+    onKeyDown: event => {
+      if (event.key !== "Escape") return;
+      // Escape is used up here: it must not also minimize Ask or close a panel.
+      event.preventDefault();
+      disarm();
+    },
+  };
+}

@@ -18,16 +18,19 @@ import {
 import {
   applyPreferencesToDocument,
   cycleReadingWidth,
+  NARROW_LAYOUT_MEDIA_QUERY,
   formatLocationUrl,
+  isNarrowLayout,
   loadPreferences,
   parseLocationState,
   prefersSystemHighContrast,
   resolveColorMode,
   resolveMermaidTheme,
   savePreferences,
+  spaceLabel,
   titleFromSlug,
 } from "./workspace/preferences.mjs";
-import { handleWorkspaceKeydown } from "./workspace/shortcuts.mjs";
+import { SHORTCUT_KEYS, formatShortcut, handleWorkspaceKeydown } from "./workspace/shortcuts.mjs";
 import { formatRefusalMessage } from "./workspace/proposals.mjs";
 import { canMoveFocusFrom } from "./workspace/focus.mjs";
 import {
@@ -51,6 +54,7 @@ import { ProposalsView } from "./components/ProposalsView.jsx";
 import { CommandPalette } from "./components/CommandPalette.jsx";
 import { PageEditorShell } from "./components/PageEditorShell.jsx";
 import { PreferencesPopover } from "./components/PreferencesPopover.jsx";
+import { ShortcutsDialog } from "./components/ShortcutsDialog.jsx";
 import { QuietMarkdownEditor } from "./editor/QuietMarkdownEditor.jsx";
 
 function pageMatchesSlug(pageObj, expectedSpace, expectedSlug) {
@@ -112,7 +116,13 @@ export function KnowledgeApp({
   // Proposals badge, palette, preferences popover, design panel, toast, export, TOC active slug
   const [pendingProposals, setPendingProposals] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
+  // On narrow screens the sidebar is a drawer opened from the top bar. It is
+  // closed by default and separate from the saved sidebar preference, which
+  // only applies when the sidebar sits beside the article.
+  const [narrowLayout, setNarrowLayout] = useState(() => isNarrowLayout(window));
+  const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [designOpen, setDesignOpen] = useState(false);
   const [designDraft, setDesignDraft] = useState(null);
   const [previewDesignsOff, setPreviewDesignsOff] = useState(false);
@@ -159,6 +169,9 @@ export function KnowledgeApp({
   const toastTimerRef = useRef(null);
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const narrowLayoutRef = useRef(narrowLayout);
+  narrowLayoutRef.current = narrowLayout;
+  const navToggleBtnRef = useRef(null);
   const currentUrlRef = useRef(formatLocationUrl(initialLoc));
   const subModeRef = useRef(subMode);
   subModeRef.current = subMode;
@@ -180,6 +193,8 @@ export function KnowledgeApp({
     pendingTitleFocusTargetRef.current = null;
     pendingStatusErrorFocusRef.current = null;
     setActionBusy(false);
+    // Going somewhere closes the narrow-screen drawer so the destination is visible.
+    setNavDrawerOpen(false);
   }, []);
 
   const isSameActiveArticle = useCallback((targetSpace, targetSlug, expectedRevision = null) => {
@@ -222,6 +237,8 @@ export function KnowledgeApp({
       setDirTotal(0);
       setPendingProposals(0);
       setPrefsOpen(false);
+      setShortcutsOpen(false);
+      setNavDrawerOpen(false);
       setDesignOpen(false);
       setDesignDraft(null);
       setPreviewDesignsOff(false);
@@ -299,11 +316,18 @@ export function KnowledgeApp({
       applyPreferencesToDocument(prefsRef.current);
       setMediaTick(t => t + 1);
     };
+    const narrowMq = window.matchMedia(NARROW_LAYOUT_MEDIA_QUERY);
+    const onNarrowChange = () => {
+      setNarrowLayout(Boolean(narrowMq.matches));
+      if (!narrowMq.matches) setNavDrawerOpen(false);
+    };
     darkMq.addEventListener?.("change", onMediaChange);
     contrastMq.addEventListener?.("change", onMediaChange);
+    narrowMq.addEventListener?.("change", onNarrowChange);
     return () => {
       darkMq.removeEventListener?.("change", onMediaChange);
       contrastMq.removeEventListener?.("change", onMediaChange);
+      narrowMq.removeEventListener?.("change", onNarrowChange);
     };
   }, []);
 
@@ -466,6 +490,40 @@ export function KnowledgeApp({
     }
   }, []);
 
+  // One toggle for the top-bar button and the `[` key: the drawer on narrow
+  // screens, the saved sidebar preference everywhere else.
+  const handleToggleSidebar = useCallback(() => {
+    if (narrowLayoutRef.current) {
+      setNavDrawerOpen(open => !open);
+      return;
+    }
+    const current = prefsRef.current;
+    updatePrefs({ ...current, sidebar: !current.sidebar });
+  }, [updatePrefs]);
+
+  const handleCloseNavDrawer = useCallback(() => {
+    setNavDrawerOpen(false);
+    restoreFocusTo(navToggleBtnRef.current, '[data-testid="toggle-sidebar-btn"]');
+  }, [restoreFocusTo]);
+
+  // `/` shows the sidebar first when it is hidden, then puts the cursor in its search box.
+  const handleFocusSearch = useCallback(() => {
+    if (narrowLayoutRef.current) {
+      setNavDrawerOpen(true);
+    } else if (!prefsRef.current.sidebar) {
+      updatePrefs({ ...prefsRef.current, sidebar: true });
+    }
+    restoreFocusTo(null, '[data-testid="sidebar-search"]');
+  }, [updatePrefs, restoreFocusTo]);
+
+  // Opening the drawer moves keyboard focus into it, unless a control inside
+  // (the search box after `/`) is already taking it.
+  useEffect(() => {
+    if (!narrowLayout || !navDrawerOpen || typeof document === "undefined") return;
+    const sidebarEl = document.getElementById("kb-sidebar");
+    if (sidebarEl && !sidebarEl.contains(document.activeElement)) sidebarEl.focus?.();
+  }, [narrowLayout, navDrawerOpen]);
+
   const handleOpenAsk = useCallback(
     ({ pinSection = "", selection: nextSel = undefined } = {}) => {
       if (typeof document !== "undefined" && askMode === "closed") {
@@ -598,21 +656,29 @@ export function KnowledgeApp({
     };
   }, [apiClient]);
 
-  // Global workspace shortcuts (Cmd/Ctrl+K, Esc, W, [, Cmd/Ctrl+J)
+  // Global workspace shortcuts (Cmd/Ctrl+K, Esc, W, [, /, ?, Cmd/Ctrl+J)
   useEffect(() => {
     function onKeyDown(e) {
       handleWorkspaceKeydown(e, {
         paletteOpen,
+        shortcutsOpen,
         prefsOpen,
+        navDrawerOpen: narrowLayout && navDrawerOpen,
         designOpen,
         askOpen: askMode === "open",
         singleKeyShortcuts: prefsRef.current.singleKeyShortcuts !== false,
-        onTogglePalette: () =>
+        onTogglePalette: () => {
+          setShortcutsOpen(false);
           setPaletteOpen(o => {
             if (!o) setPrefsOpen(false);
             return !o;
-          }),
+          });
+        },
         onClosePrefs: () => setPrefsOpen(false),
+        onCloseNavDrawer: handleCloseNavDrawer,
+        onFocusSearch: handleFocusSearch,
+        onShowShortcuts: () => setShortcutsOpen(true),
+        onCloseShortcuts: () => setShortcutsOpen(false),
         onCloseDesign: () => {
           const returnEl = designReturnFocusRef.current;
           designReturnFocusRef.current = null;
@@ -628,21 +694,24 @@ export function KnowledgeApp({
           updatePrefs({ ...current, width: next.width });
           showToast(`Reading width: ${next.label}`);
         },
-        onToggleSidebar: () => {
-          const current = prefsRef.current;
-          updatePrefs({ ...current, sidebar: !current.sidebar });
-        },
+        onToggleSidebar: handleToggleSidebar,
       });
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     paletteOpen,
+    shortcutsOpen,
     prefsOpen,
+    narrowLayout,
+    navDrawerOpen,
     designOpen,
     askMode,
     handleToggleAsk,
     handleMinimizeAsk,
+    handleToggleSidebar,
+    handleCloseNavDrawer,
+    handleFocusSearch,
     restoreFocusTo,
     updatePrefs,
     showToast,
@@ -948,8 +1017,10 @@ export function KnowledgeApp({
     [pushUrl, confirmDiscardDraft, markNavigation],
   );
 
+  // `title` seeds the Title field when the page is created from typed text
+  // (the quick switcher) instead of from a link's page name.
   const openCreateMissingPage = useCallback(
-    (targetSpace, targetSlug) => {
+    (targetSpace, targetSlug, { title: seedTitle = "" } = {}) => {
       if (!confirmDiscardDraft()) return;
       const nextSpace = targetSpace === "personal" ? "personal" : "team";
       const cleanSlug = String(targetSlug || "").trim();
@@ -959,7 +1030,8 @@ export function KnowledgeApp({
       setSpace(nextSpace);
       setCreateSeed({
         slug: cleanSlug,
-        title: cleanSlug === "home" ? "Home" : titleFromSlug(cleanSlug),
+        title:
+          cleanSlug === "home" ? "Home" : String(seedTitle || "").trim() || titleFromSlug(cleanSlug),
         body: "",
       });
       setCreateSeedSeq(s => s + 1);
@@ -972,12 +1044,15 @@ export function KnowledgeApp({
   const handleSelectSpace = useCallback(
     nextSpace => {
       if (!confirmDiscardDraft()) return;
+      // The directory keeps its rows while it reloads; drop them when the space
+      // changes so one space's pages never show under the other's name.
+      if (nextSpace !== space) setDirPages([]);
       setDirOffset(0);
       setDirQuery("");
       setDirStatus("active");
       openPage(nextSpace, "home", null);
     },
-    [openPage, confirmDiscardDraft],
+    [openPage, confirmDiscardDraft, space],
   );
 
   const handleSelectView = useCallback(
@@ -1283,6 +1358,7 @@ export function KnowledgeApp({
   const designPanelOpen = activeArticleRead && designOpen && !pageIsSavedAsk;
   const askIsOpen = askMode === "open";
   const askIsDocked = askIsOpen && askDocked;
+  const navDrawerShown = narrowLayout && navDrawerOpen;
   const knowledgeView = useMemo(() => {
     if (!activeArticleRead || !page) return null;
     return buildKnowledgeViewPayload({
@@ -1376,7 +1452,15 @@ export function KnowledgeApp({
       data-testid="knowledge-workspace"
       data-design-panel={designPanelOpen ? "open" : "closed"}
       data-ask-docked={askIsDocked ? "true" : "false"}
+      data-nav-drawer={navDrawerShown ? "open" : "closed"}
     >
+      {navDrawerShown ? (
+        <div
+          className="kb-nav-backdrop"
+          data-testid="nav-drawer-backdrop"
+          onClick={handleCloseNavDrawer}
+        />
+      ) : null}
       <Sidebar
         assistantName={bootState.session?.assistantName}
         view={view}
@@ -1408,25 +1492,42 @@ export function KnowledgeApp({
         onNewPage={() => openCreateMissingPage(space, "")}
         onOpenPalette={() => {
           setPrefsOpen(false);
+          setNavDrawerOpen(false);
           setPaletteOpen(true);
         }}
         onDownloadExport={handleDownloadExport}
+        onCloseDrawer={navDrawerShown ? handleCloseNavDrawer : null}
       />
 
       <main className="kb-main">
         <div className="kb-topbar" role="region" aria-label="Reading controls">
           <div className="kb-topbar-left">
-            <button
-              type="button"
-              className="kb-btn kb-btn-sm"
-              aria-label={prefs.sidebar ? "Hide sidebar" : "Show sidebar"}
-              title="Toggle sidebar ([)"
-              aria-pressed={prefs.sidebar}
-              onClick={() => updatePrefs({ ...prefs, sidebar: !prefs.sidebar })}
-              data-testid="toggle-sidebar-btn"
-            >
-              {prefs.sidebar ? "Hide sidebar" : "Show sidebar"}
-            </button>
+            {narrowLayout ? (
+              <button
+                ref={navToggleBtnRef}
+                type="button"
+                className="kb-btn kb-btn-sm"
+                aria-expanded={navDrawerOpen}
+                aria-controls="kb-sidebar"
+                onClick={handleToggleSidebar}
+                data-testid="toggle-sidebar-btn"
+              >
+                {navDrawerOpen ? "Close menu" : "Menu"}
+              </button>
+            ) : (
+              <button
+                ref={navToggleBtnRef}
+                type="button"
+                className="kb-btn kb-btn-sm"
+                aria-label={prefs.sidebar ? "Hide sidebar" : "Show sidebar"}
+                title={`Toggle sidebar (${formatShortcut(SHORTCUT_KEYS.sidebar)})`}
+                aria-pressed={prefs.sidebar}
+                onClick={handleToggleSidebar}
+                data-testid="toggle-sidebar-btn"
+              >
+                {prefs.sidebar ? "Hide sidebar" : "Show sidebar"}
+              </button>
+            )}
             <div className="kb-brand-sub">
               {bootState.session?.displayName ? `Signed in as ${bootState.session.displayName}` : "Knowledge Workspace"}
             </div>
@@ -1436,11 +1537,24 @@ export function KnowledgeApp({
               type="button"
               className={`kb-btn kb-btn-sm kb-ask-topbar-btn${askIsOpen ? " is-active" : ""}`}
               aria-pressed={askIsOpen}
-              title="Ask about this page (Cmd/Ctrl+J)"
+              title={`Ask about this page (${formatShortcut(SHORTCUT_KEYS.ask)})`}
               data-testid="ask-topbar-btn"
               onClick={handleToggleAsk}
             >
-              Ask <kbd>⌘J</kbd>
+              Ask <kbd>{formatShortcut(SHORTCUT_KEYS.ask)}</kbd>
+            </button>
+            <button
+              type="button"
+              className="kb-btn kb-btn-sm kb-shortcuts-btn"
+              aria-label="Keyboard shortcuts"
+              aria-haspopup="dialog"
+              data-testid="shortcuts-help-btn"
+              onClick={() => {
+                setPrefsOpen(false);
+                setShortcutsOpen(true);
+              }}
+            >
+              <span aria-hidden="true">?</span>
             </button>
             <PreferencesPopover
               open={prefsOpen}
@@ -1615,7 +1729,7 @@ export function KnowledgeApp({
                 style={{ marginTop: 0, fontSize: "1.45rem" }}
               >
                 {selectedSlug === "home"
-                  ? `No ${space === "personal" ? "Personal" : "Team"} Home page yet`
+                  ? `No ${spaceLabel(space)} Home page yet`
                   : `Page "${selectedSlug}" does not exist yet`}
               </h1>
               <p className="kb-brand-sub">
@@ -1768,10 +1882,17 @@ export function KnowledgeApp({
         apiClient={apiClient}
         onClose={() => setPaletteOpen(false)}
         onOpenPage={(s, slug) => openPage(s, slug, null)}
-        onNewPage={() => openCreateMissingPage(space, "")}
+        onNewPage={(title = "") => openCreateMissingPage(space, "", { title })}
         onSelectView={handleSelectView}
         onUpdatePrefs={updatePrefs}
         onDownloadExport={handleDownloadExport}
+        onShowShortcuts={() => setShortcutsOpen(true)}
+      />
+
+      <ShortcutsDialog
+        open={shortcutsOpen}
+        singleKeyShortcuts={prefs.singleKeyShortcuts !== false}
+        onClose={() => setShortcutsOpen(false)}
       />
 
       <AskWindow

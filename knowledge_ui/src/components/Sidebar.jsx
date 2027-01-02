@@ -1,8 +1,46 @@
 import React, { useRef, useState } from "react";
 import { cleanSearchSnippet } from "../workspace/askState.mjs";
-import { formatLocalTime } from "../workspace/preferences.mjs";
+import { formatLocalTime, spaceLabel } from "../workspace/preferences.mjs";
+import { SHORTCUT_KEYS, formatShortcut } from "../workspace/shortcuts.mjs";
 
 const PAGE_SIZE = 20;
+
+/**
+ * What to show when the directory has no rows. Each case names why the list
+ * is empty and offers the one action that gets the person out of it, so an
+ * empty list is never a dead end.
+ */
+function describeEmptyDirectory({ space, status, query }) {
+  const trimmed = query.trim();
+  const kind = status === "active" ? "current" : "archived";
+  if (trimmed) {
+    return {
+      message: `No ${kind} ${spaceLabel(space)} pages match “${trimmed}”.`,
+      actionLabel: "Clear search",
+      action: "clear-search",
+    };
+  }
+  if (status !== "active") {
+    return {
+      message: `No archived pages in ${spaceLabel(space)}.`,
+      actionLabel: "Show current pages",
+      action: "show-current",
+    };
+  }
+  return {
+    message: `No pages in ${spaceLabel(space)} yet.`,
+    actionLabel: "Create the first page",
+    action: "new-page",
+  };
+}
+
+function describeDirectoryCount({ total, offset, shown, query }) {
+  if (total <= PAGE_SIZE && offset === 0) {
+    const noun = query.trim() ? (total === 1 ? "match" : "matches") : total === 1 ? "page" : "pages";
+    return `${total} ${noun}`;
+  }
+  return `${offset + 1}–${Math.min(total, offset + shown)} of ${total}`;
+}
 
 export function Sidebar({
   assistantName,
@@ -29,29 +67,57 @@ export function Sidebar({
   onNewPage,
   onOpenPalette,
   onDownloadExport,
+  onCloseDrawer = null,
 }) {
   const [exportOpen, setExportOpen] = useState(false);
   const exportBtnRef = useRef(null);
+  const searchInputRef = useRef(null);
 
-  const rangeStart = total === 0 ? 0 : offset + 1;
-  const rangeEnd = Math.min(total, offset + pages.length);
+  // Keep the rows already on screen while a search or page change loads, so
+  // typing does not blank the list on every keystroke.
+  const refreshing = loadingList && pages.length > 0;
+  const needsPager = total > PAGE_SIZE || offset > 0;
+  const empty = describeEmptyDirectory({ space, status, query });
+
+  function clearSearch() {
+    onChangeQuery("");
+    searchInputRef.current?.focus?.();
+  }
+
+  function runEmptyAction() {
+    if (empty.action === "clear-search") clearSearch();
+    else if (empty.action === "show-current") onChangeStatus("active");
+    else onNewPage();
+  }
 
   return (
-    <aside className="kb-sidebar" aria-label="Knowledge navigation">
+    <aside className="kb-sidebar" id="kb-sidebar" tabIndex={-1} aria-label="Knowledge navigation">
       <div className="kb-sidebar-top">
         <div className="kb-brand-row">
           <div>
             <div className="kb-brand">Knowledge</div>
             <div className="kb-brand-sub">{assistantName || "Universal Agents"}</div>
           </div>
-          <button
-            type="button"
-            className="kb-btn kb-btn-primary kb-btn-sm"
-            onClick={onNewPage}
-            data-testid="new-page-btn"
-          >
-            New page
-          </button>
+          <div className="kb-brand-actions">
+            <button
+              type="button"
+              className="kb-btn kb-btn-primary kb-btn-sm"
+              onClick={onNewPage}
+              data-testid="new-page-btn"
+            >
+              New page
+            </button>
+            {onCloseDrawer ? (
+              <button
+                type="button"
+                className="kb-btn kb-btn-sm kb-drawer-close"
+                onClick={onCloseDrawer}
+                data-testid="nav-drawer-close-btn"
+              >
+                Close menu
+              </button>
+            ) : null}
+          </div>
         </div>
 
         <button
@@ -62,7 +128,7 @@ export function Sidebar({
           data-testid="open-palette-btn"
         >
           <span>Quick switcher…</span>
-          <kbd className="kb-brand-sub">Ctrl+K</kbd>
+          <kbd className="kb-brand-sub kb-key-hint">{formatShortcut(SHORTCUT_KEYS.palette)}</kbd>
         </button>
 
         <nav className="kb-nav-tabs" aria-label="Workspace sections">
@@ -107,15 +173,41 @@ export function Sidebar({
       </div>
 
       <div className="kb-search-box">
-        <input
-          type="search"
-          className="kb-input"
-          placeholder={`Search ${space} pages…`}
-          aria-label="Search pages"
-          value={query}
-          onChange={e => onChangeQuery(e.target.value)}
-          data-testid="sidebar-search"
-        />
+        <div className="kb-search-field">
+          <input
+            ref={searchInputRef}
+            type="search"
+            className="kb-input"
+            placeholder={`Search ${spaceLabel(space)} pages…`}
+            aria-label={`Search ${spaceLabel(space)} pages`}
+            aria-keyshortcuts="/"
+            value={query}
+            onChange={e => onChangeQuery(e.target.value)}
+            onKeyDown={e => {
+              // Escape clears a typed search first; an empty box lets Escape reach the workspace.
+              if (e.key === "Escape" && query) {
+                e.preventDefault();
+                onChangeQuery("");
+              }
+            }}
+            data-testid="sidebar-search"
+          />
+          {query ? (
+            <button
+              type="button"
+              className="kb-search-clear"
+              aria-label="Clear search"
+              onClick={clearSearch}
+              data-testid="sidebar-search-clear"
+            >
+              <span aria-hidden="true">×</span>
+            </button>
+          ) : (
+            <kbd className="kb-search-key" aria-hidden="true">
+              {formatShortcut(SHORTCUT_KEYS.search)}
+            </kbd>
+          )}
+        </div>
         <select
           className="kb-select"
           aria-label="Page status filter"
@@ -128,8 +220,13 @@ export function Sidebar({
         </select>
       </div>
 
-      <div className="kb-dir-list" role="navigation" aria-label="Page directory">
-        {loadingList ? (
+      <div
+        className={`kb-dir-list${refreshing ? " is-refreshing" : ""}`}
+        role="navigation"
+        aria-label="Page directory"
+        aria-busy={loadingList ? "true" : undefined}
+      >
+        {loadingList && !refreshing ? (
           <p className="kb-brand-sub" role="status" style={{ padding: "8px 10px" }}>
             Loading pages…
           </p>
@@ -148,9 +245,17 @@ export function Sidebar({
             ) : null}
           </div>
         ) : pages.length === 0 ? (
-          <p className="kb-brand-sub" style={{ padding: "8px 10px" }}>
-            No {status === "active" ? "current" : "archived"} pages match this filter.
-          </p>
+          <div className="kb-dir-empty" data-testid="sidebar-empty">
+            <p className="kb-brand-sub">{empty.message}</p>
+            <button
+              type="button"
+              className="kb-btn kb-btn-sm"
+              onClick={runEmptyAction}
+              data-testid="sidebar-empty-action"
+            >
+              {empty.actionLabel}
+            </button>
+          </div>
         ) : (
           pages.map(item => {
             const isSelected = view === "article" && item.space === space && item.page === selectedSlug;
@@ -172,29 +277,35 @@ export function Sidebar({
         )}
       </div>
 
-      <div className="kb-dir-pager">
-        <span>
-          {rangeStart}–{rangeEnd} of {total}
-        </span>
-        <div style={{ display: "flex", gap: 4 }}>
-          <button
-            type="button"
-            className="kb-btn kb-btn-sm"
-            disabled={offset <= 0 || loadingList}
-            onClick={() => onChangeOffset(Math.max(0, offset - PAGE_SIZE))}
-          >
-            Prev
-          </button>
-          <button
-            type="button"
-            className="kb-btn kb-btn-sm"
-            disabled={offset + PAGE_SIZE >= total || loadingList}
-            onClick={() => onChangeOffset(offset + PAGE_SIZE)}
-          >
-            Next
-          </button>
+      {total > 0 ? (
+        <div className="kb-dir-pager">
+          <span role="status" data-testid="sidebar-count">
+            {describeDirectoryCount({ total, offset, shown: pages.length, query })}
+          </span>
+          {needsPager ? (
+            <div style={{ display: "flex", gap: 4 }}>
+              <button
+                type="button"
+                className="kb-btn kb-btn-sm"
+                aria-label="Previous pages"
+                disabled={offset <= 0 || loadingList}
+                onClick={() => onChangeOffset(Math.max(0, offset - PAGE_SIZE))}
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                className="kb-btn kb-btn-sm"
+                aria-label="Next pages"
+                disabled={offset + PAGE_SIZE >= total || loadingList}
+                onClick={() => onChangeOffset(offset + PAGE_SIZE)}
+              >
+                Next
+              </button>
+            </div>
+          ) : null}
         </div>
-      </div>
+      ) : null}
 
       <div className="kb-sidebar-footer">
         <div

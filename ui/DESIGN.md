@@ -470,11 +470,44 @@ to the classic view.
   - **Reader always wins:** reader width, appearance, high contrast, and
     page-designs-off preferences always override a page's `design:` front
     matter.
-  - **Keyboard shortcuts:** `W` cycles reading width (with a short non-blocking
-    success toast), `[` toggles the sidebar, `Cmd/Ctrl+J` opens or minimizes
-    Ask (capturing any active article selection), `Esc` closes the popover or
-    minimizes Ask, and `Cmd/Ctrl+K` opens the quick switcher. Shortcuts never
-    fire while focus is inside an input, textarea, select, or editor.
+  - **Keyboard shortcuts (`knowledge_ui/src/workspace/shortcuts.mjs`):** `W`
+    cycles reading width (with a short non-blocking success toast), `[` toggles
+    the sidebar, `/` moves to the sidebar page search (showing the sidebar
+    first when it is hidden), `?` opens the **Keyboard shortcuts** dialog,
+    `Cmd/Ctrl+J` opens or minimizes Ask (capturing any active article
+    selection), `Cmd/Ctrl+S` saves the page being edited, `Esc` closes the
+    popover or the navigation drawer or minimizes Ask, and `Cmd/Ctrl+K` opens
+    the quick switcher. Single-key shortcuts never fire while focus is inside
+    an input, textarea, select, or editor.
+  - **Shortcut hints:** every visible hint and the **Keyboard shortcuts**
+    dialog (also opened by the top bar's `?` button and from the quick
+    switcher) read one list, `WORKSPACE_SHORTCUTS`, and name the person's own
+    keys: `⌘K` on Apple devices and `Ctrl+K` elsewhere. Never hard-code one
+    platform's key name. The dialog marks single-key shortcuts as turned off
+    when that preference is off. Hints are hidden on narrow screens.
+- **Finding pages:**
+  - **Sidebar page list (`Sidebar.jsx`):** the search box shows a `/` key hint
+    while empty and a clear button while it holds text (`Esc` clears it too).
+    Rows already listed stay on screen, dimmed, while a search or page change
+    loads. An empty list always says why and offers the next step: **Create
+    the first page** in an empty space, **Clear search** when nothing matches,
+    or **Show current pages** when there are no archived pages. The footer
+    shows a plain count (`12 pages`, `3 matches`) and adds **Prev**/**Next**
+    only when the list spans more than one screenful.
+  - **Quick switcher (`CommandPalette.jsx`):** options sit under **Pages** and
+    **Actions** group labels, with a short page list while nothing is typed so
+    the actions stay in view, a key hint row at the bottom, and a last
+    **Create page “<typed text>”** action once the search has answered and no
+    page has that title.
+- **Narrow screens (780px and below):** the article comes first. The sidebar
+  becomes a navigation drawer that the sticky top bar's **Menu** button opens
+  over the page with a dimmed backdrop; it closes on **Close menu**, the
+  backdrop, `Esc`, or going to a page, and it leaves the saved sidebar
+  preference alone (`NARROW_LAYOUT_MEDIA_QUERY` in `preferences.mjs` must match
+  the stylesheet breakpoint).
+- **Two-step confirmations:** **Archive** and **Revert** arm on the first click
+  and run on the second; moving focus away or pressing `Esc` disarms them
+  (`disarmOnLeave` in `workspace/focus.mjs`).
 - **Page designs and the Design panel (`DesignPanel.jsx`):**
   - Stored as a validated leading `design: {style, accent, cover, type, layout}`
     YAML front-matter block (`visual_language/design.py`,
@@ -578,7 +611,12 @@ to the classic view.
 - **Visual Markdown editor:** TipTap live Markdown editor with `/` insert menu,
   `[[` wikilink autocomplete, floating selection toolbar, persistent **Table:**
   toolbar (disabled with inline hint outside tables to prevent layout shift),
-  and one-click **Raw Markdown** toggle.
+  and one-click **Raw Markdown** toggle. The editor's action bar
+  (`PageEditorShell.jsx`) sticks to the top while a long page scrolls (not on
+  narrow screens, where the top bar is the sticky row), shows **Unsaved
+  changes** or **No changes yet** beside **Save**, and shows the save shortcut
+  on the button. A new page opens with the cursor in **Title**; saving without
+  a title says so inline and moves focus there.
 
 ## Workspace Files
 

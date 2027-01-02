@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { isSavedAskPage } from "../visual_language/index.mjs";
 import { formatEditorName, formatLocalTime } from "../workspace/preferences.mjs";
 import { formatFailureMessage } from "../api/session.mjs";
+import { disarmOnLeave } from "../workspace/focus.mjs";
 import { DiffBlock } from "./DiffBlock.jsx";
 
 export function RevisionDiffView({
@@ -25,6 +26,7 @@ export function RevisionDiffView({
   const [currentBody, setCurrentBody] = useState(() => (isPageHistorical ? "" : page.body || ""));
   const [loadingCurrent, setLoadingCurrent] = useState(isPageHistorical);
   const [confirmRev, setConfirmRev] = useState(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     if (!isPageHistorical) {
@@ -50,7 +52,16 @@ export function RevisionDiffView({
         if (!ac.signal.aborted) setLoadingCurrent(false);
       });
     return () => ac.abort();
-  }, [apiClient, page.space, page.page, page.revision, page.shown_revision, page.body, isPageHistorical]);
+  }, [
+    apiClient,
+    page.space,
+    page.page,
+    page.revision,
+    page.shown_revision,
+    page.body,
+    isPageHistorical,
+    reloadTick,
+  ]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -72,7 +83,7 @@ export function RevisionDiffView({
         if (!ac.signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [apiClient, page.space, page.page, page.revision]);
+  }, [apiClient, page.space, page.page, page.revision, reloadTick]);
 
   useEffect(() => {
     if (!selectedRev) return undefined;
@@ -99,7 +110,7 @@ export function RevisionDiffView({
         if (!ac.signal.aborted) setLoadingRev(false);
       });
     return () => ac.abort();
-  }, [apiClient, page.space, page.page, page.revision, currentBody, selectedRev]);
+  }, [apiClient, page.space, page.page, page.revision, currentBody, selectedRev, reloadTick]);
 
   return (
     <section data-testid="revision-diff-view">
@@ -118,13 +129,23 @@ export function RevisionDiffView({
       </div>
 
       {error ? (
-        <div className="kb-banner kb-banner-error" role="alert">
+        <div className="kb-banner kb-banner-error" role="alert" data-testid="history-error">
           <span>{error}</span>
+          <button
+            type="button"
+            className="kb-btn kb-btn-sm"
+            onClick={() => setReloadTick(t => t + 1)}
+            data-testid="history-retry-btn"
+          >
+            Retry
+          </button>
         </div>
       ) : null}
 
       {loading ? (
-        <p className="kb-brand-sub">Loading revision history…</p>
+        <p className="kb-brand-sub" role="status">
+          Loading revision history…
+        </p>
       ) : (
         <>
           <div className="kb-card">
@@ -161,6 +182,7 @@ export function RevisionDiffView({
                       <button
                         type="button"
                         className="kb-btn kb-btn-sm"
+                        aria-pressed={isSelected}
                         onClick={() => setSelectedRev(rev.revision)}
                       >
                         {isSelected ? "Comparing" : "Compare"}
@@ -177,6 +199,7 @@ export function RevisionDiffView({
                           type="button"
                           className={`kb-btn kb-btn-sm${confirmRev === rev.revision ? " kb-btn-danger" : ""}`}
                           disabled={actionBusy}
+                          {...disarmOnLeave(confirmRev === rev.revision, () => setConfirmRev(null))}
                           onClick={() => {
                             if (confirmRev !== rev.revision) {
                               setConfirmRev(rev.revision);
@@ -202,7 +225,9 @@ export function RevisionDiffView({
                 Diff: r{selectedRev} → current r{page.revision}
               </h2>
               {loadingRev || loadingCurrent ? (
-                <p className="kb-brand-sub">Loading revision text…</p>
+                <p className="kb-brand-sub" role="status">
+                  Loading revision text…
+                </p>
               ) : (
                 <DiffBlock
                   before={selectedBody}

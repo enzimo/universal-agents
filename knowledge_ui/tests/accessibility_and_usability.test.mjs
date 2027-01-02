@@ -313,11 +313,11 @@ test("Sidebar uses semantic nav + aria-current, surfaces directory errors with R
     });
     assert.equal(retries, 1);
 
-    // Empty current-pages filter matches the UI label ("current pages", not "active pages").
+    // An empty space says so and offers the next step (usability_flows.test.mjs covers every empty case).
     await act(async () => {
       root.render(React.createElement(Sidebar, { ...baseProps, listError: "" }));
     });
-    assert.match(rootEl.querySelector(".kb-dir-list").textContent, /No current pages match this filter/);
+    assert.match(rootEl.querySelector(".kb-dir-list").textContent, /No pages in Team yet\./);
 
     // Export ZIP disclosure sets aria-expanded / aria-controls and closes on Escape restoring focus.
     const exportBtn = rootEl.querySelector('[data-testid="export-menu-btn"]');

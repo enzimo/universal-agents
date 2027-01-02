@@ -80,8 +80,17 @@ export function WikiHealthView({
       </div>
 
       {error ? (
-        <div className="kb-banner kb-banner-error" role="alert">
+        <div className="kb-banner kb-banner-error" role="alert" data-testid="health-error">
           <span>{error}</span>
+          <button
+            type="button"
+            className="kb-btn kb-btn-sm"
+            disabled={loading}
+            onClick={() => setRefreshTick(t => t + 1)}
+            data-testid="health-retry-btn"
+          >
+            Retry
+          </button>
         </div>
       ) : null}
 
