@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from access_control.people import (
     MEMBERSHIP_STATUS_ACTIVE,
@@ -1703,6 +1703,15 @@ class GatewayIdentityService:
         self,
         raw_token: str,
     ) -> ResolvedGatewayUser | None:
+        resolved = self.resolve_web_token_with_id(raw_token)
+        return resolved[0] if resolved is not None else None
+
+    def resolve_web_token_with_id(
+        self,
+        raw_token: str,
+    ) -> tuple[ResolvedGatewayUser, str] | None:
+        """Resolve an active Web Chat user token together with its stable token_id."""
+
         if not self._settings.web_user_tokens_enabled:
             return None
         token = self._repository.resolve_web_user_token(
@@ -1715,7 +1724,40 @@ class GatewayIdentityService:
         if resolved is None:
             return None
         self._repository.update_gateway_user_last_seen(resolved.user.canonical_user_id)
-        return resolved
+        return resolved, token.token_id
+
+    def is_web_user_token_active(
+        self,
+        canonical_user_id: str,
+        token_id: str,
+    ) -> bool:
+        """Read-only check that a user and a specific Web Chat token remain active and unexpired."""
+
+        if not self._settings.web_user_tokens_enabled:
+            return False
+        normalized_user = str(canonical_user_id or "").strip()
+        normalized_token_id = str(token_id or "").strip()
+        if not normalized_user or not normalized_token_id:
+            return False
+        if self.resolve_user_by_id(normalized_user) is None:
+            return False
+        now = self._clock.now_utc()
+        for record in self._repository.list_web_user_tokens(
+            normalized_user, status="active"
+        ):
+            if record.token_id != normalized_token_id:
+                continue
+            if not record.expires_at_utc:
+                return True
+            try:
+                expires = record.expires_at_utc.replace("Z", "+00:00")
+                parsed = datetime.fromisoformat(expires)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed > now
+            except ValueError:
+                return False
+        return False
 
     def _resolve_admin_target(
         self,
