@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any, Dict, Optional, get_args
 
 from strands.hooks import AfterModelCallEvent, AfterToolCallEvent, HookRegistry
 
+from access_catalog.tool_use_unwrap import unwrap_tool_use
 from custom_agents.structured_llm_messages import (
     CompatibleTurnActionType,
     CompatibleWorkerTurnDecision,
     ModelWorkerTurnDecision,
 )
+from ua_kernel.turn_errors import OUTPUT_LIMIT_STOP_REASON
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +32,9 @@ STRUCTURED_OUTPUT_TOOL_NAMES = {
     *MODEL_TURN_DECISION_TOOL_NAMES,
     "StructuredAgentTurnDecision",
 }
+
+# In the call's ``request_state``: the tools whose calls the output limit cut off.
+CUT_OFF_TOOLS_STATE_KEY = "output_limit_cut_off_tools"
 
 MODEL_ACTION_PAYLOAD_FIELD_BY_TYPE = {
     "delegate_task": "task",
@@ -51,6 +57,19 @@ RUNTIME_OWNED_ID_FIELDS = {
     "task_state",
     "to_routing_path",
 }
+
+
+def tool_names_in_reply(message: Any) -> list[str]:
+    """The tools a model reply calls, each once, without the turn's answer, which means nothing to a reader.
+
+    A call through ``call_tool`` counts as the tool it names. When the reply
+    was cut off before that name could be read, ``call_tool`` itself is named.
+    """
+
+    content = (message.get("content") if isinstance(message, Mapping) else None) or []
+    calls = [block["toolUse"] for block in content if "toolUse" in block]
+    names = [unwrap_tool_use(call).name or str(call.get("name") or "") for call in calls]
+    return [name for name in dict.fromkeys(names) if name and name not in STRUCTURED_OUTPUT_TOOL_NAMES]
 
 
 def _compact_debug_preview(value: Any, *, max_chars: int = 1200) -> str:
@@ -210,7 +229,11 @@ class RuntimeGuardrailsPlugin:
 
     def after_model_call(self, event: AfterModelCallEvent) -> None:
         stop_response = event.stop_response
-        if stop_response is None or stop_response.stop_reason != "end_turn":
+        if stop_response is None:
+            return
+        if stop_response.stop_reason == OUTPUT_LIMIT_STOP_REASON:
+            self._record_cut_off_tools(event)
+        if stop_response.stop_reason != "end_turn":
             return
         turn_context = self._turn_decision_context(event.invocation_state)
         if turn_context is None:
@@ -258,6 +281,18 @@ class RuntimeGuardrailsPlugin:
             message_metrics["reasoning_chars"],
             message_metrics["tool_use_count"],
         )
+
+    @classmethod
+    def _record_cut_off_tools(cls, event: AfterModelCallEvent) -> None:
+        """Keep the names of the tool calls in a reply the output limit cut off.
+
+        Only this hook sees them: Strands then takes the calls out of the
+        message and raises. ``turn_tool_stop`` puts the names in the turn's error.
+        """
+
+        message = event.stop_response.message if event.stop_response else None
+        request_state = event.invocation_state.setdefault("request_state", {})
+        request_state[CUT_OFF_TOOLS_STATE_KEY] = tool_names_in_reply(message)
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
         if self._is_structured_output_tool(event):
