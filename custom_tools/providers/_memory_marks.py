@@ -17,6 +17,7 @@ from strands import tool
 from custom_agents.memory_marks import apply_marks, list_marks, marks_problem, tell_person_about_marks
 from custom_agents.turn_provenance import is_running_task_tainted
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE
+from custom_messages.enums import RequesterType
 from custom_tools.action_inputs import actions, input_problem
 from custom_tools.providers._user_scope import (
     _pinned_memory_context_for_agent,
@@ -59,10 +60,15 @@ def _person_said_problem(agent: Any) -> Optional[str]:
 
     task_id, meta = active_task_context(agent)
     task_info = agent.task_manager.get_task_info(task_id) if task_id else None
-    delivery_mode = getattr(getattr(meta, "gateway_context", None), "delivery_mode", None)
+    gateway_context = getattr(meta, "gateway_context", None)
+    delivery_mode = getattr(gateway_context, "delivery_mode", None)
+    requester_type = getattr(meta, "requester_type", None)
     if (
-        getattr(agent, "named_agent_type", None) != TEAM_LEAD_AGENT_TYPE
+        not task_id
+        or getattr(agent, "named_agent_type", None) != TEAM_LEAD_AGENT_TYPE
         or delivery_mode != DELIVERY_MODE_INTERACTIVE
+        or getattr(gateway_context, "scheduled_job_id", None)
+        or (requester_type is not None and requester_type != RequesterType.USER_REQUESTER)
         or getattr(getattr(task_info, "task", None), "parent_task_id", None)
     ):
         return "person_said is only for the team lead answering the person's own message. Leave it out."
@@ -94,6 +100,8 @@ def memory_marks(
     if agent is None:
         return _refused("agent_ref_missing", "Agent reference not set")
     problem = input_problem("memory_marks", action, MEMORY_MARKS_ACTIONS, {"marks": marks, "person_said": person_said})
+    if problem is None and person_said is not None and not isinstance(person_said, bool):
+        problem = "person_said must be a boolean."
     if problem is None and action == "mark":
         problem = marks_problem(marks)
     if problem is not None:

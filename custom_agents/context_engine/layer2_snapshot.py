@@ -316,6 +316,7 @@ def render_layer2_snapshot(
             parts.append(text)
 
     banks = snapshot_doc.get("banks") if isinstance(snapshot_doc.get("banks"), Mapping) else {}
+    rendered_sensitive_rule = False
     for bank, heading in ((COREMEM_BANK, "## Core Memory"), (USERMEM_BANK, "## User Memory")):
         if bank in excluded:
             continue
@@ -328,6 +329,7 @@ def render_layer2_snapshot(
         ]
         if bank == USERMEM_BANK:
             lines.append(SENSITIVE_MEMORY_RULE)
+            rendered_sensitive_rule = True
         for fact in facts:
             line = neutralize_context_delta_tags(str(fact.get("line") or "").strip())
             if line:
@@ -353,6 +355,12 @@ def render_layer2_snapshot(
     if dream_map and "dream_topic_map" not in excluded:
         rendered_dream = str(dream_map.get("rendered_text") or "").strip()
         if rendered_dream:
+            has_sensitive_dream = any(
+                isinstance(topic, Mapping) and bool(topic.get("sensitive"))
+                for topic in (dream_map.get("topics") or ())
+            )
+            if not rendered_sensitive_rule and has_sensitive_dream:
+                parts.append(SENSITIVE_MEMORY_RULE)
             parts.append(rendered_dream)
 
     return "\n\n".join(parts)
@@ -696,6 +704,16 @@ def _diff_against_effective(
         has_base_dream_map,
     ) = _effective_state(base_snapshot, deltas)
     base_sections = base_snapshot.get("sections") if isinstance(base_snapshot.get("sections"), Mapping) else {}
+    base_banks_raw = base_snapshot.get("banks") if isinstance(base_snapshot.get("banks"), Mapping) else {}
+    base_dream_raw = (
+        base_snapshot.get("dream_topic_map")
+        if isinstance(base_snapshot.get("dream_topic_map"), Mapping)
+        else {}
+    )
+    base_has_sensitive_rule = bool(base_banks_raw.get(USERMEM_BANK)) or any(
+        isinstance(topic, Mapping) and bool(topic.get("sensitive"))
+        for topic in (base_dream_raw.get("topics") or ())
+    )
     live_sections = live_snapshot.get("sections") if isinstance(live_snapshot.get("sections"), Mapping) else {}
     live_banks_raw = live_snapshot.get("banks") if isinstance(live_snapshot.get("banks"), Mapping) else {}
 
@@ -770,12 +788,13 @@ def _diff_against_effective(
                 # Same display memory_id now belongs to a different fact_uuid -> old fact was deleted.
                 return f"memory_deleted:{bank}", []
 
+        base_bank_entries = base_banks_raw.get(bank) or ()
         for live_id, live_entry in sorted(live_by_id.items()):
             prev_entry = prev_by_id.get(live_id)
             # A frozen line without the mark, or a section frozen before it held any fact (so without
             # the rule that explains the mark), must not stay in the prompt beside a marked fact.
             if live_entry.get("sensitive") and (
-                not prev_by_id if prev_entry is None else not prev_entry.get("sensitive")
+                not base_bank_entries if prev_entry is None else not prev_entry.get("sensitive")
             ):
                 return f"memory_marked_sensitive:{bank}", []
             if prev_entry is None or _fact_fingerprint(prev_entry) != _fact_fingerprint(live_entry):
@@ -924,7 +943,9 @@ def _diff_against_effective(
         for tid, live_entry in sorted(live_dream_by_id.items()):
             prev_entry = eff_dream_topics.get(tid)
             rendered_delta_line = str(live_entry.get("delta_line") or live_entry.get("line") or "")
-            if live_entry.get("sensitive") and prev_entry is not None and not prev_entry.get("sensitive"):
+            if live_entry.get("sensitive") and (
+                not base_has_sensitive_rule if prev_entry is None else not prev_entry.get("sensitive")
+            ):
                 return "dream_topic_marked_sensitive", []
             if prev_entry is None:
                 changes.append(

@@ -82,9 +82,12 @@ from ua_kernel.memory_sensitivity import (
     PersonChoseMarkError,
     SensitivityMark,
     checked_mark,
+    checked_setter,
     mark_refusal,
     next_mark,
     only_the_person_may,
+    shown_as_sensitive,
+    stored_mark,
 )
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST
 from custom_messages.enums import ChangeRefusal
@@ -207,7 +210,18 @@ _SENSITIVITY_COLUMNS: tuple[str, ...] = ("sensitivity", "sensitivity_set_by", "s
 
 def _stored_mark(row: Mapping[str, Any]) -> SensitivityMark:
     data = dict(row)  # events saved before the mark existed have no such keys
-    return SensitivityMark(data.get("sensitivity"), data.get("sensitivity_set_by"))
+    mark, _anomalous = stored_mark(data.get("sensitivity"), data.get("sensitivity_set_by"))
+    return mark
+
+
+def _became_sensitive(bank: str, before_row: Mapping[str, Any], after_sensitivity: Optional[str]) -> bool:
+    """Whether a usermem mutation transitioned a fact from ordinary to sensitive/unreviewed."""
+
+    return (
+        bank == USERMEM_BANK
+        and not shown_as_sensitive(_stored_mark(before_row).value)
+        and shown_as_sensitive(after_sensitivity)
+    )
 
 
 def _mark_columns(mark: SensitivityMark, *, previous: Mapping[str, Any]) -> dict[str, Any]:
@@ -1345,16 +1359,19 @@ class _RelationalPinnedMemoryRepository:
         restored["updated_at_utc"] = undo.now
         text_changed = str(current["fact_text"]) != str(restored.get("fact_text") or "")
         restored.update(self._mark_after_undo(undo, dict(current), text_changed=text_changed))
+        became_sensitive = _became_sensitive(
+            str(restored.get("bank") or ""), current, _stored_mark(restored).value
+        )
         planned = planned_update(dict(current), restored)
         self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
         # Canonical lock order: conversation_threads locked before _prune_scope,
         # invalidate Layer-2 snapshots before any artifact reference lock.
         self._update_active(undo.conn, restored, clear_summary=text_changed, sync_artifacts=False)
-        if text_changed:
+        if text_changed or became_sensitive:
             self._invalidate_layer2_snapshots_for_row(
                 undo.conn,
                 restored,
-                reason="memory_retracted",
+                reason="memory_retracted" if text_changed else "memory_marked_sensitive",
                 threads_already_locked=undo.threads_already_locked,
             )
         if undo.deferred_artifact_releases:
@@ -1372,14 +1389,16 @@ class _RelationalPinnedMemoryRepository:
 
         The mark goes back only when this event changed it, it is still what the
         event left, and the undo may change it: an agent's undo never touches a
-        mark the person set. Otherwise the fact keeps its mark.
+        mark the person set and never reverts a ``sensitive`` mark to ordinary
+        or unreviewed. Otherwise the fact keeps its mark.
         """
 
         before, after = (dict(json.loads(saved or "{}")) for saved in (undo.event.before_json, undo.event.after_json))
         now_mark, saved_mark = _stored_mark(current), _stored_mark(after)
         changed_here = _stored_mark(before) != saved_mark
         by_person = undo.writer.writer.kind is ChangeWriterKind.PERSON
-        if changed_here and now_mark == saved_mark and (by_person or now_mark.set_by != SET_BY_PERSON):
+        agent_may_revert = now_mark.set_by != SET_BY_PERSON and now_mark.value != SENSITIVE
+        if changed_here and now_mark == saved_mark and (by_person or agent_may_revert):
             return {column: before.get(column) for column in _SENSITIVITY_COLUMNS}
         kept = next_mark(
             now_mark, None, set_by=SET_BY_PERSON if by_person else SET_BY_AGENT, content_changed=text_changed
@@ -1596,8 +1615,9 @@ class _RelationalPinnedMemoryRepository:
         fact = str(fact_text or "").strip()
         if not fact:
             raise PinnedMemoryInputError("fact_text must be non-empty.")
+        setter = self._requested_setter(sensitivity_set_by)
         mark = next_mark(
-            UNREVIEWED, self._requested_mark(bank, sensitivity), set_by=sensitivity_set_by
+            UNREVIEWED, self._requested_mark(bank, sensitivity), set_by=setter
         )
         normalized_source_key = str(source_key or "").strip() or None
         if normalized_source_key is not None and len(normalized_source_key) > 240:
@@ -1721,11 +1741,25 @@ class _RelationalPinnedMemoryRepository:
         """Change fact ``memory_id``; with ``expected_record_digest``, only while it is that version."""
 
         requested_mark = self._requested_mark(bank, sensitivity)
+        setter = self._requested_setter(sensitivity_set_by)
         only_marks = requested_mark is not None and not clear_invalid_after_utc and all(
             value is None for value in (fact_text, valid_from_utc, invalid_after_utc, tags, metadata)
         )
+        may_escalate_sensitivity = bank == USERMEM_BANK and (
+            requested_mark == SENSITIVE or fact_text is not None
+        )
         with self._checked_write(command_outcome) as conn:
             now = utc_now_iso()
+            threads_locked = (
+                self._lock_threads_for_scope_in_tx(
+                    conn,
+                    bank=bank,
+                    team_id=team_id,
+                    canonical_user_id=canonical_user_id,
+                )
+                if may_escalate_sensitivity
+                else False
+            )
             deferred_artifacts: list[str] = []
             deferred_removals: list[tuple[str, str, str, Any]] = []
             self._prune_scope(
@@ -1734,6 +1768,7 @@ class _RelationalPinnedMemoryRepository:
                 team_id=team_id,
                 canonical_user_id=canonical_user_id,
                 now_utc=now,
+                threads_already_locked=threads_locked,
                 defer_artifact_release=deferred_artifacts,
                 defer_coordination_removal=deferred_removals,
             )
@@ -1754,17 +1789,18 @@ class _RelationalPinnedMemoryRepository:
                 if clear_invalid_after_utc
                 else invalid_after_utc if invalid_after_utc is not None else row["invalid_after_utc"]
             )
-            if only_marks and only_the_person_may(_stored_mark(before), requested_mark, set_by=sensitivity_set_by):
+            if only_marks and only_the_person_may(_stored_mark(before), requested_mark, set_by=setter):
                 raise PersonChoseMarkError(f"{bank} #{memory_id}: {mark_refusal(_stored_mark(before))}")
             mark_columns = _mark_columns(
                 next_mark(
                     _stored_mark(before),
                     requested_mark,
-                    set_by=sensitivity_set_by,
+                    set_by=setter,
                     content_changed=next_fact != row["fact_text"],
                 ),
                 previous=before,
             )
+            became_sensitive = _became_sensitive(bank, before, mark_columns["sensitivity"])
             planned = planned_update(
                 before,
                 {
@@ -1825,6 +1861,14 @@ class _RelationalPinnedMemoryRepository:
                 canonical_user_id=canonical_user_id,
                 memory_id=memory_id,
             )
+            if became_sensitive:
+                # Canonical lock order: invalidate Layer-2 snapshots before any artifact/coordination locks.
+                self._invalidate_layer2_snapshots_for_row(
+                    conn,
+                    dict(after_row),
+                    reason="memory_marked_sensitive",
+                    threads_already_locked=threads_locked,
+                )
             self._flush_deferred_artifact_releases(conn, deferred_artifacts)
             self._sync_memory_artifact_refs_in_tx(conn, dict(after_row))
             self._flush_deferred_coordination_removals(conn, deferred_removals)
@@ -1855,6 +1899,13 @@ class _RelationalPinnedMemoryRepository:
         if mark is not None and bank != USERMEM_BANK:
             raise PinnedMemoryInputError("Only a person's own facts (usermem) can be marked sensitive or ordinary.")
         return mark
+
+    @staticmethod
+    def _requested_setter(sensitivity_set_by: str) -> str:
+        try:
+            return checked_setter(sensitivity_set_by)
+        except ValueError as exc:
+            raise PinnedMemoryInputError(str(exc)) from exc
 
     def mark_sensitivity_told(self, *, canonical_user_id: str, fact_uuids: Collection[str]) -> int:
         """Record that the person was told an agent marked these facts sensitive; not a change to the facts."""
@@ -2468,11 +2519,20 @@ class _RelationalPinnedMemoryRepository:
             f"{bank} memory_id={memory_id}."
         )
 
-    @staticmethod
-    def _row_to_fact(row: PinnedMemoryDatabaseRow) -> PinnedMemoryFactRow:
+    def _row_to_fact(self, row: PinnedMemoryDatabaseRow) -> PinnedMemoryFactRow:
         data = dict(row)
         if "summary_attempt_count" in data:
             data["summary_attempt_count"] = int(data["summary_attempt_count"] or 0)
+        mark, anomalous = stored_mark(data.get("sensitivity"), data.get("sensitivity_set_by"))
+        if anomalous:
+            self._logger.warning(
+                "Normalized malformed stored sensitivity mark fail-closed. "
+                "event=pinned_memory_malformed_sensitivity bank=%s memory_id=%s",
+                data.get("bank"),
+                data.get("memory_id"),
+            )
+        data["sensitivity"] = mark.value
+        data["sensitivity_set_by"] = mark.set_by
         return PinnedMemoryFactRow(**data)
 
 

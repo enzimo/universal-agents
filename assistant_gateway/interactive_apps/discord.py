@@ -917,7 +917,7 @@ class DiscordInteractiveApp(BaseInteractiveApp):
         )
 
     def _should_process_message(self, message, text: str) -> bool:
-        if getattr(message, "guild", None) is None:
+        if _is_direct_message(message):
             return True
         if self.config.group_policy == "open":
             return True
@@ -1450,9 +1450,32 @@ _UNKNOWN = object()
 
 
 def _is_direct_message(message: object) -> bool:
-    """A Discord DM: a message that belongs to no server (``message.guild is None``)."""
+    """A one-to-one Discord DM with the bot: no server, and explicitly a private DM channel.
 
-    return getattr(message, "guild", _UNKNOWN) is None
+    Group DMs (``GroupChannel`` / ``ChannelType.group``), threads, guild
+    channels with a missing/uncached guild, and messages without a known
+    channel type fail closed as non-private.
+    """
+
+    if getattr(message, "guild", _UNKNOWN) is not None:
+        return False
+    channel = getattr(message, "channel", None)
+    if channel is None or getattr(channel, "guild", None) is not None:
+        return False
+    if discord is not None:
+        dm_channel_cls = getattr(discord, "DMChannel", None)
+        if isinstance(dm_channel_cls, type) and isinstance(channel, dm_channel_cls):
+            return True
+        group_channel_cls = getattr(discord, "GroupChannel", None)
+        if isinstance(group_channel_cls, type) and isinstance(channel, group_channel_cls):
+            return False
+    channel_type = getattr(channel, "type", None)
+    if discord is not None:
+        private_type = getattr(getattr(discord, "ChannelType", None), "private", None)
+        if private_type is not None and channel_type == private_type:
+            return True
+    type_name = getattr(channel_type, "name", channel_type)
+    return isinstance(type_name, str) and type_name.strip().lower() == "private"
 
 
 def _is_direct_interaction(interaction: object) -> bool:

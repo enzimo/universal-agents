@@ -49,10 +49,13 @@ from ua_kernel.memory_sensitivity import (
     PersonChoseMarkError,
     SensitivityMark,
     checked_mark,
+    checked_setter,
     mark_refusal,
     merged_mark,
     next_mark,
     only_the_person_may,
+    shown_as_sensitive,
+    stored_mark,
 )
 from storage.config import StorageSettings
 from storage.conversation_repository import (
@@ -715,6 +718,13 @@ def _merge_linked_records(base: Mapping[str, Any], extra: Mapping[str, Any]) -> 
 
 
 def _row_to_topic(row: Any) -> DreamTopicRecord:
+    mark, anomalous = stored_mark(row["sensitivity"], row["sensitivity_set_by"])
+    if anomalous:
+        logger.warning(
+            "Normalized malformed stored Dream topic sensitivity mark fail-closed. "
+            "event=dream_topic_malformed_sensitivity topic_id=%s",
+            row["topic_id"],
+        )
     return DreamTopicRecord(
         topic_id=str(row["topic_id"]),
         team_id=str(row["team_id"]),
@@ -748,8 +758,8 @@ def _row_to_topic(row: Any) -> DreamTopicRecord:
         ),
         created_at_utc=str(row["created_at_utc"]),
         updated_at_utc=str(row["updated_at_utc"]),
-        sensitivity=row["sensitivity"] or None,
-        sensitivity_set_by=row["sensitivity_set_by"] or None,
+        sensitivity=mark.value,
+        sensitivity_set_by=mark.set_by,
         sensitivity_told_at_utc=row["sensitivity_told_at_utc"] or None,
     )
 
@@ -2786,10 +2796,16 @@ class DreamTopicRepository(DualBackendStore):
         requested = checked_mark(sensitivity)
         if requested is None:
             raise ValueError("A mark is required.")
+        setter = checked_setter(set_by)
         ts = now_utc or utc_now_iso()
         b = self.dialect.bind
+        will_maybe_invalidate = requested == SENSITIVE
         with self._connect() as conn:
             conn.begin_write()
+            if will_maybe_invalidate:
+                lock_conversation_threads_for_snapshot_clear_in_tx(
+                    conn, self.dialect, owner_canonical_user_id=clean_owner
+                )
             acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
             resolved_id, _ = _resolve_topic_id_in_tx(
                 conn,
@@ -2808,15 +2824,16 @@ class DreamTopicRepository(DualBackendStore):
                 conn.commit()
                 return None
             topic = _row_to_topic(row)
-            if only_the_person_may(topic.sensitivity_mark, requested, set_by=set_by):
+            if only_the_person_may(topic.sensitivity_mark, requested, set_by=setter):
                 conn.rollback()
                 raise PersonChoseMarkError(f"Topic {resolved_id}: {mark_refusal(topic.sensitivity_mark)}")
-            if requested == ORDINARY and set_by != SET_BY_PERSON and topic.external_content_tainted:
+            if requested == ORDINARY and setter != SET_BY_PERSON and topic.external_content_tainted:
                 conn.rollback()
                 raise PersonChoseMarkError(
                     "This topic contains content from outside, so only the person can say it is fine to mention."
                 )
-            mark = next_mark(topic.sensitivity_mark, requested, set_by=set_by)
+            mark = next_mark(topic.sensitivity_mark, requested, set_by=setter)
+            became_sensitive = not shown_as_sensitive(topic.sensitivity) and shown_as_sensitive(mark.value)
             told = topic.sensitivity_told_at_utc if topic.sensitivity == SENSITIVE else None
             conn.execute(
                 f"""
@@ -2830,6 +2847,15 @@ class DreamTopicRepository(DualBackendStore):
             _bump_index_version_in_tx(
                 conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner, now_ts=ts
             )
+            if became_sensitive:
+                clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=clean_team,
+                    owner_canonical_user_id=clean_owner,
+                    reason="dream_topic_marked_sensitive",
+                    threads_already_locked=True,
+                )
             updated = conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (resolved_id,)).fetchone()
             conn.commit()
         return _row_to_topic(updated)
@@ -3859,6 +3885,7 @@ class DreamTopicRepository(DualBackendStore):
                 or external_content_tainted
                 or any(d.external_content_tainted for d in decisions)
             )
+            newly_sensitive = False
             if existing_topic is not None:
                 merged_loops = list(_clean_str_tuple([*existing_topic.open_loops, *clean_loops], max_items=24, keep_newest=True))
                 merged_tags = list(_clean_str_tuple([*existing_topic.tags, *clean_tags], max_items=32, keep_newest=True))
@@ -3900,6 +3927,7 @@ class DreamTopicRepository(DualBackendStore):
                 kept_mark = existing_topic.sensitivity_mark
                 if kept_mark == SensitivityMark(ORDINARY, SET_BY_AGENT):
                     kept_mark = UNREVIEWED
+                newly_sensitive = not shown_as_sensitive(existing_topic.sensitivity) and shown_as_sensitive(kept_mark.value)
                 new_emb = existing_topic.card_embedding if card_embedding is ... else card_embedding
                 new_scale = existing_topic.card_embedding_scale if card_embedding_scale is ... else card_embedding_scale
                 new_dim = existing_topic.card_embedding_dim if card_embedding_dim is ... else card_embedding_dim
@@ -4042,11 +4070,15 @@ class DreamTopicRepository(DualBackendStore):
 
             newly_tainted = (not prior_tainted) and final_tainted and (existing_topic is not None)
             layer2_invalidated = False
-            if had_retraction or newly_tainted or merged_count > 0:
+            if had_retraction or newly_tainted or merged_count > 0 or newly_sensitive:
                 reason_str = (
                     "dream_topic_merged"
                     if merged_count > 0
-                    else ("dream_decision_retracted" if had_retraction else "dream_topic_tainted")
+                    else (
+                        "dream_decision_retracted"
+                        if had_retraction
+                        else ("dream_topic_tainted" if newly_tainted else "dream_topic_marked_sensitive")
+                    )
                 )
                 clear_stored_layer2_snapshots_in_tx(
                     conn,
