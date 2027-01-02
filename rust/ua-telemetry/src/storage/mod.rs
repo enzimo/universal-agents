@@ -202,6 +202,7 @@ pub struct SqlUsageGroupRow {
     pub total_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
+    pub cache_effective_input_tokens: i64,
     pub reasoning_tokens: i64,
     pub failover_count: u64,
     pub failed_turns: u64,

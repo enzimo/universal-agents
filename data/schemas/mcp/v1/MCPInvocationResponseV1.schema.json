@@ -43,19 +43,8 @@
           "title": "Iserror"
         },
         "structuredContent": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "$ref": "#/$defs/JsonValue"
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Structuredcontent"
+          "$ref": "#/$defs/JsonValue",
+          "default": null
         }
       },
       "required": [

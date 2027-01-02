@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -88,6 +89,7 @@ DEFAULT_FILES_MANIFEST: dict[str, list[str]] = {
     ],
     TIER_STARTER: [
         "GOTCHAS.md",
+        "LICENSE",
         "QUICKSTART.md",
         "README.md",
         "TODO.md",
@@ -174,7 +176,7 @@ class Manifest:
         if not isinstance(data, dict):
             raise TemplateVersionError("Manifest root must be a JSON object.")
         schema_version = data.get("schema_version", SCHEMA_VERSION)
-        if not isinstance(schema_version, int) or schema_version < 1:
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version < 1:
             raise TemplateVersionError("Manifest field 'schema_version' must be a positive integer.")
 
         template_version = data.get("template_version")
@@ -191,7 +193,12 @@ class Manifest:
             raise TemplateVersionError("Manifest field 'template_branch' must be a non-empty string.")
 
         check_interval_hours = data.get("check_interval_hours", DEFAULT_CHECK_INTERVAL_HOURS)
-        if not isinstance(check_interval_hours, (int, float)) or check_interval_hours < 0:
+        if (
+            isinstance(check_interval_hours, bool)
+            or not isinstance(check_interval_hours, (int, float))
+            or not math.isfinite(check_interval_hours)
+            or check_interval_hours < 0
+        ):
             raise TemplateVersionError("Manifest field 'check_interval_hours' must be a non-negative number.")
 
         raw_files = data.get("files")
@@ -642,6 +649,16 @@ def compute_changed_files_summary(
     return grouped
 
 
+def _is_valid_semver(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    try:
+        SemVer.parse(raw)
+    except ValueError:
+        return False
+    return True
+
+
 def evaluate_version_status(local_manifest: Manifest, latest_version: str) -> str:
     cur = SemVer.parse(local_manifest.template_version)
     lat = SemVer.parse(latest_version)
@@ -682,15 +699,22 @@ def check_for_updates(
     cache = load_cache(cache_path)
     interval_seconds = manifest.check_interval_hours * 3600.0
 
+    checked_at = cache.get("checked_at") if cache is not None else None
     cache_matches_repo = (
         cache is not None
         and cache.get("template_repo") == manifest.template_repo
         and cache.get("template_branch") == manifest.template_branch
-        and isinstance(cache.get("latest_version"), str)
-        and isinstance(cache.get("checked_at"), (int, float))
+        and _is_valid_semver(cache.get("latest_version"))
+        and not isinstance(checked_at, bool)
+        and isinstance(checked_at, (int, float))
+        and math.isfinite(checked_at)
+    )
+    cache_matches_local = (
+        cache_matches_repo
+        and cache.get("local_version_at_check") == manifest.template_version
     )
 
-    if not force and cache_matches_repo:
+    if not force and cache_matches_local:
         age = now_ts - float(cache["checked_at"])
         if 0 <= age < interval_seconds:
             latest_version = cache["latest_version"]
@@ -722,9 +746,8 @@ def check_for_updates(
     # Fast path: remote branch tip has not moved since our last full read.
     if (
         not force
-        and cache_matches_repo
+        and cache_matches_local
         and cache.get("latest_commit") == branch_sha
-        and cache.get("local_version_at_check") == manifest.template_version
     ):
         updated_cache = dict(cache)
         updated_cache["checked_at"] = now_ts
@@ -832,8 +855,11 @@ def merge_three_way(ours: bytes, base: bytes, theirs: bytes) -> tuple[bytes, boo
             stderr=subprocess.PIPE,
             check=False,
         )
-        if proc.returncode < 0:
-            raise TemplateVersionError(f"git merge-file failed: {proc.stderr.decode('utf-8', errors='replace')}")
+        # git merge-file exits 0 on clean merge, 1..127 with conflict count,
+        # and < 0 (signal) or > 127 (e.g., 128/255) on fatal or I/O errors.
+        if proc.returncode < 0 or proc.returncode > 127:
+            stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise TemplateVersionError(f"git merge-file failed (exit {proc.returncode}): {stderr}")
         return proc.stdout, proc.returncode > 0
 
 
@@ -1099,8 +1125,8 @@ def validate_template_repo(repo_root: Path) -> list[str]:
             if not (repo_root / rel_path).exists():
                 errors.append(f"Listed file does not exist: {rel_path} (tier: {tier})")
 
-    proc = run_git(repo_root, "ls-files")
-    tracked = [line.strip() for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+    proc = run_git(repo_root, "ls-files", "-z")
+    tracked = [rel_path for rel_path in proc.stdout.decode("utf-8").split("\0") if rel_path]
     for rel_path in tracked:
         if rel_path == MANIFEST_FILE:
             continue

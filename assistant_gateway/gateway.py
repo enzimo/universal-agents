@@ -2005,6 +2005,7 @@ class UserGateway:
             awaiting_reply_session_keys=awaiting_reply_sessions,
             proactive_session_key=config.heartbeat.session_key,
             clock=self._clock,
+            request_repository=self.request_repository,
             request_agents=self.request_agents,
             thread_coordination=ThreadCoordinationCache(website_team_commands, logger=logger),
             waiting_approvals=self.access_inbox,
@@ -2032,6 +2033,7 @@ class UserGateway:
                 authorizer=self._private_authorizer,
                 team_id=config.manager.team_id,
             ),
+            sessions=website_sessions,
         )
         self.application = WebsiteRuntimeApplication(
             workflows=create_access_workflow_page(config, self.access_inbox),

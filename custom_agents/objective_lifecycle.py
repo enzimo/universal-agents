@@ -42,15 +42,47 @@ from custom_messages.contracts.control_v1 import (
     OBJECTIVE_PART_RECORD,
     OBJECTIVE_PART_SCHEDULE,
 )
-from custom_messages.enums import ObjectiveStatus
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.enums import (
+    ObjectiveStatus,
+    ObjectiveWorkPolicyStatus,
+    SystemScheduleKind,
+)
 from custom_messages.records.objectives import (
     ObjectiveHeartbeatLink,
     ObjectiveRecord,
     ObjectiveScheduleLink,
+    ObjectiveWorkPolicy,
 )
 from storage.change_ledger import ChangeRefused
 
 logger = logging.getLogger(__name__)
+
+
+def objective_work_session_is_active(
+    objective: Optional[ObjectiveRecord],
+    policy: Optional[ObjectiveWorkPolicy],
+) -> bool:
+    """Whether an Objective's bounded work-session schedule is allowed to run."""
+
+    return (
+        objective is not None
+        and getattr(objective.status, "value", objective.status) == ObjectiveStatus.ACTIVE.value
+        and policy is not None
+        and getattr(policy.status, "value", policy.status) == ObjectiveWorkPolicyStatus.ACTIVE.value
+    )
+
+
+def is_inactive_objective_work_schedule(
+    schedule: ScheduledMessage,
+    objective: Optional[ObjectiveRecord],
+    policy: Optional[ObjectiveWorkPolicy],
+) -> bool:
+    """True when ``schedule`` is an Objective work-session schedule the runtime will skip."""
+
+    if schedule.effective_system_schedule_kind != SystemScheduleKind.OBJECTIVE_WORK_SESSION:
+        return False
+    return not objective_work_session_is_active(objective, policy)
 
 # Whether a status turns the Objective's future work on (True) or off (False).
 # Statuses missing here (proposed, blocked, deleted) leave it as it is.

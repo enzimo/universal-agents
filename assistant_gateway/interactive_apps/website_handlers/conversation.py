@@ -55,6 +55,7 @@ from assistant_gateway.application.website_application import (
     WEB_CHAT_CHAT_ID,
     WEB_CHAT_THREAD_ACTION_REFUSAL,
     WEB_CHAT_THREAD_LIST_LIMIT,
+    ArchivedThreadCursorError,
     GatewayReservedSessionAliasError,
     GatewaySessionAliasConflict,
     WebChatParallelSettingResult,
@@ -111,6 +112,7 @@ from .workspace_download import (
 
 _KNOWLEDGE_VIEW_PAGE_RE = re.compile(KNOWLEDGE_VIEW_PAGE_PATTERN)
 _CONTROL_OR_WHITESPACE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s]+")
+_RECIPIENT_LEAD = "lead"
 
 _KNOWLEDGE_VIEW_HTTP_ERRORS: dict[int, type[web.HTTPException]] = {
     400: web.HTTPBadRequest,
@@ -179,6 +181,61 @@ def transient_action_fields(action: GatewayTransientAction) -> dict[str, Any]:
         fields["frame_url"] = card_view_url(action.url)
     return fields
 
+def read_owner_threads_for_states(
+    application: WebsiteGatewayApplication,
+    owner: str,
+) -> tuple[list[Any], list[tuple[str, str]]]:
+    """Read an owner's listed threads and archived saved-Ask refs (synchronous DB read)."""
+
+    listed = application.sessions.list_web_chat_threads(
+        owner_canonical_user_id=owner,
+    )
+    list_saved_refs = getattr(
+        application.sessions, "list_saved_ask_session_refs", None
+    )
+    saved_ask_refs = (
+        list_saved_refs(
+            owner_canonical_user_id=owner,
+            limit=WEB_CHAT_THREAD_LIST_LIMIT,
+        )
+        if callable(list_saved_refs)
+        else []
+    )
+    return listed, saved_ask_refs
+
+
+async def build_owner_thread_states(
+    application: WebsiteGatewayApplication,
+    *,
+    owner: str,
+    listed: list[Any],
+    saved_ask_refs: list[tuple[str, str]],
+) -> Any:
+    """Schedule coordination refresh for active threads and build live thread states."""
+
+    has_active = any(
+        getattr(thread, "running_task_id", None)
+        or getattr(thread, "has_open_request", False)
+        for thread in listed
+    )
+    schedule_refresh = getattr(
+        application.sessions, "schedule_thread_coordination_refresh", None
+    )
+    if has_active and callable(schedule_refresh):
+        schedule_refresh(owner_canonical_user_id=owner, has_active=True)
+    build_states = getattr(application.sessions, "build_thread_states", None)
+    if callable(build_states):
+        return build_states(
+            owner_canonical_user_id=owner,
+            threads=listed,
+            saved_ask_refs=saved_ask_refs,
+        )
+    return await asyncio.to_thread(
+        application.sessions.web_chat_thread_states,
+        owner_canonical_user_id=owner,
+    )
+
+
 class WebsiteConversationHandlers:
     """Own conversation HTTP behavior with explicit state and bound operations."""
 
@@ -189,6 +246,11 @@ class WebsiteConversationHandlers:
         config: InternalWebsiteAppSettings,
         logger: logging.Logger | None,
         runtime: InteractiveAppRuntimeContext | None,
+        normalize_session_id: bool = False,
+        allowed_commands: frozenset[str] | None = None,
+        refuse_disallowed_commands_with_403: bool = False,
+        require_web_chat_channel: bool = False,
+        allow_recipient_lead: bool = False,
     ) -> None:
         self.operations: WebsiteConversationHandlersOperations
         self._logger = logger or LOGGER
@@ -196,6 +258,15 @@ class WebsiteConversationHandlers:
         self.channel_name = DELIVERY_CHANNEL_WEBSITE
         self.runtime = runtime
         self.settings = config
+        self._normalize_session_id = normalize_session_id
+        self._allowed_commands = (
+            allowed_commands
+            if allowed_commands is not None
+            else frozenset(_WEB_CHAT_ALLOWED_COMMANDS)
+        )
+        self._refuse_disallowed_commands_with_403 = refuse_disallowed_commands_with_403
+        self._require_web_chat_channel = require_web_chat_channel
+        self._allow_recipient_lead = allow_recipient_lead
 
     def _saved_ask_locked_response(
         self,
@@ -218,9 +289,16 @@ class WebsiteConversationHandlers:
         }
         return web.json_response(payload, status=409, headers={"Cache-Control": "no-store"})
 
-    async def _handle_web_chat_sessions(self, request: web.Request) -> web.Response:
-        owner, event_cursor, listed, archived_listed = await asyncio.to_thread(
-            self._read_web_chat_sessions_sync, request
+    async def _handle_web_chat_sessions(
+        self,
+        request: web.Request,
+        *,
+        include_truncated: bool = False,
+    ) -> web.Response:
+        owner, event_cursor, listed, archived_listed, truncated = await asyncio.to_thread(
+            self._read_web_chat_sessions_sync,
+            request,
+            check_truncated=include_truncated,
         )
         has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
         schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
@@ -233,22 +311,26 @@ class WebsiteConversationHandlers:
             for thread in archived_listed
             if thread.saved_knowledge_page
         ]
-        return web.json_response(
-            {
-                "status": "ok",
-                "sessions": sessions,
-                "archived_sessions": archived_sessions,
-                "event_cursor": event_cursor,
-                # Event pages carry the same revision; a mismatch means reload.
-                "threads_revision": web_chat_threads_revision(
-                    listed, saved_ask_refs=saved_ask_refs
-                ),
-            }
-        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "sessions": sessions,
+            "archived_sessions": archived_sessions,
+            "event_cursor": event_cursor,
+            # Event pages carry the same revision; a mismatch means reload.
+            "threads_revision": web_chat_threads_revision(
+                listed, saved_ask_refs=saved_ask_refs
+            ),
+        }
+        if include_truncated:
+            payload["truncated"] = bool(truncated)
+        return web.json_response(payload)
 
     def _read_web_chat_sessions_sync(
-        self, request: web.Request
-    ) -> tuple[str, str, list[Any], list[Any]]:
+        self,
+        request: web.Request,
+        *,
+        check_truncated: bool = False,
+    ) -> tuple[str, str, list[Any], list[Any], bool]:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
         event_cursor = self.application.transcripts.snapshot_cursor()
@@ -259,6 +341,14 @@ class WebsiteConversationHandlers:
             limit=WEB_CHAT_THREAD_LIST_LIMIT,
             include_last_message=True,
         )
+        truncated = False
+        if check_truncated and len(listed) >= max(1, WEB_CHAT_THREAD_LIST_LIMIT - 2):
+            more_listed = self.application.sessions.list_web_chat_threads(
+                owner_canonical_user_id=owner,
+                limit=WEB_CHAT_THREAD_LIST_LIMIT + 3,
+                include_last_message=False,
+            )
+            truncated = len(more_listed) > len(listed)
         list_archived = getattr(self.application.sessions, "list_archived_saved_ask_threads", None)
         archived_listed = (
             list_archived(
@@ -268,7 +358,49 @@ class WebsiteConversationHandlers:
             if callable(list_archived)
             else []
         )
-        return owner, event_cursor, listed, archived_listed
+        return owner, event_cursor, listed, archived_listed, truncated
+
+    async def _handle_web_chat_archived_sessions(
+        self,
+        request: web.Request,
+        *,
+        include_truncated: bool = False,
+    ) -> web.Response:
+        listed, next_before = await asyncio.to_thread(
+            self._read_web_chat_archived_sessions_sync, request
+        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "sessions": [thread_list_payload(thread) for thread in listed],
+            "next_before": next_before,
+        }
+        if include_truncated:
+            payload["truncated"] = next_before is not None
+        return web.json_response(payload)
+
+    def _read_web_chat_archived_sessions_sync(
+        self, request: web.Request
+    ) -> tuple[list[Any], str | None]:
+        web_session = self.operations._require_web_chat_session(request)
+        owner = self.operations._required_web_chat_owner(web_session)
+        before_cursor = str(request.query.get("before") or "").strip() or None
+        raw_limit = str(request.query.get("limit") or "50").strip()
+        try:
+            limit = int(raw_limit)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text="limit must be a positive integer.") from exc
+        if limit < 1:
+            raise web.HTTPBadRequest(text="limit must be a positive integer.")
+        limit = min(limit, WEB_CHAT_THREAD_LIST_LIMIT)
+        try:
+            return self.application.sessions.list_archived_web_chat_threads(
+                owner_canonical_user_id=owner,
+                limit=limit,
+                before_cursor=before_cursor,
+                include_last_message=True,
+            )
+        except ArchivedThreadCursorError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
 
     async def _handle_web_chat_new_session(
         self,
@@ -305,7 +437,11 @@ class WebsiteConversationHandlers:
     def _handle_web_chat_messages(self, request: web.Request) -> web.Response:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
-        session_key = str(request.match_info.get("session_key") or "").strip()
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
         before_cursor = str(request.query.get("before") or "").strip() or None
         try:
             limit = int(str(request.query.get("limit") or "50"))
@@ -361,7 +497,11 @@ class WebsiteConversationHandlers:
 
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
-        session_key = str(request.match_info.get("session_key") or "").strip()
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
         if not session_key:
             raise web.HTTPNotFound(text="Thread not found.")
         progress = await self.application.live_progress.get_progress(
@@ -398,22 +538,12 @@ class WebsiteConversationHandlers:
         if isinstance(sync_result, web.Response):
             return sync_result
         owner, web_session, page, actions, listed, saved_ask_refs = sync_result
-        has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
-        schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
-        if has_active and callable(schedule_refresh):
-            schedule_refresh(owner_canonical_user_id=owner, has_active=True)
-        build_states = getattr(self.application.sessions, "build_thread_states", None)
-        if callable(build_states):
-            thread_states = build_states(
-                owner_canonical_user_id=owner,
-                threads=listed,
-                saved_ask_refs=saved_ask_refs,
-            )
-        else:
-            thread_states = await asyncio.to_thread(
-                self.application.sessions.web_chat_thread_states,
-                owner_canonical_user_id=owner,
-            )
+        thread_states = await build_owner_thread_states(
+            self.application,
+            owner=owner,
+            listed=listed,
+            saved_ask_refs=saved_ask_refs,
+        )
         return web.json_response(
             {
                 "status": "ok",
@@ -472,18 +602,7 @@ class WebsiteConversationHandlers:
         )
         # Thread renames, archives, new threads and running tasks write no
         # transcript row, so every read also carries live thread-list state.
-        listed = self.application.sessions.list_web_chat_threads(
-            owner_canonical_user_id=owner,
-        )
-        list_saved_refs = getattr(self.application.sessions, "list_saved_ask_session_refs", None)
-        saved_ask_refs = (
-            list_saved_refs(
-                owner_canonical_user_id=owner,
-                limit=WEB_CHAT_THREAD_LIST_LIMIT,
-            )
-            if callable(list_saved_refs)
-            else []
-        )
+        listed, saved_ask_refs = read_owner_threads_for_states(self.application, owner)
         return owner, web_session, page, actions, listed, saved_ask_refs
 
     def _team_activity(self, web_session: Any) -> dict[str, Any] | None:
@@ -508,12 +627,16 @@ class WebsiteConversationHandlers:
         if not attachment_id:
             raise web.HTTPNotFound(text="Attachment not found.")
 
-        record = self.application.sessions.get_web_chat_attachment(
+        record = await asyncio.to_thread(
+            self.application.sessions.get_web_chat_attachment,
             attachment_id=attachment_id,
             owner_canonical_user_id=self.operations._web_session_owner_scope(
                 web_session
             ),
-            allow_missing_session=web_session.auth_kind != "user",
+            allow_missing_session=(
+                web_session.auth_kind != "user" and not self._require_web_chat_channel
+            ),
+            require_web_chat_channel=self._require_web_chat_channel,
         )
         if record is None:
             raise web.HTTPNotFound(text="Attachment not found.")
@@ -521,9 +644,10 @@ class WebsiteConversationHandlers:
         # uploaded: a copy that was cleaned up, replaced by a link, or changed
         # since then is "gone" rather than served from the Web Chat origin.
         try:
-            data = (
-                require_website_runtime(self.runtime)
-                .outgoing_attachments.read_bytes(record.storage_reference, record.sha256)
+            data = await asyncio.to_thread(
+                require_website_runtime(self.runtime).outgoing_attachments.read_bytes,
+                record.storage_reference,
+                record.sha256,
             )
         except StagedAttachmentUnavailable as exc:
             self._logger.info(
@@ -552,7 +676,11 @@ class WebsiteConversationHandlers:
         self, request: web.Request
     ) -> web.Response:
         web_session = self.operations._require_web_chat_session(request)
-        session_key = str(request.match_info.get("session_key") or "").strip()
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
         try:
             archived = self.application.sessions.archive_web_chat_session(
                 session_key=session_key,
@@ -570,13 +698,44 @@ class WebsiteConversationHandlers:
             raise web.HTTPNotFound(text="Thread not found.")
         return web.json_response({"status": "ok"})
 
+    async def _handle_web_chat_restore_session(
+        self, request: web.Request
+    ) -> web.Response:
+        web_session = self.operations._require_web_chat_session(request)
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
+        try:
+            restored = await asyncio.to_thread(
+                self.application.sessions.restore_web_chat_session,
+                session_key=session_key,
+                owner_canonical_user_id=self.operations._web_session_owner_scope(
+                    web_session
+                ),
+            )
+        except SavedAskSessionLockedError as exc:
+            return self._saved_ask_locked_response(
+                session_key=session_key,
+                saved_knowledge_page=exc.saved_knowledge_page,
+                message=str(exc),
+            )
+        if not restored:
+            raise web.HTTPNotFound(text="Thread not found.")
+        return web.json_response({"status": "ok"})
+
     async def _handle_web_chat_update_session(
         self, request: web.Request
     ) -> web.Response:
         """Change one thing about a thread: its name, its Run concurrently setting, or its place in the list."""
 
         web_session = self.operations._require_web_chat_session(request)
-        session_key = str(request.match_info.get("session_key") or "").strip()
+        session_key = str(
+            request.match_info.get("session_key")
+            or request.match_info.get("session_id")
+            or ""
+        ).strip()
         payload = await self.operations._json_payload(request)
         changes: list[str] = [key for key in ("thread_action", "parallel_thread") if key in payload]
         if "session_alias" in payload or "title" in payload:
@@ -713,6 +872,7 @@ class WebsiteConversationHandlers:
         # a refused, resent or misaddressed send leaves no file behind, least of
         # all in another person's conversation.
         payload, uploads = await self._web_chat_payload_and_uploads(request)
+        recipient = self._validated_recipient(payload)
         text = str(payload.get("message") or "").strip()
         if not text and not uploads:
             raise web.HTTPBadRequest(text="message is required.")
@@ -790,7 +950,7 @@ class WebsiteConversationHandlers:
             )
         waiting_question_id = (
             None
-            if is_progress_query
+            if is_progress_query or recipient == _RECIPIENT_LEAD
             else await self.application.waiting_question_id(session_key)
         )
         # Saved under the checked conversation's own key, which names its owner
@@ -888,6 +1048,13 @@ class WebsiteConversationHandlers:
         existing_session = self.application.sessions.get_session_details(session_key)
         if (
             existing_session is None
+            or (
+                self._require_web_chat_channel
+                and (
+                    existing_session.channel_name != self.channel_name
+                    or existing_session.chat_id != WEB_CHAT_CHAT_ID
+                )
+            )
             or not self.application.sessions.can_access_web_chat_session(
                 session_key=session_key,
                 owner_canonical_user_id=owner,
@@ -1144,6 +1311,8 @@ class WebsiteConversationHandlers:
                 "original_message_id": client_request_id,
                 "canonical_user_id": owner,
                 "attachments": attachments,
+                # Web Chat is one signed-in person's own page.
+                "private_chat": True,
             }
             if knowledge_view is not None:
                 send_kwargs["knowledge_view"] = knowledge_view
@@ -1307,6 +1476,13 @@ class WebsiteConversationHandlers:
         if not text.startswith("/"):
             return None
         command_name = text.split(maxsplit=1)[0].strip().lower()
+        if (
+            self._refuse_disallowed_commands_with_403
+            and command_name not in self._allowed_commands
+        ):
+            raise web.HTTPForbidden(
+                text="This slash command is not permitted via the external workspace API."
+            )
         if command_name == "/reply":
             return self._local_exchange_response(
                 owner=owner,
@@ -1317,7 +1493,7 @@ class WebsiteConversationHandlers:
                 response_text="The /reply command is available only in the local CLI.",
                 response_message_type=COMMAND_REPLY_MESSAGE_TYPE,
             )
-        if command_name not in _WEB_CHAT_ALLOWED_COMMANDS:
+        if command_name not in self._allowed_commands:
             return self._local_exchange_response(
                 owner=owner,
                 session_key=session_key,
@@ -1619,17 +1795,32 @@ class WebsiteConversationHandlers:
         """The send's fields and its uploaded file parts, read but not saved."""
 
         if not request.content_type.startswith("multipart/"):
-            return await self.operations._json_payload(request), []
+            payload = await self.operations._json_payload(request)
+            return self._normalize_chat_payload(payload), []
 
         if not getattr(getattr(self.settings, "attachments", None), "enabled", True):
             raise web.HTTPBadRequest(text="Web Chat attachments are disabled.")
         form = await request.post()
-        payload: dict[str, Any] = {}
+        payload = {}
         uploads: list[Any] = []
+        recipient_seen = False
         for key, value in form.items():
+            key_name = str(key)
+            if self._allow_recipient_lead and key_name == "recipient":
+                if hasattr(value, "file") and hasattr(value, "filename"):
+                    raise web.HTTPBadRequest(
+                        text="recipient must be a text field with value 'lead'."
+                    )
+                if recipient_seen:
+                    raise web.HTTPBadRequest(
+                        text="recipient must be specified at most once."
+                    )
+                recipient_seen = True
+                payload["recipient"] = str(value)
+                continue
             if hasattr(value, "file") and hasattr(value, "filename"):
                 uploads.append(value)
-            elif str(key) == "knowledge_view":
+            elif key_name == "knowledge_view":
                 raw_text = str(value).strip()
                 if raw_text:
                     try:
@@ -1638,7 +1829,7 @@ class WebsiteConversationHandlers:
                         raise web.HTTPBadRequest(
                             text="Knowledge view must be a JSON object."
                         ) from exc
-            elif str(key) == "referenced_conversation_ids":
+            elif key_name == "referenced_conversation_ids":
                 raw_text = str(value).strip()
                 if raw_text:
                     try:
@@ -1648,8 +1839,33 @@ class WebsiteConversationHandlers:
                             text="referenced_conversation_ids must be a JSON array."
                         ) from exc
             else:
-                payload[str(key)] = str(value)
-        return payload, uploads
+                payload[key_name] = str(value)
+        return self._normalize_chat_payload(payload), uploads
+
+    def _validated_recipient(self, payload: Mapping[str, Any]) -> str | None:
+        """Validate optional workspace chat ``recipient``; only ``'lead'`` is allowed."""
+
+        if not self._allow_recipient_lead or "recipient" not in payload:
+            return None
+        raw_recipient = payload["recipient"]
+        if not isinstance(raw_recipient, str) or raw_recipient != _RECIPIENT_LEAD:
+            raise web.HTTPBadRequest(text="recipient must be 'lead' when provided.")
+        return _RECIPIENT_LEAD
+
+    def _normalize_chat_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Accept ``session_id`` as an alias for ``session_key`` on workspace chat routes."""
+
+        if not self._normalize_session_id or "session_id" not in payload:
+            return payload
+        session_key = str(payload.get("session_key") or "").strip()
+        session_id = str(payload.get("session_id") or "").strip()
+        if session_key and session_id and session_key != session_id:
+            raise web.HTTPBadRequest(
+                text="session_key and session_id must match when both are provided."
+            )
+        if not session_key and session_id:
+            return {**payload, "session_key": session_id}
+        return payload
 
     def _store_web_chat_uploads(
         self,

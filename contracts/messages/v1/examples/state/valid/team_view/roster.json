@@ -1,6 +1,6 @@
 {
   "record": "team_view",
-  "protocol": "1.8",
+  "protocol": "1.10",
   "key": "team_example.roster.researcher-2",
   "writer": {
     "type": "host",
@@ -22,5 +22,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "Dm_GCU3iF06isl4zHgHtKpJb3xJc6E8MqKhuQYukJX8",
-  "signature": "WfpMKl9y302cBYS7qZXTAN3JBNeHNJaU5umivij9IhRmoR0xyTHvU9cIjI9lgiIv5H0Cqzp71seIyX61c3wnDA"
+  "signature": "kstahjbUOIeLSEXVTP6O6fKPRv_oh7I-F-ZWL2bPPQNPv3sq_lneXtnmxKIqynt8EdKwJwWA00oXSwQWU8quAQ"
 }

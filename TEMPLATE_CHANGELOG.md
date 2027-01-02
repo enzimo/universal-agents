@@ -3,6 +3,19 @@
 All notable changes to the project template are recorded in this file.
 Versions follow [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`).
 
+## [1.1.1] - 2026-12-23
+
+### Fixed
+- Stray backslash in the `plans` folder name in `AGENTS.md`.
+
+## [1.1.0] - 2026-12-23
+
+### Added
+- "Debugging strategy" section in `AGENTS.md`: reproduce the exact issue before
+  fixing it, then report the root cause and the fix.
+- Apache 2.0 `LICENSE`. It is a `starter` file, so template updates do not add
+  it to existing projects or replace the license they chose.
+
 ## [1.0.0] - 2026-12-19
 
 ### Added

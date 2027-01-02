@@ -96,7 +96,7 @@ class _ScriptedSubagentModel(Model):
             return
         yield {"contentBlockDelta": {"delta": {"text": str(step.get("text") or "")}}}
         yield {"contentBlockStop": {}}
-        yield {"messageStop": {"stopReason": "end_turn"}}
+        yield {"messageStop": {"stopReason": step.get("stop", "end_turn")}}
         if "usage" in step:
             yield {"metadata": {"usage": step["usage"]}}
 
@@ -1371,4 +1371,26 @@ def test_search_past_threads_allowed_in_readonly_subagent_and_propagates_taint()
     assert art_tainted is True and art_srcs
 
 
+@pytest.mark.parametrize("stop", ["content_filtered", "refusal", "guardrail_intervened", "model_context_window_exceeded"])
+def test_an_inspection_whose_reply_was_not_finished_is_an_error_not_a_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stop: str
+) -> None:
+    agent, _layout = _build_real_agent(tmp_path, monkeypatch)
+    caller_strands = agent.strands_runtime.strands_agent
+    model = _ScriptedSubagentModel([{"text": "The token is defined in", "stop": stop}])
 
+    with patch("custom_agents.access_runtime.verified_person_id", return_value=ALICE), caplog.at_level(logging.WARNING):
+        run = asyncio.run(
+            run_readonly_inspection(
+                agent,
+                caller_strands,
+                {"request_state": {}},
+                question="Where is the token defined?",
+                caller_tool_stop=ToolStop(agent_id=agent.id, task_id="task_ro_unfinished"),
+                model_override=model,
+            )
+        )
+
+    assert (run.status, run.summary) == ("error", "")
+    assert "was not used" in run.error
+    assert f"event=model_reply_unfinished agent_id={agent.id} task_id=task_ro_unfinished stop_reason={stop}" in caplog.text

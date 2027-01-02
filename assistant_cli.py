@@ -4130,6 +4130,7 @@ async def _chat(
                         user_id=cli_user_id,
                         chat_id=cli_chat_id,
                         query_handler=query_handler,
+                        private_chat=True,
                     )
                     _print_response(response)
                 except TimeoutError:
@@ -4160,6 +4161,7 @@ async def _chat(
                     user_id=cli_user_id,
                     chat_id=cli_chat_id,
                     query_handler=query_handler,
+                    private_chat=True,
                 )
                 _print_response(response)
             except TimeoutError:

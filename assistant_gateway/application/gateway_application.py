@@ -343,6 +343,7 @@ class GatewayApplication(Protocol):
         replied_message: RepliedMessage | None = None,
         knowledge_view: KnowledgeView | None = None,
         referenced_conversations: Sequence[ConversationReferenceV1] | None = None,
+        private_chat: bool = False,
     ) -> GatewayApplicationResponse:
         """Submit a normalized user message to the gateway application."""
 
