@@ -2827,3 +2827,293 @@ def test_f1_accepted_task_query_claim_handles_queued_main_parallel_lane_and_user
         assert tm3.task_state.current_in_progress_task_id is None
 
     asyncio.run(_run())
+
+
+def test_c07_transient_cancellation_lookup_failure_requeues_waiting_parent_without_stranding(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C07: Transient cancellation-store lookup failures must not strand a WAITING parent's answer."""
+    import sqlite3
+
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
+    from custom_agents.execution_lanes_runtime import continue_main_lane
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_message_runtime import (
+        _handle_task_query_message,
+        check_and_process_next_task,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
+    from custom_messages.contracts.task_v1 import Task, TaskQuery
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from runtime_hosting.agent_execution import MAIN_LANE
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    def _wire_waiting_parent(
+        db_name: str, root_id: str, query_id: str
+    ) -> tuple[Any, TaskManager, list[tuple[ProgressState, list[str]]]]:
+        now_iso = NOW.isoformat()
+        storage = StorageSettings(
+            backend="sqlite",
+            sqlite=SqliteStorageSettings(path=str(tmp_path / db_name)),
+        )
+        agent = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage)
+        tm = TaskManager(logger=agent.logger, storage_settings=storage)
+        tm.set_owner_identity("lead_1", "TeamLead", TEAM, "TeamArchitect")
+        agent.task_manager = tm
+        agent.stores.conversation_store = None
+        agent.deferred_inbox = DeferredMessageInbox(
+            owner=DeferredInboxOwner(
+                agent_id="lead_1",
+                agent_name="TeamLead",
+                team_id=TEAM,
+                named_agent_type="TeamArchitect",
+            ),
+            repository=tm.runtime_state_store,
+            is_execution_cancelled=lambda task_id: tm.operations_runtime.run(
+                tm.is_execution_cancelled, task_id
+            ),
+            logger=agent.logger,
+        )
+
+        turns: list[tuple[ProgressState, list[str]]] = []
+
+        async def _llm(*, msg_content: Any, msg_header: Any, msg_meta: Any) -> Task:
+            _ = msg_header, msg_meta
+            tid = msg_content.task_id
+            live = tm.get_task_info(tid)
+            assert live is not None
+            turns.append((live.state, list(tm.task_state.task_queue)))
+            await tm.operations_runtime.run(
+                tm.update_main_task_state, tid, ProgressState.WAITING, now_iso
+            )
+            return Task(
+                task_id=tid,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Settled",
+            )
+
+        async def _dispatch_deferred(envelope: MessageEnvelope) -> None:
+            assert isinstance(envelope.msg_content, TaskQuery)
+            await _handle_task_query_message(
+                agent,
+                envelope.msg_content,
+                envelope.msg_header,
+                envelope.msg_meta,
+            )
+
+        agent.process_llm_interaction = _llm
+        agent.dispatch_deferred_envelope = _dispatch_deferred
+        agent.can_continue_pending_work = lambda: not (
+            agent.paused or agent.main_lane_busy or agent.should_exit.is_set()
+        )
+        agent.drain_due_turn_action_outbox = AsyncMock(return_value=False)
+        agent.refresh_self_agent_state = AsyncMock()
+        agent.check_and_process_next_task = (
+            lambda lane=MAIN_LANE: check_and_process_next_task(agent, lane)
+        )
+        agent.get_runtime_coordinator = lambda: SimpleNamespace(
+            enabled=lambda: False,
+            available=lambda: False,
+            defer_envelope_if_blocked=lambda **_kw: False,
+        )
+        agent._find_original_task_query = lambda parent_id, qid: next(
+            (
+                q
+                for q in tm.get_task_queries(parent_id)
+                if q.task_query_id == qid and q.query_type == MessageMetaType.REQUEST
+            ),
+            None,
+        )
+
+        assert tm.add_task(
+            Task(
+                task_id=root_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Handle question",
+            ),
+            MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            MessageMeta(
+                msg_correlation_id=f"corr_{root_id}",
+                conversation_id=f"conv_{root_id}",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+            ),
+            owner_person_id="usr_alice",
+            handled_at=now_iso,
+        )
+        tm.add_task_query(
+            root_id,
+            TaskQuery(
+                task_query_id=query_id,
+                parent_task_id=root_id,
+                query_type=MessageMetaType.REQUEST,
+                message="Which option?",
+            ),
+            timestamp=now_iso,
+            direction="outbound",
+        )
+        tm.update_main_task_state(root_id, ProgressState.WAITING, now_iso)
+        assert list(tm.task_state.task_queue) == []
+        return agent, tm, turns
+
+    async def _admit_answer(agent: Any, root_id: str, query_id: str, msg_id: str) -> None:
+        envelope = MessageEnvelope(
+            msg_content=TaskQuery(
+                task_query_id=query_id,
+                parent_task_id=root_id,
+                query_type=MessageMetaType.RESPONSE,
+                message="Go with option A.",
+            ),
+            msg_header=MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            msg_meta=MessageMeta(
+                msg_correlation_id=f"corr_{root_id}",
+                conversation_id=f"conv_{root_id}",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+            ),
+        )
+        await agent.deferred_inbox.admit_with_replay(
+            envelope,
+            replay_admission=ReplayAdmission(
+                receiver_scope=f"lead:{TEAM}",
+                installation=INSTALLATION,
+                runtime="gateway-1",
+                membership_epoch=1,
+                message_id=msg_id,
+                kind="task.answer",
+                frame_digest="c" * 64,
+                idempotency_key=f"idem_{msg_id}",
+                admitted_at_utc=NOW,
+                keep_until_utc=NOW + timedelta(days=1),
+            ),
+        )
+
+    def _fail_first_n_lookups(tm: TaskManager, failures: int) -> None:
+        real_lookup = tm.runtime_state_store.get_task_cancellation
+        remaining = {"count": failures}
+
+        def _flaky_lookup(*args: Any, **kwargs: Any) -> Any:
+            if remaining["count"] > 0:
+                remaining["count"] -= 1
+                raise sqlite3.OperationalError("database is locked")
+            return real_lookup(*args, **kwargs)
+
+        tm.runtime_state_store.get_task_cancellation = _flaky_lookup  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        caplog.set_level("WARNING")
+
+        # Case 1: Single transient cancellation lookup failure on a WAITING parent.
+        agent1, tm1, turns1 = _wire_waiting_parent(
+            "c07_once.db", "root_c07_once", "q_c07_once"
+        )
+        _fail_first_n_lookups(tm1, 1)
+        await _admit_answer(agent1, "root_c07_once", "q_c07_once", "msg_c07_1")
+        assert await continue_main_lane(agent1) is True
+        assert await continue_main_lane(agent1) is True
+        assert len(turns1) == 1
+        assert turns1[0] == (ProgressState.IN_PROGRESS, [])
+        assert tm1.is_waiting_on_task_query("root_c07_once") is False
+        assert list(tm1.task_state.task_queue) == []
+        assert list(agent1.deferred_inbox.messages) == []
+        assert any(
+            "task_query_turn_claim_refused" in rec.getMessage()
+            and "task_id=root_c07_once" in rec.getMessage()
+            and "task_query_id=q_c07_once" in rec.getMessage()
+            and "reason=cancellation_check_failed_requeued" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # Case 2: Both initial fail-closed check AND confirming fail_closed=False lookup fail;
+        # the task is still queued and runs once when the queue's own claim succeeds.
+        agent2, tm2, turns2 = _wire_waiting_parent(
+            "c07_twice.db", "root_c07_twice", "q_c07_twice"
+        )
+        _fail_first_n_lookups(tm2, 2)
+        await _admit_answer(agent2, "root_c07_twice", "q_c07_twice", "msg_c07_2")
+        assert await continue_main_lane(agent2) is True
+        assert await continue_main_lane(agent2) is True
+        assert len(turns2) == 1
+        assert turns2[0] == (ProgressState.IN_PROGRESS, [])
+        assert tm2.is_waiting_on_task_query("root_c07_twice") is False
+        assert list(tm2.task_state.task_queue) == []
+
+        # Case 3: Confirming lookup fails for a REALLY stopped WAITING parent; it is queued
+        # as unconfirmed, and the queue's own claim still checks for the stop and blocks it.
+        agent3, tm3, turns3 = _wire_waiting_parent(
+            "c07_stopped_twice.db", "root_c07_stopped", "q_c07_stopped"
+        )
+        tm3.record_execution_graph_cancelled(
+            root_task_id="root_c07_stopped",
+            task_ids=["root_c07_stopped"],
+            canonical_user_id="usr_alice",
+            command_id="stop_c07_1",
+            reason="Stopped by user.",
+            cancelled_at=NOW.isoformat(),
+        )
+        _fail_first_n_lookups(tm3, 2)
+        await _admit_answer(agent3, "root_c07_stopped", "q_c07_stopped", "msg_c07_3")
+        assert await continue_main_lane(agent3) is True
+        assert await continue_main_lane(agent3) is True
+        assert turns3 == []
+        assert tm3.task_state.current_in_progress_task_id is None
+
+        # Case 4: Confirmed cancellation (healthy store) refuses without requeueing and logs.
+        caplog.clear()
+        agent4, tm4, turns4 = _wire_waiting_parent(
+            "c07_confirmed_stop.db", "root_c07_confirmed", "q_c07_confirmed"
+        )
+        tm4.record_execution_graph_cancelled(
+            root_task_id="root_c07_confirmed",
+            task_ids=["root_c07_confirmed"],
+            canonical_user_id="usr_alice",
+            command_id="stop_c07_2",
+            reason="Stopped by user.",
+            cancelled_at=NOW.isoformat(),
+        )
+        await _admit_answer(
+            agent4, "root_c07_confirmed", "q_c07_confirmed", "msg_c07_4"
+        )
+        assert await continue_main_lane(agent4) is True
+        assert turns4 == []
+        assert tm4.get_task_info("root_c07_confirmed").state == ProgressState.WAITING
+        assert list(tm4.task_state.task_queue) == []
+        assert any(
+            "task_query_turn_claim_refused" in rec.getMessage()
+            and "task_id=root_c07_confirmed" in rec.getMessage()
+            and "task_query_id=q_c07_confirmed" in rec.getMessage()
+            and "reason=execution_cancelled" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # Case 5: Terminal parent refuses without requeueing and logs task_id, task_query_id and reason.
+        caplog.clear()
+        agent5, tm5, turns5 = _wire_waiting_parent(
+            "c07_terminal.db", "root_c07_terminal", "q_c07_terminal"
+        )
+        tm5.update_main_task_state("root_c07_terminal", ProgressState.CANCELLED, NOW.isoformat())
+        await _admit_answer(
+            agent5, "root_c07_terminal", "q_c07_terminal", "msg_c07_5"
+        )
+        assert await continue_main_lane(agent5) is True
+        assert turns5 == []
+        assert tm5.get_task_info("root_c07_terminal").state == ProgressState.CANCELLED
+        assert list(tm5.task_state.task_queue) == []
+        assert any(
+            "task_query_turn_claim_refused" in rec.getMessage()
+            and "task_id=root_c07_terminal" in rec.getMessage()
+            and "task_query_id=q_c07_terminal" in rec.getMessage()
+            and "reason=task_terminal:cancelled" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+    asyncio.run(_run())

@@ -1152,22 +1152,88 @@ async def _peer_question_already_handled(self: Any, question_id: str) -> bool:
     return False
 
 
+def _is_confirmed_execution_cancelled(task_manager: Any, task_id: str) -> bool:
+    """Return True only when durable cancellation is confirmed without failing closed."""
+
+    is_cancelled_fn = getattr(task_manager, "is_execution_cancelled", None)
+    if not callable(is_cancelled_fn):
+        return False
+    try:
+        params = inspect.signature(is_cancelled_fn).parameters
+        supports_fail_closed = "fail_closed" in params or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+    except (TypeError, ValueError):
+        supports_fail_closed = True
+    try:
+        if supports_fail_closed:
+            return bool(is_cancelled_fn(task_id, fail_closed=False))
+        return bool(is_cancelled_fn(task_id))
+    except Exception as exc:
+        logger = getattr(task_manager, "logger", None)
+        if logger is not None:
+            logger.warning(
+                "Confirming cancellation lookup failed while handling TaskQuery claim refusal; "
+                "treating stop as unconfirmed. event=task_query_claim_cancel_confirm_failed "
+                "task_id=%s error_type=%s",
+                task_id,
+                type(exc).__name__,
+            )
+        return False
+
+
+def _requeue_parent_after_unconfirmed_claim_refusal(
+    task_manager: Any,
+    parent_task_id: str,
+    now_ts: str,
+) -> str:
+    """Leave a live task runnable when claim refusal is not a confirmed cancellation."""
+
+    live: Optional[TaskInfo] = task_manager.get_task_info(parent_task_id)
+    if live is None:
+        return "task_missing"
+    if task_manager.is_terminal_state(live.state):
+        return f"task_terminal:{live.state.value}"
+    if _is_confirmed_execution_cancelled(task_manager, parent_task_id):
+        return "execution_cancelled"
+    if live.state != ProgressState.ACCEPTED and not task_manager.update_main_task_state(
+        parent_task_id,
+        ProgressState.ACCEPTED,
+        now_ts,
+    ):
+        after_move: Optional[TaskInfo] = task_manager.get_task_info(parent_task_id)
+        if after_move is None:
+            return "task_missing"
+        if task_manager.is_terminal_state(after_move.state):
+            return f"task_terminal:{after_move.state.value}"
+        return "requeue_state_rejected"
+    if task_manager.enqueue_task(parent_task_id, front=True):
+        return "cancellation_check_failed_requeued"
+    return "cancellation_check_failed_not_enqueued"
+
+
 def _claim_parent_for_task_query_turn(
     task_manager: Any,
     parent_task_id: str,
     now_ts: str,
-) -> Optional[TaskInfo]:
+) -> tuple[Optional[TaskInfo], Optional[str]]:
     """Claim ``parent_task_id`` as ``IN_PROGRESS`` on the task lane before running its query-answer turn.
 
     Must run on ``task_manager.operations_runtime``. Refuses missing, terminal, or
-    cancelled tasks, and moves ``WAITING`` / ``PAUSED`` / ``ACCEPTED`` parents to
-    ``IN_PROGRESS`` (removing any queued priority-steering entry atomically and
-    claiming the main slot only when the task belongs to ``MAIN_LANE``).
+    confirmed-cancelled tasks, and moves ``WAITING`` / ``PAUSED`` / ``ACCEPTED``
+    parents to ``IN_PROGRESS`` (removing any queued priority-steering entry
+    atomically and claiming the main slot only when the task belongs to
+    ``MAIN_LANE``). When a transient cancellation-store error causes fail-closed
+    refusal for a live task, leaves the task runnable (``ACCEPTED`` +
+    ``enqueue_task(front=True)``) so the next drain retries the claim instead of
+    stranding an already-recorded answer.
     """
 
     current: Optional[TaskInfo] = task_manager.get_task_info(parent_task_id)
-    if current is None or task_manager.is_terminal_state(current.state):
-        return None
+    if current is None:
+        return None, "task_missing"
+    if task_manager.is_terminal_state(current.state):
+        return None, f"task_terminal:{current.state.value}"
     if current.state in {
         ProgressState.WAITING,
         ProgressState.PAUSED,
@@ -1178,12 +1244,20 @@ def _claim_parent_for_task_query_turn(
             ProgressState.IN_PROGRESS,
             now_ts,
         ):
-            return None
+            reason = _requeue_parent_after_unconfirmed_claim_refusal(
+                task_manager, parent_task_id, now_ts
+            )
+            return None, reason
         refreshed: Optional[TaskInfo] = task_manager.get_task_info(parent_task_id)
-        return refreshed
+        if refreshed is None:
+            return None, "task_missing"
+        return refreshed, None
     if task_manager.is_execution_cancelled(parent_task_id):
-        return None
-    return current
+        reason = _requeue_parent_after_unconfirmed_claim_refusal(
+            task_manager, parent_task_id, now_ts
+        )
+        return None, reason
+    return current, None
 
 
 async def _handle_task_query_message(
@@ -1864,12 +1938,21 @@ async def _handle_task_query_for_parent(
                     timestamp=now_ts,
                 )
 
-        claimed_parent_info = await self.task_manager.operations_runtime.run(
+        claimed_parent_info, claim_refusal_reason = await self.task_manager.operations_runtime.run(
             partial(_claim_parent_for_task_query_turn, self.task_manager),
             parent_task_id,
             now_ts,
         )
         if claimed_parent_info is None:
+            self.logger.warning(
+                "Refused parent task claim for TaskQuery response turn. "
+                "event=task_query_turn_claim_refused agent_id=%s task_id=%s "
+                "task_query_id=%s reason=%s",
+                self.id,
+                parent_task_id,
+                task_query_msg.task_query_id,
+                claim_refusal_reason or "unknown",
+            )
             return
         parent_task_info = claimed_parent_info
 
