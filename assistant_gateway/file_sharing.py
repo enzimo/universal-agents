@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import stat
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -77,6 +78,7 @@ RECEIVED_DIRNAME = "received"
 MAX_DELIVERY_BYTES = 256 * 1024 * 1024
 SHARE_LEVELS = {"read": AccessLevel.READ, "write": AccessLevel.WRITE, "change": AccessLevel.WRITE}
 MAX_SHARE_HOURS = 24 * 365
+_HASH_CHUNK_BYTES = 1024 * 1024
 
 
 class FileSharingRefused(ValueError):
@@ -103,6 +105,16 @@ class OwnItem:
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_of_open_file(descriptor: int) -> str:
+    """The SHA-256 of an open file, read in pieces from its start."""
+
+    digest = hashlib.sha256()
+    with os.fdopen(os.dup(descriptor), "rb") as reader:
+        while chunk := reader.read(_HASH_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class GatewayFileSharing:
@@ -375,7 +387,7 @@ class GatewayFileSharing:
         if contract_digest(plan) != request.change.plan_digest:
             raise HandDownRefused("The delivery's plan does not match what was reviewed; ask to send it again.")
         item = OwnItem(tuple(plan["source_parts"]), True, int(plan["size"]))
-        data = self._read(item)
+        data = self._read_sent(item)
         if _sha256(data) != plan["sha256"]:
             raise HandDownRefused("The file changed after it was sent for approval; send it again.")
         sender, recipient = str(plan["sender_person_id"]), str(plan["recipient_person_id"])
@@ -403,6 +415,11 @@ class GatewayFileSharing:
                 if kept is None:
                     if isinstance(exc, AccessStoreConflict):
                         raise HandDownRefused(str(exc)) from exc
+                    if isinstance(exc, FileSharingRefused):
+                        # The copy could not be written (a link or a file is in the way in
+                        # received/, or the name is taken too often). The Inbox shows only
+                        # HandDownRefused; the folder is named as people know it.
+                        raise HandDownRefused(str(exc).replace(f"{self._workspaces}{os.sep}", "")) from exc
                     raise
                 return kept  # reconciliation already finished the delivery
             applied = kept
@@ -463,6 +480,34 @@ class GatewayFileSharing:
         except UnsafePath as exc:
             raise FileSharingRefused(f"{'/'.join(item.parts[2:])} cannot be read safely: {exc}") from exc
 
+    def _read_sent(self, item: OwnItem) -> bytes:
+        """The sent file's content when its delivery is approved; a refusal the Inbox shows when it cannot be read.
+
+        The sender may have deleted, moved or replaced the file since asking.
+        That is something the reviewer acts on (deny, or ask for it again), so
+        it is ``HandDownRefused`` like a changed file, and the request keeps
+        waiting. The reviewer is another person: the message names the file
+        only, never where it lies in the sender's folder.
+        """
+
+        try:
+            return safe_open.read_bytes(self._workspaces, item.parts, max_bytes=MAX_DELIVERY_BYTES)
+        except UnsafePath as exc:
+            logger.warning(
+                "An approved file delivery was refused because the sent file cannot be read. "
+                "event=file_delivery_source_unreadable path=%s reason=%s",
+                "/".join(item.parts),
+                exc.reason,
+            )
+            name = item.parts[-1]
+            if exc.reason == safe_open.REASON_NOT_FOUND:
+                raise HandDownRefused(
+                    f"{name} is no longer where it was sent from; ask the sender to send it again."
+                ) from exc
+            raise HandDownRefused(
+                f"{name} can no longer be read safely; ask the sender to send it again."
+            ) from exc
+
     def _write_new(
         self, folder: tuple[str, ...], name: str, data: bytes,
         *, before_write: Callable[[tuple[str, ...], int, bytes], None] | None = None,
@@ -486,17 +531,25 @@ class GatewayFileSharing:
         raise FileSharingRefused(f"Too many files called {name} already; rename it first.")
 
     def _remove_original(self, item: OwnItem, sha256: str) -> None:
-        """Remove the sender's file after a move, only while it still has the content that was sent."""
+        """Remove the sender's file after a move, only while it is still the file that was sent.
+
+        The sender's other work runs at the same time and may save a new
+        version in its place. So the content is checked on the open file, and
+        the removal names that file (device, inode and change times): a file
+        that replaced it, or was written to, between the check and the removal
+        is kept, never deleted unsent.
+        """
 
         try:
-            current = safe_open.read_bytes(self._workspaces, item.parts, max_bytes=MAX_DELIVERY_BYTES)
-            if _sha256(current) != sha256:
+            with safe_open.opened_file(self._workspaces, item.parts) as (descriptor, info):
+                identity = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+                # A file that outgrew what can be sent is not the one that was sent; it is not read.
+                unchanged = info.st_size <= MAX_DELIVERY_BYTES and _sha256_of_open_file(descriptor) == sha256
+            if not unchanged or not safe_open.remove_file(self._workspaces, item.parts, expected_identity=identity):
                 logger.warning(
                     "The original changed after it was sent, so it was kept. event=file_move_original_kept path=%s",
                     "/".join(item.parts),
                 )
-                return
-            safe_open.remove_file(self._workspaces, item.parts)
         except UnsafePath as exc:
             logger.warning(
                 "The original could not be removed after a move. event=file_move_original_kept path=%s reason=%s",

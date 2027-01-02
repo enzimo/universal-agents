@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -157,7 +158,12 @@ class GatewayHistoryCleanup:
         self._team_id = team_id
         self._storage = storage
         self._state_store = state_store
-        self._uploads_dir = uploads_dir
+        # Uploads are recorded by their real path (inbound_attachments resolves the folder
+        # before it writes), and remove_recorded_files compares paths as written. So the
+        # folder is resolved here too, as upload retention, person departure and the
+        # staged-file reader do: where state/uploads is a link to another disk, every
+        # upload otherwise counts as outside the folder and the order is retried forever.
+        self._uploads_dir = Path(os.path.realpath(uploads_dir))
         self._proactive_session_key = proactive_session_key
         self._send_notice_once = send_notice_once
         self._clock = clock
