@@ -618,7 +618,18 @@ def _chat_model_params(config: StrandsModelFactoryConfig, *, provider: str) -> d
         ):
             params["reasoning_effort"] = "none"
     elif config.reasoning_effort:
-        params["reasoning_effort"] = str(config.reasoning_effort)
+        if provider == "gemini":
+            # Native google.genai.types.GenerateContentConfig forbids extra keys
+            # (including reasoning_effort); omitting it avoids a guaranteed
+            # ValidationError on every call when default reasoning_effort is set.
+            logger.warning(
+                "event=model_parameter_omitted provider=%s model_id=%s "
+                "parameter=reasoning_effort reason=unsupported_native_gemini_parameter",
+                provider,
+                config.model_id,
+            )
+        else:
+            params["reasoning_effort"] = str(config.reasoning_effort)
     return params
 
 
