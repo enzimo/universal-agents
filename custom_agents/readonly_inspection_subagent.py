@@ -55,7 +55,7 @@ from custom_agents.prompt_caching import (
     build_upkeep_strands_model,
     clone_model_without_cache_config,
 )
-from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
+from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop, refuse_unfinished_reply
 from custom_agents.token_estimation import estimate_tokens
 from custom_agents.tool_script_runtime import check_call, execute_call
 from custom_agents.turn_provenance import (
@@ -1011,6 +1011,7 @@ async def run_readonly_inspection(
             ),
             timeout=clamped.timeout_seconds,
         )
+        refuse_unfinished_reply(result, child_tool_stop, logger)
         metrics_usage = _extract_result_metrics_usage(result)
         if metrics_usage is not None:
             run.input_tokens, run.output_tokens, run.total_tokens = metrics_usage

@@ -224,7 +224,8 @@ For each change, define a verification plan that matches that strategy. Generate
   (`nightly-checks.yml`) and when started by hand (both without the upgrade tests
   and image stages, unless `release_checks` is ticked in a manual run):
   pull requests and branch pushes start none, so run the relevant tests locally
-  before pushing.
+  before pushing. A release candidate does not repeat checks the nightly run passed
+  on the same commit in the last seven days; that pass counts as its result.
 - Interpret release requests as semantic-version increments from the current
   `VERSION`: patch increments `X.Y.N` to `X.Y.(N+1)`; minor increments
   `X.N.Y` to `X.(N+1).0`; major increments `N.X.Y` to `(N+1).0.0`. Do not infer

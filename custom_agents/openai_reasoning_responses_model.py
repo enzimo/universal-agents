@@ -12,10 +12,11 @@ subscription, and explicit LiteLLM Responses routes by
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2
 import openai
 
 from custom_agents.openai_output_comparison import (
@@ -40,6 +41,9 @@ logger = logging.getLogger(__name__)
 
 _MODEL_STATE_OUTPUT_BATCHES = "universal_agents_openai_reasoning_output_batches"
 _ENCRYPTED_REASONING_INCLUDE = "reasoning.encrypted_content"
+# Chat Completions finish reasons, which Strands' ``_format_chunk`` turns into stop reasons.
+_FINISH_CUT_OFF = "length"
+_FINISH_FILTERED = "content_filter"
 
 
 class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
@@ -301,6 +305,49 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                 exc,
             )
 
+    def _incomplete_finish_reason(self, response: Any, tool_calls: Iterable[dict[str, str]]) -> str:
+        """Why a ``response.incomplete`` reply ended early, as a finish reason; never a finished one.
+
+        Its tool calls may have half their arguments, so none may run, whatever
+        else the reply holds. Strands acts on the finish reason alone: it puts a
+        note in place of each call after ``length`` and drops the whole reply
+        after ``content_filter``. A reason this adapter does not know counts as
+        cut off.
+        """
+
+        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        finish_reason = _FINISH_FILTERED if reason == "content_filter" else _FINISH_CUT_OFF
+        logger.warning(
+            "The provider ended the reply before it was complete, so its tool calls do not run. "
+            "event=openai_response_incomplete model_id=%s response_id=%s reason=%s finish_reason=%s "
+            "tool_calls_not_run=%s",
+            self.config.get("model_id"),
+            getattr(response, "id", None),
+            reason,
+            finish_reason,
+            [call["name"] for call in tool_calls],
+        )
+        return finish_reason
+
+    def _ended_without_final_event(self, response: Any, tool_calls: Iterable[dict[str, str]]) -> openai.APIConnectionError:
+        """The error for a stream that closed before saying how the reply ended.
+
+        What arrived may stop anywhere, so it is neither an answer nor a tool
+        call to run. This is the error the SDK raises, with the same cause, when
+        the connection drops in the middle of a reply, so both are handled the
+        same way: the provider counts as unreachable.
+        """
+
+        logger.warning(
+            "The model's reply stopped arriving before its final event, so the reply is not used. "
+            "event=openai_response_no_final_event model_id=%s tool_calls_not_run=%s",
+            self.config.get("model_id"),
+            [call["name"] for call in tool_calls],
+        )
+        error = openai.APIConnectionError(request=response.response.request)
+        error.__cause__ = httpx2.RemoteProtocolError("The model's reply stream ended before its final event.")
+        return error
+
     async def stream(
         self,
         messages: Messages,
@@ -334,7 +381,7 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                 unindexed_completed_output_items: list[dict[str, Any]] = []
                 final_usage = None
                 data_type: str | None = None
-                stop_reason: str | None = None
+                incomplete_finish_reason: str | None = None
 
                 async for event in response:
                     event_type = getattr(event, "type", None)
@@ -370,6 +417,23 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                             yield chunk
                         delta = getattr(event, "delta", None)
                         if isinstance(delta, str):
+                            yield self._format_chunk(
+                                {
+                                    "chunk_type": "content_delta",
+                                    "data_type": "text",
+                                    "data": delta,
+                                }
+                            )
+                    elif event_type in ("response.refusal.delta", "response.refusal.done"):
+                        if incomplete_finish_reason is None:
+                            incomplete_finish_reason = _FINISH_FILTERED
+                        delta = getattr(event, "delta", None)
+                        if isinstance(delta, str) and delta:
+                            chunks, data_type = self._stream_switch_content(
+                                "text", data_type
+                            )
+                            for chunk in chunks:
+                                yield chunk
                             yield self._format_chunk(
                                 {
                                     "chunk_type": "content_delta",
@@ -433,23 +497,10 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                     elif event_type == "response.incomplete":
                         terminal_response = getattr(event, "response", None)
                         final_usage = getattr(terminal_response, "usage", None)
-                        completed_output_items = self._ordered_completed_output_items(
-                            completed_output_items_by_index,
-                            unindexed_completed_output_items,
+                        # Not kept for replay: its tool calls never get a next turn.
+                        incomplete_finish_reason = self._incomplete_finish_reason(
+                            terminal_response, tool_calls.values()
                         )
-                        self._remember_output_batch(
-                            model_state,
-                            terminal_response,
-                            completed_output_items,
-                        )
-                        incomplete_details = getattr(
-                            terminal_response, "incomplete_details", None
-                        )
-                        if (
-                            getattr(incomplete_details, "reason", None)
-                            == "max_output_tokens"
-                        ):
-                            stop_reason = "length"
                         break
                     elif event_type == "response.completed":
                         terminal_response = getattr(event, "response", None)
@@ -464,6 +515,8 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                             completed_output_items,
                         )
                         break
+                else:
+                    raise self._ended_without_final_event(response, tool_calls.values())
             except (openai.APIError, _OpenAIResponsesStreamError) as error:
                 error_kind = classify_openai_error(error)
                 if error_kind == "throttling":
@@ -502,12 +555,8 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                     {"chunk_type": "content_stop", "data_type": "tool"}
                 )
 
-            finish_reason = (
-                "tool_calls"
-                if tool_calls
-                else "length"
-                if stop_reason == "length"
-                else "stop"
+            finish_reason = incomplete_finish_reason or (
+                "tool_calls" if tool_calls else "stop"
             )
             yield self._format_chunk(
                 {"chunk_type": "message_stop", "data": finish_reason}

@@ -485,6 +485,10 @@ def _extract_result_mapping(tool_result: Any) -> Optional[Mapping[str, Any]]:
     return None
 
 
+# The ``status`` of the stub for an oversized result that could not be saved.
+UNSAVED_RESULT_STATUS = "shortened_not_saved"
+
+
 def _is_offloaded_tool_result(tool_result: Any) -> bool:
     """Whether ``tool_result`` was replaced by ``TaskAwareToolResultOffloader`` with an offload stub."""
 
@@ -493,6 +497,7 @@ def _is_offloaded_tool_result(tool_result: Any) -> bool:
         payload.get("offloaded") is True
         or bool(payload.get("artifact_manifest_path"))
         or bool(payload.get("manifest_path"))
+        or payload.get("status") == UNSAVED_RESULT_STATUS
     ):
         return True
     if isinstance(tool_result, Mapping):

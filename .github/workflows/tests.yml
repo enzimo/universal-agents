@@ -30,12 +30,23 @@ defaults:
     shell: rtk proxy bash --noprofile --norc -e -o pipefail {0}
 
 jobs:
+  nightly:
+    # Only a release candidate leaves out checks that passed on its commit at night.
+    # Skipped or failed, this has no output and every check below runs.
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/nightly-pass.yml
+    permissions:
+      actions: read
+      contents: read
+
   docs-image-build:
-    # A cold build takes 26 minutes and only a release needs it, so a manual run
-    # leaves it out unless asked.
-    if: (github.event_name == 'push' || inputs.release_checks)
+    # On release-candidate tag pushes, publish-container.yml already builds
+    # Dockerfile.bundle (including user-docs-builder and rust-tools-builder) on
+    # ua-heavy and ua-macos, so run this standalone stage check only when
+    # explicitly requested via workflow_dispatch(release_checks=true).
+    if: inputs.release_checks
     runs-on: [self-hosted, Linux, X64, ua-heavy, ua-linux]
-    # Dockerfile and Dockerfile.bundle hold the same two stages, which
+    # Dockerfile and Dockerfile.bundle hold the same builder stages, which
     # tests/test_ci_test_profiles.py checks, so building one file covers both.
     timeout-minutes: 30
     steps:
@@ -62,7 +73,8 @@ jobs:
           docker run --rm --label "com.universalagents.ci.job=$UA_CI_ID" "ua-ci-rust:$UA_CI_ID" /src/target/release/ua-telemetry --version
 
   runtime-install:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
     timeout-minutes: 30
     steps:
@@ -76,11 +88,6 @@ jobs:
           python-version: "3.13"
       - name: Make disposable Python work with isolated child processes
         run: '"$UA_CI_PYTHON" .github/runner/relocate_python.py'
-      - name: Create disposable Python environment
-        run: |
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
       - name: Install runtime without development dependencies
         run: |
           python -m venv .ci-runtime
@@ -90,16 +97,19 @@ jobs:
         run: .ci-runtime/bin/python scripts/verify_runtime_install.py
 
   fast:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     strategy:
       fail-fast: false
       matrix:
         # The upgrade tests repeat the fast ones on the previous minor version's
-        # databases, so a manual run leaves them out unless asked.
-        profile: ${{ fromJSON((github.event_name == 'push' || inputs.release_checks) && '["fast", "upgrade"]' || '["fast"]') }}
+        # databases, so a manual run leaves them out unless asked. The nightly checks
+        # never run them, so a release candidate always does.
+        profile: ${{ fromJSON(needs.nightly.outputs.passed == 'true' && '["upgrade"]' || (github.event_name == 'push' || inputs.release_checks) && '["fast", "upgrade"]' || '["fast"]') }}
     # Each profile gets its own budget: one suite plus setup and cleanup
     # took 63 minutes on the shared runner. Never run both within that budget.
     # Checks that do not depend on the database run once, in the fast profile.
@@ -121,7 +131,11 @@ jobs:
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
       - name: Ensure pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
       - name: Build Cedar evaluator
         run: cargo build --locked --workspace
       - name: Validate the shipped access policies
@@ -153,14 +167,15 @@ jobs:
         if: matrix.profile == 'fast'
         run: python -m unittest discover -s .github/runner -v
       - name: Run hermetic test profile
-        # Report the first failure before a later timeout can hide its details.
+        # Ten failures, so one run shows more than one problem but stops when everything
+        # is broken. tests/conftest.py prints each at once, before a timeout can hide it.
         env:
           # One process used about one of the host's 12 threads. Memory sets
           # the limit: each process needs about 1.5 GB of the runner's 8 GB.
           UA_TEST_PROCESSES: "4"
         run: >-
           .github/runner/with_memory_tmp.sh 2g
-          ./scripts/run_tests.sh "${{ matrix.profile }}" -q -x --tb=short --durations=20
+          ./scripts/run_tests.sh "${{ matrix.profile }}" -q --maxfail=10 --tb=short --durations=20
           -o tmp_path_retention_policy=failed
       # Verification above is mandatory. Archiving its evidence is optional.
       - name: Upload reviewed skill-installation evidence
@@ -178,7 +193,8 @@ jobs:
         run: echo "::warning::The skill-installation evidence archive could not be uploaded. See the upload step for the cause. Canary and test failures still fail this job."
 
   photon-sidecar:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
     timeout-minutes: 30
     steps:
@@ -195,13 +211,18 @@ jobs:
         working-directory: assistant_gateway/interactive_apps/photon_sidecar
         run: npm ci --no-audit --no-fund
       - name: Test browser page lifecycle
-        run: node --test tests/browser_lifecycle.test.mjs tests/access_inbox.test.mjs tests/access_map.test.mjs tests/chat_links.test.mjs tests/chat_delivery.test.mjs tests/chat_attachments.test.mjs tests/workflow_page.test.mjs tests/config_editor.test.mjs tests/knowledge_page.test.mjs tests/settings_support.test.mjs tests/team_transfer_review.test.mjs tests/chat_thread_list.test.mjs tests/chat_thread_menu.test.mjs tests/chat_thread_preview.test.mjs tests/chat_thread_status.test.mjs tests/agent_trail.test.mjs tests/broker_card_bridge.test.mjs tests/broker_card.test.mjs tests/memory_controls.test.mjs
+        run: |
+          shopt -s nullglob
+          js_tests=(tests/*.test.mjs tests/*.test.cjs)
+          test "${#js_tests[@]}" -gt 0
+          node --test "${js_tests[@]}"
       - name: Test Photon sidecar
         working-directory: assistant_gateway/interactive_apps/photon_sidecar
         run: npm test
 
   knowledge-ui:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
     timeout-minutes: 30
     steps:
@@ -227,10 +248,12 @@ jobs:
           test -z "$(git status --porcelain -- assistant_gateway/onboarding_web/assets/knowledge_app knowledge_ui/bundle-manifest.json)"
 
   nats-live:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     timeout-minutes: 45
     steps:
       - name: Require managed local runner
@@ -249,9 +272,13 @@ jobs:
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
       - name: Ensure pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
       - name: Build Cedar evaluator
-        run: cargo build --locked --workspace
+        run: cargo build --locked -p ua-cedar-authorizer
       - name: Install dependencies
         run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Write the partition mappings for the live NATS server
@@ -290,16 +317,23 @@ jobs:
           PY
       - name: Run live NATS profile
         # 8g is room for what the tests' own NATS servers reserve; they use under 1 GB.
+        # Every live NATS test isolates streams via OwnedStreams + unique team ids
+        # or starts its own nats-server; three workers overlap real-time lease waits
+        # within the runner's 8 GB memory limit.
+        env:
+          UA_TEST_PROCESSES: "3"
         run: >-
           .github/runner/with_memory_tmp.sh 8g
-          ./scripts/run_tests.sh live-nats -q -x --tb=short --durations=20
+          ./scripts/run_tests.sh live-nats -q --maxfail=10 --tb=short --durations=20
           -o tmp_path_retention_policy=failed
 
   postgres-live:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     # Shared-disk contention can push the full profile past the old 30-minute
     # total budget. Include dependency setup and mandatory runner cleanup.
     timeout-minutes: 45
@@ -320,24 +354,30 @@ jobs:
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
       - name: Ensure pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
-      - name: Build Cedar evaluator
-        run: cargo build --locked --workspace
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
+      - name: Build Cedar and telemetry binaries
+        run: cargo build --locked -p ua-cedar-authorizer -p ua-telemetry
       - name: Install dependencies
         run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Start PostgreSQL with pull retries
         run: |
           touch "$UA_CI_CACHE/docker-used"
-          for attempt in 1 2 3; do
-            if docker pull postgres:18-alpine; then
-              break
-            fi
-            if [ "${attempt}" -eq 3 ]; then
-              echo "PostgreSQL image pull failed after ${attempt} attempts." >&2
-              exit 1
-            fi
-            sleep "$((attempt * 5))"
-          done
+          if ! docker image inspect postgres:18-alpine >/dev/null 2>&1; then
+            for attempt in 1 2 3; do
+              if docker pull postgres:18-alpine; then
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "PostgreSQL image pull failed after ${attempt} attempts." >&2
+                exit 1
+              fi
+              sleep "$((attempt * 5))"
+            done
+          fi
           mkdir -p "$RUNNER_TEMP/pg-ssl"
           python - <<'PY'
           import datetime, os
@@ -469,10 +509,13 @@ jobs:
         timeout-minutes: 25
         # Every test marked postgres: the Postgres variants of the storage,
         # runtime recovery, snapshot and schedule-worker transaction tests,
-        # and the knowledge store and curation tests.
+        # and the knowledge store and curation tests. Each xdist worker gets its
+        # own database via tests/postgres_worker_isolation.py.
+        env:
+          UA_TEST_PROCESSES: "3"
         run: >-
           .github/runner/with_memory_tmp.sh 2g
-          python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+          ./scripts/run_tests.sh postgres -q --maxfail=10 --tb=short --show-capture=no --durations=20
           -o tmp_path_retention_policy=failed
       - name: Verify all PostgreSQL test steps succeeded
         id: verify-postgres-tests

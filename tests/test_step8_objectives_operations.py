@@ -1515,7 +1515,8 @@ def test_postgres_objective_lifecycle_lock_commits_and_never_stays_idle_in_trans
             with connect_postgres(storage.postgres_dsn) as observer:
                 rows = observer.execute(
                     "SELECT state, query FROM pg_stat_activity "
-                    "WHERE pid <> pg_backend_pid() AND state = 'idle in transaction' "
+                    "WHERE pid <> pg_backend_pid() AND datname = current_database() "
+                    "AND state = 'idle in transaction' "
                     "AND query LIKE '%pg_try_advisory_lock%'"
                 ).fetchall()
                 assert rows == []

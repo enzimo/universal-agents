@@ -55,8 +55,15 @@ jobs:
     needs: needed
     if: needs.needed.outputs.run == 'true'
     uses: ./.github/workflows/tests.yml
+    # nightly-pass.yml, which both call for release candidates, needs actions: read.
+    permissions:
+      actions: read
+      contents: read
 
   security:
     needs: needed
     if: needs.needed.outputs.run == 'true'
     uses: ./.github/workflows/security-quality.yml
+    permissions:
+      actions: read
+      contents: read

@@ -1,0 +1,52 @@
+name: Nightly Pass
+
+# Answers one question for tests.yml and security-quality.yml: did the nightly
+# checks pass on exactly this commit in the last seven days? A release candidate
+# then leaves out what that night already ran. Only release-candidate tags ask;
+# nights and runs started by hand always run everything they cover.
+#
+# Seven days, because the same commit can start failing without changing: a date
+# in a test passes, or the runner is updated. The earliest pass counts, since a
+# later night that skipped the commit also ends in success without testing it.
+on:
+  workflow_call:
+    outputs:
+      passed:
+        description: "'true' when the nightly checks passed on this commit in the last seven days"
+        value: ${{ jobs.lookup.outputs.passed }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: rtk proxy bash --noprofile --norc -e -o pipefail {0}
+
+jobs:
+  lookup:
+    runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
+    timeout-minutes: 10
+    permissions:
+      # Read the earlier runs of nightly-checks.yml.
+      actions: read
+    outputs:
+      passed: ${{ steps.lookup.outputs.passed }}
+    steps:
+      - name: Require managed local runner
+        run: node -e "if (process.env.UA_CI_HOOK_VERSION !== '1' || process.env.UA_CI_PUBLIC_JOB_POLICY_VERSION !== '1' || process.env.UA_CI_BUILD_CACHE_VERSION !== '1') throw new Error('Install the reviewed CI cleanup hooks before running jobs')"
+      - name: Look for a nightly pass of this commit
+        id: lookup
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/nightly-checks.yml/runs?head_sha=$GITHUB_SHA&branch=main&status=success&per_page=100"
+          if ! pass="$(gh api "$runs" --jq '[.workflow_runs[]] | min_by(.created_at) | select(. != null and (.created_at | fromdateiso8601) > now - 7 * 86400) | .html_url')"; then
+            echo "::warning::The nightly results of commit $GITHUB_SHA could not be read, so every check runs."
+            pass=""
+          fi
+          if [ -n "$pass" ]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::The nightly checks passed on commit $GITHUB_SHA, so the checks they ran are not repeated: $pass"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
