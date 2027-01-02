@@ -30,10 +30,10 @@ use crate::storage::{
     REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RetentionTable,
     RootDelegationSummary, SqlActionAggregation, SqlDialect, SqlFailoverPair, SqlSpanCounts,
     SqlToolDenialOpRow, SqlToolErrorKindRow, SqlToolOutcomeRow, SqlUsageAggregation,
-    SqlUsageGroupRow, StorageError, TableRowCounts, TelemetryQueryFilter,
-    TelemetryVisibilityFilter, TraceStamp, TraceStampLookup, UsageGroupBy,
-    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, parse_span_json_fields,
-    plan_retroactive_update, reconstruct_activity_event,
+    SqlUsageGroupRow, StorageError, TURN_CACHE_READS_KNOWN_SQL, TURN_INPUT_TOKENS_SQL,
+    TableRowCounts, TelemetryQueryFilter, TelemetryVisibilityFilter, TraceStamp, TraceStampLookup,
+    UsageGroupBy, aggregate_root_delegations, canonical_schema_sql, decide_span_stamp,
+    parse_span_json_fields, plan_retroactive_update, reconstruct_activity_event,
 };
 use deadpool_postgres::{
     Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime, Timeouts, Transaction,
@@ -2395,11 +2395,12 @@ impl PostgresStore {
         filter: TelemetryQueryFilter,
     ) -> Result<Vec<TelemetryTurnRecord>, StorageError> {
         let client = self.get_client().await?;
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT turn_id, ingest_seq, created_at, team_id, owner_canonical_user_id,
                     visibility_scope, conversation_id, top_level_task_id, task_id,
                     parent_task_id, objective_id, schedule_id, agent_id, agent_name,
-                    named_agent_type, provider, model_id, usage_status, input_tokens,
+                    named_agent_type, provider, model_id, usage_status,
+                    CASE WHEN input_tokens IS NOT NULL THEN {TURN_INPUT_TOKENS_SQL} END,
                     output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
                     reasoning_tokens, latency_ms, first_token_ms, cycle_count,
                     tool_call_count, failover_occurred, failover_from_model,
@@ -2942,7 +2943,7 @@ impl PostgresStore {
                     COALESCE(SUM(CASE WHEN usage_status = 'observed' THEN 1 ELSE 0 END), 0)::BIGINT,
                     COALESCE(SUM(CASE WHEN usage_status = 'partial' THEN 1 ELSE 0 END), 0)::BIGINT,
                     COALESCE(SUM(CASE WHEN usage_status = 'missing' THEN 1 ELSE 0 END), 0)::BIGINT,
-                    COALESCE(SUM(COALESCE(input_tokens, 0)), 0)::BIGINT,
+                    COALESCE(SUM({TURN_INPUT_TOKENS_SQL}), 0)::BIGINT,
                     COALESCE(SUM(COALESCE(output_tokens, 0)), 0)::BIGINT,
                     COALESCE(SUM(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))), 0)::BIGINT,
                     COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0)::BIGINT,
@@ -2955,7 +2956,8 @@ impl PostgresStore {
                     COALESCE(SUM(COALESCE(tool_call_count, 0)), 0)::BIGINT,
                     COALESCE(SUM(COALESCE(cycle_count, 0)), 0)::BIGINT,
                     COALESCE(SUM(CASE WHEN cycle_count IS NOT NULL THEN 1 ELSE 0 END), 0)::BIGINT,
-                    MAX(latency_ms)
+                    MAX(latency_ms),
+                    COALESCE(SUM(CASE WHEN {TURN_CACHE_READS_KNOWN_SQL} THEN {TURN_INPUT_TOKENS_SQL} ELSE 0 END), 0)::BIGINT
              FROM telemetry_turns{where_clause}
              GROUP BY gkey"
         );
@@ -2984,6 +2986,7 @@ impl PostgresStore {
                 cycle_sum: row.try_get(18).map_err(map_pg_err)?,
                 cycle_samples: row.try_get::<_, i64>(19).map_err(map_pg_err)?.max(0) as u64,
                 latency_max_ms: row.try_get(20).map_err(map_pg_err)?,
+                cache_measured_input_tokens: row.try_get(21).map_err(map_pg_err)?,
             });
         }
 
@@ -5258,6 +5261,17 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
             .unwrap()
             .expect("retention lock acquire after explicit unlock() should succeed");
         final_guard.unlock().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UA_TEST_POSTGRES_DSN"]
+    async fn live_postgres_cache_hit_figures_count_cached_tokens_once() {
+        let pg_store = PostgresStore::open_rw(&require_live_postgres_dsn())
+            .await
+            .unwrap();
+        let store = crate::storage::TelemetryStore::Postgres(pg_store);
+        let team = format!("team_cache_pg_{}", uuid::Uuid::new_v4().simple());
+        crate::analytics::tests::assert_cache_hit_figures_per_provider(&store, &team).await;
     }
 
     #[tokio::test]

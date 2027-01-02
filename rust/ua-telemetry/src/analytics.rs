@@ -945,12 +945,16 @@ pub struct UsageBucket {
     pub partial_turns: u64,
     pub missing_turns: u64,
     pub usage_coverage_pct: f64,
+    /// Includes tokens read from and written to the prompt cache, for every provider.
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub total_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
+    /// Input tokens of the turns whose cache reads are known: what `cache_hit_ratio` divides by.
+    pub cache_measured_input_tokens: i64,
+    /// Share of input tokens read from the cache; `None` when no turn reported cache reads.
     pub cache_hit_ratio: Option<f64>,
     pub failover_count: u64,
     pub failed_turns: u64,
@@ -1031,12 +1035,10 @@ fn finish_usage_bucket(
     } else {
         0.0
     };
-    let cache_denom = row.cache_read_tokens.saturating_add(row.input_tokens);
-    let cache_hit_ratio = if cache_denom > 0 && row.cache_read_tokens > 0 {
-        Some(((row.cache_read_tokens as f64 / cache_denom as f64) * 1000.0).round() / 1000.0)
-    } else {
-        None
-    };
+    let cache_hit_ratio = (row.cache_measured_input_tokens > 0).then(|| {
+        let ratio = row.cache_read_tokens as f64 / row.cache_measured_input_tokens as f64;
+        (ratio * 1000.0).round() / 1000.0
+    });
     let avg_cycles = if row.cycle_samples > 0 {
         Some(((row.cycle_sum as f64 / row.cycle_samples as f64) * 100.0).round() / 100.0)
     } else {
@@ -1061,6 +1063,7 @@ fn finish_usage_bucket(
         cache_read_tokens: row.cache_read_tokens,
         cache_write_tokens: row.cache_write_tokens,
         reasoning_tokens: row.reasoning_tokens,
+        cache_measured_input_tokens: row.cache_measured_input_tokens,
         cache_hit_ratio,
         failover_count: row.failover_count,
         failed_turns: row.failed_turns,
@@ -1101,6 +1104,9 @@ fn build_usage_report_from_sql(
         total_row.cache_write_tokens = total_row
             .cache_write_tokens
             .saturating_add(g.cache_write_tokens);
+        total_row.cache_measured_input_tokens = total_row
+            .cache_measured_input_tokens
+            .saturating_add(g.cache_measured_input_tokens);
         total_row.reasoning_tokens = total_row
             .reasoning_tokens
             .saturating_add(g.reasoning_tokens);
@@ -2274,7 +2280,7 @@ pub async fn query_trace_detail(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::{TaskActivityStage, TaskActivityType};
     use crate::retention::format_utc_iso;
@@ -2550,6 +2556,117 @@ mod tests {
         assert_eq!(by_id["act_b"].retry_of_action_id.as_deref(), Some("act_a"));
         assert!(!by_id["act_c"].is_retry);
         assert!(by_id["act_c"].retry_of_action_id.is_none());
+    }
+
+    /// Seeds one provider per usage style and checks every cache hit figure. The live
+    /// PostgreSQL test runs it too, so both backends prove the same arithmetic.
+    pub(crate) async fn assert_cache_hit_figures_per_provider(store: &TelemetryStore, team: &str) {
+        let ts = format_utc_iso(Utc::now() - ChronoDuration::hours(1));
+        // (provider, input, output, total, cache read, cache write, expected hit ratio)
+        type Row = (
+            &'static str,
+            i64,
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<f64>,
+        );
+        let rows: [Row; 9] = [
+            // Cached tokens are already inside the input count.
+            ("openai", 1000, 100, 1100, Some(900), None, Some(0.9)),
+            // A reported zero is a real miss, not an unknown.
+            ("openai-codex", 1000, 100, 1100, Some(0), Some(0), Some(0.0)),
+            // The total also holds separately reported reasoning, not cached tokens.
+            ("xai", 1000, 100, 1300, Some(500), None, Some(0.5)),
+            // Stored before input counts were converted: cached tokens are on top.
+            ("bedrock", 100, 100, 1200, Some(900), Some(100), Some(0.818)),
+            // The same call stored after conversion gives the same figure.
+            (
+                "anthropic",
+                1100,
+                100,
+                1200,
+                Some(900),
+                Some(100),
+                Some(0.818),
+            ),
+            // Zero cache reads are left out for Gemini, also when another provider serves it.
+            ("gemini", 500, 50, 550, None, None, Some(0.0)),
+            ("proxy", 500, 50, 550, None, None, Some(0.0)),
+            // Nothing was reported, so the figure is unknown.
+            ("litellm", 400, 40, 440, None, None, None),
+            // No usable total, but cached tokens cannot exceed an input that includes them.
+            ("custom", 100, 10, 0, Some(300), None, Some(0.75)),
+        ];
+        let turns = rows
+            .iter()
+            .map(|&(provider, input, output, total, read, write, _)| {
+                let mut turn = mk_turn(
+                    &format!("{team}_{provider}"),
+                    &ts,
+                    if provider == "proxy" {
+                        "google/Gemini-3"
+                    } else {
+                        "model"
+                    },
+                    UsageStatus::Observed,
+                    Some(input),
+                    Some(output),
+                    Some(10),
+                    false,
+                );
+                turn.team_id = Some(team.into());
+                turn.provider = Some(provider.into());
+                turn.total_tokens = Some(total);
+                turn.cache_read_tokens = read;
+                turn.cache_write_tokens = write;
+                turn.into_checked(512).unwrap()
+            })
+            .collect();
+        store.upsert_turns(turns).await.unwrap();
+
+        let view = AudienceView::Admin {
+            include_debug: false,
+        };
+        let req = AnalyticsRequest {
+            team_id: Some(team.into()),
+            group_by: Some("provider".into()),
+            ..AnalyticsRequest::default()
+        };
+        let report = query_usage(store, &view, &req).await.unwrap();
+        for (provider, .., expected) in rows {
+            let group = report
+                .groups
+                .iter()
+                .find(|g| g.group_key == provider)
+                .unwrap();
+            assert_eq!(group.cache_hit_ratio, expected, "{provider}");
+        }
+        // Every input count includes cached tokens; the unknown turn is left out of the ratio.
+        assert_eq!(report.totals.input_tokens, 7_000);
+        assert_eq!(report.totals.cache_measured_input_tokens, 6_600);
+        assert_eq!(report.totals.cache_read_tokens, 3_500);
+        assert_eq!(report.totals.cache_hit_ratio, Some(0.53));
+
+        // Single turns show the same input counts.
+        let listed = store
+            .list_turns(TelemetryQueryFilter {
+                team_id: Some(team.into()),
+                ..TelemetryQueryFilter::default()
+            })
+            .await
+            .unwrap();
+        let listed_input: i64 = listed.iter().filter_map(|t| t.input_tokens).sum();
+        assert_eq!(listed_input, report.totals.input_tokens);
+    }
+
+    #[tokio::test]
+    async fn cache_hit_figures_count_cached_tokens_once_on_sqlite() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("telemetry_cache.db");
+        let store = TelemetryStore::Sqlite(SqliteStore::open_rw(&db).await.unwrap());
+        assert_cache_hit_figures_per_provider(&store, "team_cache").await;
     }
 
     #[tokio::test]

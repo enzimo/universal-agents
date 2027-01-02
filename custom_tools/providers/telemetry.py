@@ -285,6 +285,8 @@ async def get_telemetry_usage(
 
     ``group_by`` supports ``model``, ``provider``, ``agent_type``, and ``day`` for every caller,
     plus ``agent``, ``task``, ``objective``, and ``schedule`` for verified person-scoped queries.
+    ``input_tokens`` includes cached tokens. ``cache_hit_ratio`` covers only ``cache_measured_input_tokens``;
+    null means no cache reads were reported, not a miss.
     """
     try:
         agent = _require_agent()

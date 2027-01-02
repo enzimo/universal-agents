@@ -35,6 +35,7 @@ from custom_agents._ports import RUNTIME_TRACING_PORT
 from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 from custom_messages.enums import RequesterType
 from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
+from ua_kernel.model_request_options import normalize_model_provider
 
 LOGGER = logging.getLogger(__name__)
 
@@ -855,9 +856,15 @@ def snapshot_strands_metrics(model: Any) -> StrandsMetricsSnapshot:
 def extract_strands_turn_usage(
     result_or_model: Any,
     *,
+    provider: Optional[str] = None,
+    model_id: Optional[str] = None,
     before: Optional[StrandsMetricsSnapshot] = None,
 ) -> dict[str, Optional[int]]:
-    """Extract per-invocation token, cache, reasoning, delta latency, cycle, and delta tool counts (C88)."""
+    """Extract per-invocation token, cache, reasoning, delta latency, cycle, and delta tool counts (C88).
+
+    ``input_tokens`` always includes tokens read from and written to the prompt cache,
+    whichever way the provider counts. ``cache_read_tokens`` is ``None`` only when unknown.
+    """
 
     metrics = _resolve_event_loop_metrics(result_or_model)
     invocations = getattr(metrics, "agent_invocations", None) if metrics is not None else None
@@ -909,6 +916,15 @@ def extract_strands_turn_usage(
     reasoning_tokens = _opt_nonneg_int(
         _mapping_get_any(usage, "reasoningTokens", "reasoning_tokens")
     )
+    cached_tokens = (cache_read_tokens or 0) + (cache_write_tokens or 0)
+    # Anthropic and Bedrock report cached tokens beside the input count, not inside it. Their total
+    # includes them, which tells them apart; other totals can differ for unrelated reasons (xAI adds
+    # reasoning), so only an exact match counts. More cached tokens than input proves it as well.
+    if input_tokens is not None and (
+        total_tokens == input_tokens + (output_tokens or 0) + cached_tokens
+        or cached_tokens > input_tokens
+    ):
+        input_tokens += cached_tokens
 
     if latest_inv is not None:
         cycle_count: Optional[int] = len(cycles)
@@ -927,6 +943,14 @@ def extract_strands_turn_usage(
         input_tokens = None
         output_tokens = None
         total_tokens = None
+
+    # A missing cache read count is a miss, not an unknown, where zeros are left out: by Strands for
+    # Anthropic, and by Google's API for Gemini models, also behind LiteLLM.
+    # TURN_CACHE_READS_KNOWN_SQL in ua-telemetry applies the same rule to older rows.
+    if input_tokens is not None and cache_read_tokens is None:
+        normalized_provider = normalize_model_provider(provider)
+        if normalized_provider in ("anthropic", "gemini") or "gemini" in str(model_id or "").lower():
+            cache_read_tokens = 0
 
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
