@@ -48,7 +48,7 @@ WIRE_PAGE_LIMIT = 100
 # the contract's models load only when a command is checked (_check_body), not when the gateway imports this.
 _INLINE_TEXT_TYPE = "inline"
 # The fields a memory.replace may change; it must name at least one (registry body rule).
-_REPLACE_FIELDS = ("fact_text", "tags", "metadata_json", "valid_from", "expires", "clear_expiry")
+_REPLACE_FIELDS = ("fact_text", "tags", "metadata_json", "valid_from", "expires", "clear_expiry", "sensitivity")
 # How a person knows each body field, for refusals in plain words.
 _FIELD_NAMES = {
     "fact_text": "The fact",
@@ -145,7 +145,7 @@ def _check_body(kind: str, body: dict[str, Any]) -> None:
         raise ValueError(f"The fact is {len(text):,} characters long, and Web Chat accepts up to "
                                      f"{INLINE_TEXT_MAX_CHARS:,}. Shorten it and send it again.")
     if kind == "memory.replace" and not any(field in body for field in _REPLACE_FIELDS):
-        raise ValueError("Say what to change: new text, tags, a start time or an expiry.")
+        raise ValueError("Say what to change: new text, tags, a start time, an expiry or a mark.")
     try:
         body_model(kind)[0].validate_python({"request_id": "check", **body})
     except ValidationError as error:
@@ -190,6 +190,8 @@ def _fact_fields(command: PinnedMemoryCommandPayload, zone: Optional[str]) -> di
             fields["expires"] = _wire_time(expires)
         elif command.action == "replace":
             fields["clear_expiry"] = True
+    if command.sensitivity is not None:
+        fields["sensitivity"] = command.sensitivity
     return fields
 
 
@@ -213,4 +215,6 @@ def _fact_view(bank: str, owner: dict[str, str], wire: dict[str, Any]) -> Pinned
         created_at_utc=wire["created_at"],
         updated_at_utc=wire["updated_at"],
         record_digest=wire["seen_version"],
+        sensitivity=wire.get("sensitivity"),
+        marked_by=wire.get("marked_by"),
     )

@@ -6,7 +6,8 @@ scheduled targets, and ``GatewayManagerClient``) and protocol 1 durable frames:
 - **Outbound ``task.request``:** carries only the gateway-signed root-task authority
   token, ``work.delivery_ref`` (opaque ``dr_`` token), ``work.delivery_mode``,
   ``work.reply_to = {"target": "edge", "id": <edge>}``, ``work.conversation_id``,
-  ``work.follows_task_id``, ``work.time_zone``, and ``work.parallel_thread``. No chat
+  ``work.follows_task_id``, ``work.time_zone``, ``work.parallel_thread``, and
+  ``work.private_chat`` (only when nobody else reads the chat). No chat
   fields (``session_key``, ``channel_name``, ``user_id``, ``chat_id``, ``thread_id``,
   ``original_message_id``) ever leave the gateway.
 - **Lead-change resends (#164):** each dispatch calls ``Protocol1DurableOutbox.enqueue_and_publish``,
@@ -382,6 +383,7 @@ def build_task_request_body(
     follows_task_id: Optional[str] = None,
     time_zone: Optional[str] = None,
     parallel_thread: bool = False,
+    private_chat: bool = False,
     topology: str = "hub_and_spoke",
     replied_message: Optional[RepliedMessage] = None,
     knowledge_view: Optional[KnowledgeView] = None,
@@ -421,6 +423,8 @@ def build_task_request_body(
         work["time_zone"] = time_zone
     if parallel_thread:
         work["parallel_thread"] = True
+    if private_chat and resolved_origin == "person_request":
+        work["private_chat"] = True
     if root_request_blob is not None:
         work["root_request"] = dict(root_request_blob)
 
@@ -1915,6 +1919,7 @@ class GatewayProtocol1WorkBridge:
             follows_task_id=dispatch.follows_task_id,
             time_zone=dispatch.time_zone,
             parallel_thread=dispatch.parallel_thread,
+            private_chat=dispatch.private_chat,
             replied_message=replied_message,
             knowledge_view=knowledge_view,
             referenced_conversations=referenced_conversations,

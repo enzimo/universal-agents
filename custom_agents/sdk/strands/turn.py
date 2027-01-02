@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError
 from ua_kernel.task_wait_limit import TaskWaitLimitReached
-from ua_kernel.turn_errors import TurnActionRefused
+from ua_kernel.turn_errors import OUTPUT_LIMIT_STOP_REASON, ModelReplyUnfinished, TurnActionRefused
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
 import asyncio
@@ -24,6 +24,7 @@ from custom_agents._task_runtime_ports import TaskOperationRuntimeHandle
 from custom_agents.sdk.strands.turn_tool_stop import (
     TURN_CANCELLED_REASON,
     invoke_with_tool_stop,
+    refuse_unfinished_reply,
     stop_tool_calls,
 )
 from custom_agents.sdk.strands.paused_tool_calls import call_paused
@@ -2621,7 +2622,14 @@ class LLMTurnExecutor:
                 invocation_state=self._post_invocation_state(turn),
             )
             if isinstance(
-                e, (ProviderTimeoutError, UnroutableTaskInterruptError, TaskWaitLimitReached, TurnActionRefused)
+                e,
+                (
+                    ModelReplyUnfinished,
+                    ProviderTimeoutError,
+                    UnroutableTaskInterruptError,
+                    TaskWaitLimitReached,
+                    TurnActionRefused,
+                ),
             ):
                 # The task owner records and reports this classified failure once.
                 raise
@@ -3511,22 +3519,20 @@ class LLMTurnExecutor:
                         # task_steering_runtime._call_until_guidance_read).
                         self._keep_new_turns_off_paused_agent(turn, model)
                         break
-                    hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
-                        turn.active_task_id,
-                        poll_stop=tool_stop.is_requested,
-                    )
-                    if hold_outcome == "stopped":
-                        # C29: Treat registry 'stopped' as authoritative even if
-                        # stop_task_execution has not yet written runtime_housekeeping.stop_reasons_by_task_id.
-                        self.effects.raise_if_stop_requested(turn.active_task_id)
-                        raise asyncio.CancelledError(
-                            f"Task {turn.active_task_id or '-'} stopped while held for steering."
-                        )
-                    if await self._reinvoke_for_late_guidance(turn):
+                    if await self._read_late_guidance(turn, tool_stop):
                         continue
+                    refuse_unfinished_reply(turn.result, tool_stop, self.logger)
                     break
                 except Exception as invoke_error:
                     try:
+                        # The output limit arrives as an error, before the check above.
+                        if (
+                            isinstance(invoke_error, ModelReplyUnfinished)
+                            and invoke_error.stop_reason == OUTPUT_LIMIT_STOP_REASON
+                            and not tool_stop.is_requested()
+                            and await self._read_late_guidance(turn, tool_stop)
+                        ):
+                            continue
                         await self._recover_invocation(turn, invoke_error)
                     finally:
                         self._flush_pending_failed_call_telemetry(turn)
@@ -3542,6 +3548,22 @@ class LLMTurnExecutor:
             self.settings.id,
             turn.active_task_id,
         )
+
+    async def _read_late_guidance(self, turn: _TurnState, tool_stop: ToolStopHandle) -> bool:
+        """Wait out a steering hold, then prepare another call if guidance is waiting; return whether it is."""
+
+        hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
+            turn.active_task_id,
+            poll_stop=tool_stop.is_requested,
+        )
+        if hold_outcome == "stopped":
+            # C29: Treat registry 'stopped' as authoritative even if
+            # stop_task_execution has not yet written runtime_housekeeping.stop_reasons_by_task_id.
+            self.effects.raise_if_stop_requested(turn.active_task_id)
+            raise asyncio.CancelledError(
+                f"Task {turn.active_task_id or '-'} stopped while held for steering."
+            )
+        return await self._reinvoke_for_late_guidance(turn)
 
     async def _reinvoke_for_late_guidance(self, turn: _TurnState) -> bool:
         """Prepare another call when guidance arrived during a call that did not pause; return whether it did.
@@ -3584,6 +3606,10 @@ class LLMTurnExecutor:
             # The failed invocation's commands were stopped (turn_tool_stop):
             # its tool work was cut short, and a set stop would cancel any new
             # invocation at once, so the turn is not run again inline.
+            raise invoke_error
+        if isinstance(invoke_error, ModelReplyUnfinished):
+            # The provider answered, so it is not at fault; the tool names in
+            # this error's text must not be read as a provider failure.
             raise invoke_error
         if (
             not turn.reasoning_summary_repair_attempted

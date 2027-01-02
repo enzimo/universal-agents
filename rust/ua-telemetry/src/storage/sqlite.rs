@@ -1954,6 +1954,18 @@ impl SqliteStore {
                             COALESCE(SUM(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))), 0),
                             COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
                             COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0),
+                            COALESCE(SUM(CASE
+                                WHEN input_tokens IS NULL THEN 0
+                                WHEN total_tokens IS NOT NULL
+                                     AND output_tokens IS NOT NULL
+                                     AND (input_tokens + output_tokens) = total_tokens
+                                THEN CASE
+                                    WHEN input_tokens >= COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)
+                                    THEN input_tokens
+                                    ELSE COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)
+                                END
+                                ELSE input_tokens + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)
+                            END), 0),
                             COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0),
                             COALESCE(SUM(CASE WHEN failover_occurred != 0 THEN 1 ELSE 0 END), 0),
                             COALESCE(SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END), 0),
@@ -1982,15 +1994,16 @@ impl SqliteStore {
                             total_tokens: row.get(9)?,
                             cache_read_tokens: row.get(10)?,
                             cache_write_tokens: row.get(11)?,
-                            reasoning_tokens: row.get(12)?,
-                            failover_count: row.get::<_, i64>(13)?.max(0) as u64,
-                            failed_turns: row.get::<_, i64>(14)?.max(0) as u64,
-                            paused_turns: row.get::<_, i64>(15)?.max(0) as u64,
-                            cancelled_turns: row.get::<_, i64>(16)?.max(0) as u64,
-                            total_tool_calls: row.get(17)?,
-                            cycle_sum: row.get(18)?,
-                            cycle_samples: row.get::<_, i64>(19)?.max(0) as u64,
-                            latency_max_ms: row.get(20)?,
+                            cache_effective_input_tokens: row.get(12)?,
+                            reasoning_tokens: row.get(13)?,
+                            failover_count: row.get::<_, i64>(14)?.max(0) as u64,
+                            failed_turns: row.get::<_, i64>(15)?.max(0) as u64,
+                            paused_turns: row.get::<_, i64>(16)?.max(0) as u64,
+                            cancelled_turns: row.get::<_, i64>(17)?.max(0) as u64,
+                            total_tool_calls: row.get(18)?,
+                            cycle_sum: row.get(19)?,
+                            cycle_samples: row.get::<_, i64>(20)?.max(0) as u64,
+                            latency_max_ms: row.get(21)?,
                         })
                     })
                     .map_err(map_sql_err)?

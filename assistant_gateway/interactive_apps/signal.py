@@ -688,6 +688,7 @@ class SignalInteractiveApp(BaseInteractiveApp):
             message_id=message_id,
             session_key=session.session_key,
             attachments=stored_attachments,
+            private_chat=not is_group,
         )
         logger.info(
             "Signal inbound to manager: user_id=%s chat_id=%s group=%s message_id=%s session=%s attachment_count=%d source_name=%s preview=%r",

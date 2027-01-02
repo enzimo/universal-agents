@@ -38,6 +38,10 @@
       "minLength": 2,
       "maxLength": 16384,
       "description": "JSON text encoding a metadata object. Apply the bank's max_metadata_chars and exclude reserved import provenance from public replies."
+    },
+    "sensitivity": {
+      "$ref": "../common.schema.json#/$defs/memory_sensitivity",
+      "description": "A person's own fact only (usermem): their choice, which agents never change."
     }
   },
   "required": [

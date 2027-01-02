@@ -77,6 +77,8 @@ class GatewayRequestRoute:
     thread_id: str | None = None
     original_message_id: str | None = None
     canonical_user_id: str | None = None
+    # Only this person reads the chat (``ChannelInboundMessage.private_chat``).
+    private_chat: bool = False
 
 
 @dataclass(frozen=True)
@@ -463,6 +465,7 @@ class GatewayRequestContextService:
             original_message_id=route.original_message_id,
             task_context=task_context,
             parallel_thread=parallel_thread,
+            private_chat=True if route.private_chat else None,
         )
 
     def _resolve_person_ref(self, canonical_user_id: str) -> str | None:

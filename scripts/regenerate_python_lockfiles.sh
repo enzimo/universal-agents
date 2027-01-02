@@ -36,6 +36,12 @@ compile_args=(
   "${compile_args[@]}"
 
 "${uv_executable}" pip compile \
+  requirements.docs.txt \
+  --constraint requirements-dev.lock.txt \
+  --output-file requirements.docs.lock.txt \
+  "${compile_args[@]}"
+
+"${uv_executable}" pip compile \
   requirements.skillspector.txt \
   --output-file requirements.skillspector.lock.txt \
   "${compile_args[@]}"

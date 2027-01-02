@@ -540,20 +540,21 @@ def test_ci_workflows_enforce_cedar_on_every_job_building_authorizer() -> None:
         built_jobs: set[str] = set()
         for job_name, job in workflow["jobs"].items():
             steps = job.get("steps") or []
-            builds_workspace = any(
-                "cargo build --locked --workspace" in str(step.get("run") or "")
+            builds_authorizer = any(
+                "cargo build --locked" in str(step.get("run") or "")
+                or "cargo test --locked --workspace" in str(step.get("run") or "")
                 for step in steps
             )
-            if not builds_workspace:
+            if not builds_authorizer:
                 continue
             built_jobs.add(job_name)
             assert str(job.get("env", {}).get("UA_REQUIRE_CEDAR")) == "1", (
-                f"{workflow_file}:{job_name} builds the Rust workspace and must set UA_REQUIRE_CEDAR='1'"
+                f"{workflow_file}:{job_name} builds or tests Cedar and must set UA_REQUIRE_CEDAR='1'"
             )
         discovered[workflow_file] = built_jobs
 
     assert {"fast", "nats-live", "postgres-live"}.issubset(discovered["tests.yml"])
-    assert "security-quality" in discovered["security-quality.yml"]
+    assert "security-rust" in discovered["security-quality.yml"]
 
 
 def test_tests_workflow_fast_uses_skillspector_smoke_verifier_without_ld_library_path() -> None:
@@ -634,20 +635,39 @@ def test_ci_builds_every_image_stage_both_dockerfiles_share() -> None:
     script = "\n".join(str(step.get("run") or "") for step in steps)
     built = re.findall(r"--dockerfile (\S+) --target (\S+)", script)
     assert sorted(built) == [("Dockerfile.bundle", "rust-tools-builder"), ("Dockerfile.bundle", "user-docs-builder")]
-    for _dockerfile, stage in built:
+    for stage in ("user-docs-builder", "rust-tools-builder", "external-rust-tools-builder"):
         assert _dockerfile_stage("Dockerfile", stage) == _dockerfile_stage("Dockerfile.bundle", stage), (
-            f"The stage {stage} differs between the Dockerfiles, so tests.yml must build it from both"
+            f"The stage {stage} differs between the Dockerfiles"
         )
 
 
-def test_release_candidates_run_the_upgrade_tests_and_image_stages_and_manual_runs_only_on_request() -> None:
+def test_dockerfiles_copy_rust_binaries_after_system_python_and_node_layers() -> None:
+    """Keep compiled Rust binary copies below apt/pip/npm so Rust edits never bust those layers."""
+
+    for filename in ("Dockerfile", "Dockerfile.bundle"):
+        text = (Path(__file__).resolve().parents[1] / filename).read_text(encoding="utf-8")
+        final_stage = re.split(r"(?m)^(?=FROM )", text)[-1]
+        assert "sh.rustup.rs" not in final_stage
+        pip_pos = final_stage.index("requirements.lock.txt")
+        npm_pos = final_stage.index("npm ci --omit=dev")
+        ext_copy = final_stage.index("COPY --from=external-rust-tools-builder")
+        rust_copy = final_stage.index("COPY --from=rust-tools-builder")
+        app_copy = final_stage.index("COPY . /app")
+        assert pip_pos < npm_pos < ext_copy < rust_copy < app_copy, filename
+
+
+def test_release_candidates_run_the_upgrade_tests_and_avoid_duplicate_rc_image_stage_builds() -> None:
     workflow = _load_tests_workflow()
     triggers = workflow[True]  # YAML reads the key "on" as a boolean.
     assert triggers["push"] == {"tags": ["v*.*.*-rc.*"]}
     assert triggers["workflow_dispatch"]["inputs"]["release_checks"]["default"] is False
 
+    # publish-container.yml already builds Dockerfile.bundle on v*.*.*-rc.* tag pushes.
+    publish_triggers = _load_workflow("publish-container.yml")[True]
+    assert "v*.*.*" in publish_triggers["push"]["tags"]
+    assert workflow["jobs"]["docs-image-build"]["if"] == "inputs.release_checks"
+
     wanted = "(github.event_name == 'push' || inputs.release_checks)"
-    assert workflow["jobs"]["docs-image-build"]["if"] == wanted
     assert workflow["jobs"]["fast"]["strategy"]["matrix"]["profile"] == (
         "${{ fromJSON(" + wanted + """ && '["fast", "upgrade"]' || '["fast"]') }}"""
     )
@@ -699,10 +719,29 @@ def test_policy_and_port_type_checks_run_in_one_workflow() -> None:
     fast = "\n".join(str(step.get("run") or "") for step in _load_tests_workflow()["jobs"]["fast"]["steps"])
     assert "validate-access" in fast
     assert "scripts/run_tests.sh" in fast  # Its fast profile starts with scripts/check_port_types.py.
-    security = _load_workflow("security-quality.yml")["jobs"]["security-quality"]["steps"]
-    security_script = "\n".join(str(step.get("run") or "") for step in security)
+    security_jobs = _load_workflow("security-quality.yml")["jobs"]
+    security_script = "\n".join(
+        str(step.get("run") or "")
+        for job in security_jobs.values()
+        for step in (job.get("steps") or [])
+    )
     assert "validate-access" not in security_script
     assert "check_port_types" not in security_script
+
+
+def test_security_quality_splits_python_checks_onto_light_lane_and_skips_python_setup_for_rust() -> None:
+    jobs = _load_workflow("security-quality.yml")["jobs"]
+    assert set(jobs) == {"nightly", "security-python", "security-rust"}
+    assert "ua-light" in jobs["security-python"]["runs-on"]
+    assert "ua-test" in jobs["security-rust"]["runs-on"]
+    rust_steps = jobs["security-rust"]["steps"]
+    rust_script = "\n".join(str(step.get("run") or "") for step in rust_steps)
+    assert not any("setup-python" in str(step.get("uses") or "") for step in rust_steps)
+    assert "install_ci_python.py" not in rust_script
+    assert "cargo build --locked --workspace" not in rust_script
+    assert jobs["security-rust"]["env"]["CARGO_PROFILE_DEV_DEBUG"] == "line-tables-only"
+    py_script = "\n".join(str(step.get("run") or "") for step in jobs["security-python"]["steps"])
+    assert "--only ruff complexipy vulture" in py_script
 
 
 def test_run_tests_script_hermetic_profiles_exclude_postgres_and_nats(tmp_path: Path) -> None:
@@ -757,13 +796,24 @@ def test_run_tests_script_shares_whole_files_between_processes(
         result = subprocess.run(["bash", str(run_tests), profile], env=env, capture_output=True, text=True, check=True)
         return json.loads(result.stdout)
 
-    for profile in ("fast", "upgrade"):
+    for profile in ("fast", "upgrade", "live-nats", "postgres"):
         argv = arguments(profile)
         assert ("-n" in argv) is shared
         if shared:
             assert argv[argv.index("-n") + 1] == processes
             assert argv[argv.index("--dist") + 1] == "loadfile"
-    assert "-n" not in arguments("live-nats")  # Its tests share one server.
+    assert "-n" not in arguments("external")
+
+
+def test_tests_workflow_live_nats_and_postgres_run_in_parallel_with_memory_tmp() -> None:
+    workflow = _load_tests_workflow()
+    nats_step = _step_by_name(workflow["jobs"]["nats-live"]["steps"], "Run live NATS profile")
+    assert int(nats_step["env"]["UA_TEST_PROCESSES"]) > 1
+    assert "./scripts/run_tests.sh live-nats" in str(nats_step["run"])
+
+    pg_step = _step_by_name(workflow["jobs"]["postgres-live"]["steps"], "Run every PostgreSQL test")
+    assert int(pg_step["env"]["UA_TEST_PROCESSES"]) > 1
+    assert "./scripts/run_tests.sh postgres" in str(pg_step["run"])
 
 
 def test_tests_workflow_fast_keeps_test_files_in_memory_and_uses_several_processes() -> None:
@@ -773,6 +823,14 @@ def test_tests_workflow_fast_keeps_test_files_in_memory_and_uses_several_process
     # Without this, pytest keeps every test's files until the run ends and fills the memory folder.
     assert "tmp_path_retention_policy=failed" in command
     assert int(step["env"]["UA_TEST_PROCESSES"]) > 1
+
+
+def test_photon_sidecar_discovers_every_js_unit_test_in_tests_directory() -> None:
+    step = _step_by_name(_load_tests_workflow()["jobs"]["photon-sidecar"]["steps"], "Test browser page lifecycle")
+    command = str(step["run"])
+    assert "tests/*.test.mjs" in command
+    assert "tests/*.test.cjs" in command
+    assert "node --test" in command
 
 
 @pytest.mark.parametrize("processes", [1, 2])

@@ -18,6 +18,7 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from storage.config import PostgresStorageSettings, StorageSettings
 
 _BASE_UTC = datetime(2026, 12, 5, 19, 0, 0, tzinfo=timezone.utc)
+pytestmark = [pytest.mark.live, pytest.mark.postgres]
 
 
 def _utc(offset_seconds: int = 0) -> str:

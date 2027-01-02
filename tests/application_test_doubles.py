@@ -280,6 +280,7 @@ class CoreApplicationDouble:
         replied_message=None,
         knowledge_view=None,
         referenced_conversations=None,
+        private_chat=False,
     ):
         transcript = getattr(self._candidate, "_transcript_service", None)
         accepted = None
@@ -291,6 +292,7 @@ class CoreApplicationDouble:
             thread_id=thread_id,
             original_message_id=original_message_id,
             canonical_user_id=canonical_user_id,
+            private_chat=private_chat,
         )
         if transcript is not None and session_key:
             transcript_session = self._candidate.session_repository.get_session(
@@ -451,6 +453,7 @@ class WebsiteApplicationDouble(CoreApplicationDouble):
             ),
             proactive_session_key=self._config.heartbeat.session_key,
             clock=SystemGatewayClock(),
+            request_repository=getattr(candidate, "request_repository", None),
         )
         transcript_service = GatewayTranscriptService(
             repository=state_store.transcript_repository,
@@ -626,7 +629,13 @@ class WebsiteApplicationDouble(CoreApplicationDouble):
     def decide_web_chat_mcp_connection(self, request):
         return self._typed_facets.decide_web_chat_mcp_connection(request)
 
-    async def list_web_chat_objectives(self, context):
+    async def list_web_chat_objectives(
+        self,
+        context,
+        *,
+        fail_on_root_thread_lookup_error: bool = False,
+    ):
+        del fail_on_root_thread_lookup_error
         result = await self._candidate.list_web_chat_objectives(
             **context.model_dump(mode="python", exclude={"schema_version"})
         )

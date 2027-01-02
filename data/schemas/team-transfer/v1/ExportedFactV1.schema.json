@@ -57,6 +57,22 @@
       "default": null,
       "title": "Invalid After Utc"
     },
+    "marked_by": {
+      "anyOf": [
+        {
+          "enum": [
+            "person",
+            "agent"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Marked By"
+    },
     "memory_id": {
       "description": "The fact's number in the old instance, for reference only",
       "minimum": 1,
@@ -81,6 +97,22 @@
       ],
       "default": null,
       "title": "Person Id"
+    },
+    "sensitivity": {
+      "anyOf": [
+        {
+          "enum": [
+            "sensitive",
+            "ordinary"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sensitivity"
     },
     "source_key": {
       "anyOf": [

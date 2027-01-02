@@ -45,6 +45,7 @@ from custom_agents.turn_provenance import (
 from storage.conversation_repository import ContextEpochConflictError
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, fact_text_sha256
 from time_presentation import format_user_date, resolve_user_timezone
+from ua_kernel.memory_sensitivity import SENSITIVE_LABEL, SENSITIVE_MEMORY_RULE, shown_as_sensitive
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,7 @@ class Layer2FactEntry:
     invalid_after_utc: Optional[str]
     rendered_text: str
     line: str
+    sensitive: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +128,7 @@ class Layer2FactEntry:
             "invalid_after_utc": self.invalid_after_utc,
             "rendered_text": self.rendered_text,
             "line": self.line,
+            "sensitive": self.sensitive,
         }
 
 
@@ -220,6 +223,8 @@ def build_fact_entries(
             if use_summary
             else ""
         )
+        sensitive = bank == USERMEM_BANK and shown_as_sensitive(getattr(row, "sensitivity", None))
+        mark = f"{SENSITIVE_LABEL} " if sensitive else ""
         entry = Layer2FactEntry(
             bank=bank,
             memory_id=memory_id,
@@ -230,7 +235,8 @@ def build_fact_entries(
             valid_from_utc=valid_from,
             invalid_after_utc=str(invalid_after) if invalid_after else None,
             rendered_text=rendered_text,
-            line=f"[{memory_id}] {rendered_text} ({date_span})",
+            line=f"[{memory_id}] {mark}{rendered_text} ({date_span})",
+            sensitive=sensitive,
         )
         entries.append(entry.to_dict())
     return entries
@@ -320,6 +326,8 @@ def render_layer2_snapshot(
             heading,
             f'Use read_memory_facts(bank="{bank}", memory_ids=[...]) for full text of {FACT_SUMMARY_MARKER} facts, tags, or metadata.',
         ]
+        if bank == USERMEM_BANK:
+            lines.append(SENSITIVE_MEMORY_RULE)
         for fact in facts:
             line = neutralize_context_delta_tags(str(fact.get("line") or "").strip())
             if line:
@@ -509,6 +517,7 @@ def consolidate_active_deltas(deltas: Sequence[Mapping[str, Any]]) -> list[dict[
                     "title": str(change.get("title") or ""),
                     "active_decisions_sha256": str(change.get("active_decisions_sha256") or ""),
                     "line": neutralize_context_delta_tags(str(change.get("line") or "").strip()),
+                    "sensitive": bool(change.get("sensitive")),
                 }
     return sorted(by_key.values(), key=lambda item: (int(item.get("rev") or 0), str(item.get("key") or "")))
 
@@ -622,7 +631,7 @@ def _effective_state(
     )
 
 
-def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Optional[str]]:
+def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Optional[str], bool]:
     """Compare facts strictly by stable content hashes and validity bounds, ignoring timezone rendering."""
     return (
         str(entry.get("fact_uuid") or ""),
@@ -630,6 +639,7 @@ def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Opt
         str(entry.get("summary_sha256") or ""),
         str(entry.get("valid_from_utc") or ""),
         entry.get("invalid_after_utc"),
+        bool(entry.get("sensitive")),
     )
 
 
@@ -644,13 +654,14 @@ def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
     )
 
 
-def _dream_topic_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str]:
-    """Compare Layer-2 Dream topics strictly by (topic_id, title, active_decisions_sha256)."""
+def _dream_topic_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, bool]:
+    """Compare Layer-2 Dream topics strictly by (topic_id, title, active_decisions_sha256, sensitive)."""
 
     return (
         str(entry.get("topic_id") or ""),
         str(entry.get("title") or ""),
         str(entry.get("active_decisions_sha256") or ""),
+        bool(entry.get("sensitive")),
     )
 
 
@@ -761,6 +772,12 @@ def _diff_against_effective(
 
         for live_id, live_entry in sorted(live_by_id.items()):
             prev_entry = prev_by_id.get(live_id)
+            # A frozen line without the mark, or a section frozen before it held any fact (so without
+            # the rule that explains the mark), must not stay in the prompt beside a marked fact.
+            if live_entry.get("sensitive") and (
+                not prev_by_id if prev_entry is None else not prev_entry.get("sensitive")
+            ):
+                return f"memory_marked_sensitive:{bank}", []
             if prev_entry is None or _fact_fingerprint(prev_entry) != _fact_fingerprint(live_entry):
                 changes.append(
                     {
@@ -775,6 +792,7 @@ def _diff_against_effective(
                         "invalid_after_utc": live_entry.get("invalid_after_utc"),
                         "rendered_text": live_entry.get("rendered_text", ""),
                         "line": live_entry.get("line", ""),
+                        "sensitive": bool(live_entry.get("sensitive")),
                     }
                 )
 
@@ -906,6 +924,8 @@ def _diff_against_effective(
         for tid, live_entry in sorted(live_dream_by_id.items()):
             prev_entry = eff_dream_topics.get(tid)
             rendered_delta_line = str(live_entry.get("delta_line") or live_entry.get("line") or "")
+            if live_entry.get("sensitive") and prev_entry is not None and not prev_entry.get("sensitive"):
+                return "dream_topic_marked_sensitive", []
             if prev_entry is None:
                 changes.append(
                     {
@@ -915,6 +935,7 @@ def _diff_against_effective(
                         "title": str(live_entry.get("title") or ""),
                         "active_decisions_sha256": str(live_entry.get("active_decisions_sha256") or ""),
                         "line": rendered_delta_line,
+                        "sensitive": bool(live_entry.get("sensitive")),
                     }
                 )
             elif _dream_topic_fingerprint(prev_entry) != _dream_topic_fingerprint(live_entry):
@@ -926,6 +947,7 @@ def _diff_against_effective(
                         "title": str(live_entry.get("title") or ""),
                         "active_decisions_sha256": str(live_entry.get("active_decisions_sha256") or ""),
                         "line": rendered_delta_line,
+                        "sensitive": bool(live_entry.get("sensitive")),
                     }
                 )
 

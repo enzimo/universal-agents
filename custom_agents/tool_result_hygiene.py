@@ -18,10 +18,15 @@ from custom_agents.tool_result_json import summarize_json_text
 
 # Saved results live in state/tool_results, which file tools and the sandbox
 # cannot reach; inspect_tool_result_artifact is the one way an agent reads them.
-SAVED_RESULT_MESSAGE = (
-    "Full result saved. Read parts with inspect_tool_result_artifact("
+READ_SAVED_RESULT_HINT = (
+    "Read parts with inspect_tool_result_artifact("
     'manifest_path=<artifact_manifest_path>, action="read_json", "json_outline", '
     '"read_chars", "head", "grep" or "read_range").'
+)
+SAVED_RESULT_MESSAGE = f"Full result saved. {READ_SAVED_RESULT_HINT}"
+# For a result that was shortened because it could not be saved when it arrived.
+SAVED_SHORTENED_RESULT_MESSAGE = (
+    f"Only the shortened form of this result was saved; the rest was lost when it arrived. {READ_SAVED_RESULT_HINT}"
 )
 
 DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS = 6250
@@ -1011,7 +1016,9 @@ __all__ = [
     "MIN_HYGIENE_PREVIEW_TOKENS",
     "NOISE_FILTER_ORDER",
     "NOISE_HYGIENE_FILTERS",
+    "READ_SAVED_RESULT_HINT",
     "SAVED_RESULT_MESSAGE",
+    "SAVED_SHORTENED_RESULT_MESSAGE",
     "SEMANTIC_FILTER_ORDER",
     "SEMANTIC_HYGIENE_FILTERS",
     "build_hygiene_replacement_payload",

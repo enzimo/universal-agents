@@ -21,7 +21,7 @@
     {
       "filename": "MCPInvocationResponseV1.schema.json",
       "model": "MCPInvocationResponseV1",
-      "sha256": "161120dbe481ef940d2ebb310c1e619598f06fa1b5be3e69c4f1b65ddc1c751f"
+      "sha256": "54da4a10b654fe8100589297d1121f128f47f6854e3df828ea82f90f2c1f8b99"
     },
     {
       "filename": "MCPHostLifecycleRequestV1.schema.json",
@@ -36,7 +36,7 @@
     {
       "filename": "MCPToolResultV1.schema.json",
       "model": "MCPToolResultV1",
-      "sha256": "c912cedc8286416a831d7ac942e847619e062be436b31a1a0c35eea076083b7e"
+      "sha256": "e0b1fccb724fb0dfdf623cbc70cafc6576edbe813fae710b2d87fb7e05bcfe1e"
     }
   ]
 }

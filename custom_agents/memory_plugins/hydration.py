@@ -11,6 +11,7 @@ from runtime_settings.memory_config import fact_summary_min_chars, plugin_settin
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
 from time_presentation import format_user_date, resolve_user_timezone
 from topic_tags import TopicTagInputError, extract_topic_tags, normalize_topic_tag
+from ua_kernel.memory_sensitivity import SENSITIVE_LABEL, SENSITIVE_MEMORY_RULE, shown_as_sensitive
 
 FACT_SUMMARY_MARKER = "[summary]"
 
@@ -38,6 +39,8 @@ def _format_compact_fact_line(
         and len(summarized_text) < len(single_line_fact)
     )
     rendered_text = summarized_text if use_summary else single_line_fact
+    personal = getattr(row, "bank", None) == USERMEM_BANK
+    mark = f"{SENSITIVE_LABEL} " if personal and shown_as_sensitive(getattr(row, "sensitivity", None)) else ""
     resolved_timezone = display_timezone if display_timezone is not None else resolve_user_timezone(timezone_name)
     since_date = format_user_date(row.valid_from_utc, display_timezone=resolved_timezone)
     if row.invalid_after_utc:
@@ -45,7 +48,7 @@ def _format_compact_fact_line(
         date_span = f"since {since_date}, until {until_date}"
     else:
         date_span = f"since {since_date}"
-    return f"[{row.memory_id}] {rendered_text} ({date_span})"
+    return f"[{row.memory_id}] {mark}{rendered_text} ({date_span})"
 
 
 def _normalize_group_label(value: Any) -> str:
@@ -94,6 +97,8 @@ def _render_compact_memory_section(
         heading,
         f'Use read_memory_facts(bank="{bank}", memory_ids=[...]) for full text of {FACT_SUMMARY_MARKER} facts, tags, or metadata.',
     ]
+    if bank == USERMEM_BANK:
+        lines.append(SENSITIVE_MEMORY_RULE)
     for row in sorted(rows, key=_memory_row_sort_key):
         lines.append(
             _format_compact_fact_line(

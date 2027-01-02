@@ -344,6 +344,7 @@ def _service_command(action: str, body: Any) -> PinnedMemoryCommand:
         valid_from_utc=wire_optional(getattr(body, "valid_from", MISSING)),
         invalid_after_utc=PINNED_MEMORY_CLEAR_EXPIRY if clear_expiry else wire_optional(expires_val),
         expected_record_digest=wire_optional(getattr(body, "seen_version", MISSING)),
+        sensitivity=wire_optional(getattr(body, "sensitivity", MISSING)),
     )
 
 
@@ -447,6 +448,9 @@ def wire_fact(fact: dict[str, Any]) -> dict[str, Any]:
         wire["expires"] = _timestamp(fact["invalid_after_utc"])
     if fact.get("summary_text"):
         wire["summary_text"] = str(fact["summary_text"])
+    for name in ("sensitivity", "marked_by"):
+        if fact.get(name):
+            wire[name] = str(fact[name])
     return wire
 
 

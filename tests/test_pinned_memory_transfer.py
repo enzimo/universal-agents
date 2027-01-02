@@ -227,3 +227,20 @@ def test_the_import_stores_times_with_their_zone_when_the_export_names_none(tmp_
 
     (row,) = repo.list_usermem(canonical_user_id="usr_a")
     assert (row.valid_from_utc, row.invalid_after_utc) == ("2026-01-01T09:00:00+00:00", "2099-01-01T00:00:00+00:00")
+
+
+@pytest.mark.parametrize("has_marks", [True, False])
+def test_the_export_file_carries_marks_when_the_instance_has_them(old, tmp_path: Path, capsys, has_marks: bool) -> None:
+    import sqlite3
+
+    path, config = old
+    _repo(config).replace_usermem(
+        canonical_user_id="usr_old_a", memory_id=2, writer=SYSTEM_MEMORY_WRITER, sensitivity="sensitive", sensitivity_set_by="person"
+    )
+    if not has_marks:  # an instance of an earlier release
+        with sqlite3.connect(config.manager_storage_settings.sqlite_path) as conn:
+            for column in ("sensitivity", "sensitivity_set_by", "sensitivity_told_at_utc"):
+                conn.execute(f"ALTER TABLE pinned_memory_facts_active DROP COLUMN {column}")
+    facts = json.loads(_export(path, tmp_path).read_text())["facts"]
+    marked = [(fact["fact_text"], fact["sensitivity"], fact["marked_by"]) for fact in facts if "sensitivity" in fact]
+    assert marked == ([("Ana lives in Lisbon.", "sensitive", "person")] if has_marks else [])

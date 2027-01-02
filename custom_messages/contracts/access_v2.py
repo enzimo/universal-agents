@@ -1502,6 +1502,7 @@ class AccessNoticeKind(StrEnum):
     MCP_LEGACY_SSE_RETIRED = "mcp_legacy_sse_retired"  # saved MCP connection records using the retired legacy SSE transport were archived at startup (instance_upgrades.mcp_legacy_sse_cleanup)
     CREDENTIAL_EXPIRED = "credential_expired"  # a temporary credential expired and its account or gate link was revoked (secure_tool_broker.janitor)
     CREDENTIAL_CAPTURED = "credential_captured"  # an agent captured a temporary credential from a task file (secure_tool_broker.credential_capture)
+    MEMORIES_MARKED_SENSITIVE = "memories_marked_sensitive"  # agents marked some of your memories as sensitive (custom_agents.memory_marks)
 
 
 # Security and authority-critical notices that cannot be muted from the Inbox.

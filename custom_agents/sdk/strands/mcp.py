@@ -256,6 +256,30 @@ class BrokeredMCPClient(MCPClient):
         ]
         return self._loaded_tools
 
+    def _with_readable_data(self, operation: str, result: MCPToolResult) -> MCPToolResult:
+        """``result`` with a data-only answer put where the model reads it.
+
+        Model providers are sent only a result's ``content``. A server may
+        answer with ``structuredContent`` alone, which Strands keeps in a
+        separate field, so the model would read an empty result. MCP asks
+        servers to repeat the data as text; for one that did not, this adds it.
+        """
+
+        structured = result.get("structuredContent")
+        content = result.get("content") or []
+        if structured is None or any(str(block.get("text") or "").strip() for block in content):
+            return result
+        LOGGER.info(
+            "An MCP server answered with data and no text; the model reads the data as text. "
+            "event=mcp_structured_result_as_text connection_id=%s operation=%s",
+            self._ua_connection_id,
+            operation,
+        )
+        data = json.dumps(structured, indent=2, sort_keys=True, ensure_ascii=False)
+        # First, because a tool script takes the first block as the tool's answer.
+        result["content"] = [{"text": data}, *(block for block in content if "text" not in block)]
+        return result
+
     async def call_tool_async(
         self,
         tool_use_id: str,
@@ -316,7 +340,7 @@ class BrokeredMCPClient(MCPClient):
                     exclude_none=True,
                 )
             )
-            return self._handle_tool_result(tool_use_id, result)
+            return self._with_readable_data(name, self._handle_tool_result(tool_use_id, result))
         except BrokerRefusal as refusal:
             if refusal.status_code == 403 and refusal.payload.get("reason_code") == "access_denied":
                 from custom_agents.access_runtime import record_broker_access_refusal

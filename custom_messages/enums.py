@@ -184,6 +184,22 @@ class ObjectiveCriterionStatus(StrEnum):
     DROPPED = "dropped"
 
 
+class ObjectiveNeedState(StrEnum):
+    OPEN = "open"
+    MET = "met"
+
+
+class ObjectiveMeasurementDirection(StrEnum):
+    HIGHER = "higher"
+    LOWER = "lower"
+
+
+class ObjectiveProposalState(StrEnum):
+    OPEN = "open"
+    ANSWERED = "answered"
+    WITHDRAWN = "withdrawn"
+
+
 class ObjectiveEventType(StrEnum):
     CREATED = "created"
     PROMOTED_FROM_TASK = "promoted_from_task"

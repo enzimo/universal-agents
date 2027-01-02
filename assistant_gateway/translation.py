@@ -24,6 +24,9 @@ class ChannelInboundMessage:
     # The message ``reply_to_message_id`` names, as the channel reported it;
     # handed to the agent beside the text (custom_messages.contracts.replied_message_v1).
     replied_message: RepliedMessage | None = None
+    # Whether only this person reads the chat, as the channel reports it. An
+    # adapter that cannot tell leaves it False: the chat then counts as a group.
+    private_chat: bool = False
 
 
 @dataclass

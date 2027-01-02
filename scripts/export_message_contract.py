@@ -2944,6 +2944,8 @@ class ModelWriter:
         rendered = self.type_of(file, schema, name)
         if file == "common.schema.json" and fragment == "/$defs/timestamp":
             rendered = f"Annotated[{rendered}, AfterValidator(validate_timestamp)]"
+        elif file == "common.schema.json" and fragment == "/$defs/calendar_date":
+            rendered = f"Annotated[{rendered}, AfterValidator(validate_calendar_date)]"
         if rendered != name:
             self.define(name, f"{file}#{fragment}")
             self.blocks.append(f"{name} = {rendered}\n")
@@ -3042,7 +3044,7 @@ def render_python(registry: dict[str, Any], schemas: dict[str, dict[str, Any]], 
         "import threading\n"
         "from typing import Annotated, Any, Callable, Literal, Self, Union\n\n"
         "from pydantic import MISSING, AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, TypeAdapter\n\n"
-        "from custom_messages.wire.values import exact_type, validate_timestamp\n\n\n"
+        "from custom_messages.wire.values import exact_type, validate_calendar_date, validate_timestamp\n\n\n"
         "_WIRE_BUILD_LOCK = threading.RLock()\n\n\n"
         "class WireModel(BaseModel):\n"
         "    \"\"\"Strict, immutable and closed to unknown fields; fields are read only under their wire names.\"\"\"\n\n"

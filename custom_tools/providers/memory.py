@@ -2,6 +2,8 @@
 
 - ``memory``: pinned memory facts, the team's (coremem) or the person's
   (usermem), one action per call (list, create, replace, delete, undo, summarize).
+- ``memory_marks``: which of the person's facts and Dream topics are sensitive
+  (``custom_tools.providers._memory_marks``).
 - ``topic_tags``: topic tags on conversations and their turns.
 - ``resolve_memory_review_job``: record the outcome of one memory review job.
 
@@ -45,8 +47,10 @@ from custom_agents.memory_review_runtime import (
     fact_summary_conversation_id,
     handle_failed_memory_review_job,
 )
+from custom_agents.memory_marks import tell_person_about_marks
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS, PinnedMemoryCommand
 from custom_agents.turn_provenance import (
+    is_running_task_tainted,
     PERSON_EVIDENCE_ORIGIN_CLASSES,
     collect_turn_assistant_texts,
     extract_person_authored_text,
@@ -59,7 +63,9 @@ from custom_agents.turn_provenance import (
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.enums import ChangeRefusal
 from custom_tools.action_inputs import actions, input_problem
+from ua_kernel.memory_sensitivity import ORDINARY
 from ua_kernel.provider_contract import ToolProvider
+from custom_tools.providers._memory_marks import memory_marks
 from custom_tools.providers._user_scope import (
     _conversation_owner_denial,
     _conversation_store_for_agent,
@@ -85,6 +91,7 @@ from storage.pinned_memory_repository import (
 logger = logging.getLogger(__name__)
 
 MemoryAction = Literal["list", "create", "replace", "delete", "undo", "summarize", "clear_summary"]
+MemorySensitivity = Literal["sensitive", "ordinary"]
 MemoryBank = Literal["coremem", "usermem"]
 MemorySort = Literal["memory_id", "newest", "valid_from_utc", "invalid_after_utc"]
 TopicTagsAction = Literal["list", "tag_thread", "tag_turn", "untag", "find"]
@@ -93,7 +100,7 @@ _FACT_DETAILS = ("tags", "valid_from_utc", "invalid_after_utc", "metadata")
 _REVIEW_PROVENANCE = ("review_job_id", "source_turn_index")
 MEMORY_ACTIONS = actions(
     list=((), ("start", "end", "sort")),
-    create=(("fact_text",), (*_FACT_DETAILS, *_REVIEW_PROVENANCE)),
+    create=(("fact_text",), (*_FACT_DETAILS, "sensitivity", *_REVIEW_PROVENANCE)),
     replace=(("memory_id", "record_digest"), ("fact_text", *_FACT_DETAILS, *_REVIEW_PROVENANCE)),
     delete=(("memory_id", "record_digest"), _REVIEW_PROVENANCE),
     undo=(("event_id",), _REVIEW_PROVENANCE),
@@ -1015,6 +1022,7 @@ def memory(
     sort: Optional[MemorySort] = None,
     review_job_id: Optional[str] = None,
     source_turn_index: Optional[int] = None,
+    sensitivity: Optional[MemorySensitivity] = None,
 ) -> str | dict[str, Any]:
     """Read and change pinned memory facts: team (`coremem`) or this person (`usermem`).
 
@@ -1055,6 +1063,7 @@ def memory(
         sort: Row order for `list`.
         review_job_id: Active review job ID (required for MemReviewAgent writes/undo).
         source_turn_index: Unreviewed turn index (required for MemReviewAgent conversation_window writes/undo).
+        sensitivity: New `usermem` facts: `sensitive` if others in a group chat should not hear it.
     """
 
     agent = get_agent_ref()
@@ -1075,6 +1084,7 @@ def memory(
         "sort": sort,
         "review_job_id": review_job_id,
         "source_turn_index": source_turn_index,
+        "sensitivity": sensitivity,
     }
     problem = _validate_memory_inputs(action, bank, inputs)
     if problem is not None:
@@ -1122,6 +1132,10 @@ def memory(
                 return _refuse_memory(action, bank, memory_id, reason, message, agent=agent)
             if action == "clear_summary":
                 summary_review_job_id = str(review_job_id or "").strip() or None
+        if sensitivity == ORDINARY and is_running_task_tainted(agent, agent.stores.conversation_store):
+            # Outside content could ask for it, so the fact waits for a review (custom_agents.memory_marks).
+            logger.info("Left a new fact unmarked: the task read outside content. event=memory_mark_left_for_review")
+            sensitivity = None
         command = PinnedMemoryCommand(
             bank=bank,
             action=action,
@@ -1133,6 +1147,7 @@ def memory(
             metadata=metadata,
             valid_from_utc=valid_from_utc or None,
             invalid_after_utc=invalid_after_utc or None,
+            sensitivity=sensitivity,
             sort=sort or "memory_id",
             range_start=start or 1,
             range_end=end or 50,
@@ -1181,7 +1196,7 @@ def _list_tags(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, An
 
 def _tag_thread(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any]:
     store = _conversation_store_for_agent(agent)
-    from_tainted = _is_active_task_tainted_for_tag_write(agent, store)
+    from_tainted = is_running_task_tainted(agent, store)
     rows = store.tag_thread_with_tags(
         conversation_id=inputs["conversation_id"], tags=normalize_topic_tags(inputs["tags"]),
         team_id=getattr(agent, "team_id", None), canonical_user_id=person,
@@ -1191,67 +1206,10 @@ def _tag_thread(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, A
     return {"conversation_id": inputs["conversation_id"], "tags": rows}
 
 
-def _is_active_task_tainted_for_tag_write(agent: Any, store: Any) -> bool:
-    """Return True if the currently executing task is durably or in-memory tainted (fail closed on store error)."""
-
-    from custom_agents.turn_provenance import (
-        peek_unpersisted_taint,
-        resolve_provenance_root_task_ids,
-    )
-
-    root_ids = resolve_provenance_root_task_ids(agent)
-    if not root_ids:
-        return False
-    if peek_unpersisted_taint(root_ids):
-        return True
-    getter = getattr(store, "get_tasks_provenance_taint", None)
-    if not callable(getter):
-        return False
-    try:
-        rows = getter(root_ids)
-    except Exception:
-        logger.warning(
-            "Failed to read durable task taint while tagging turn; failing closed as tainted. "
-            "event=tag_turn_taint_read_failed agent_id=%s root_task_ids=%s",
-            getattr(agent, "id", None),
-            root_ids,
-        )
-        return True
-    if isinstance(rows, dict):
-        for row in rows.values():
-            if isinstance(row, dict) and bool(row.get("external_content_tainted")):
-                return True
-    get_turn = getattr(store, "get_turn_by_task_id", None)
-    get_earliest = getattr(store, "get_earliest_tainted_turn_index", None)
-    if callable(get_turn) and callable(get_earliest):
-        try:
-            for tid in root_ids:
-                trow = get_turn(tid)
-                if not isinstance(trow, dict):
-                    continue
-                if bool(trow.get("external_content_tainted")):
-                    return True
-                t_cid = str(trow.get("conversation_id") or "").strip()
-                t_idx = int(trow.get("turn_index") or 0)
-                if t_cid and t_idx > 0:
-                    earliest = get_earliest(t_cid)
-                    if earliest is not None and t_idx >= int(earliest):
-                        return True
-        except Exception:
-            logger.warning(
-                "Failed to read conversation taint history while tagging; failing closed as tainted. "
-                "event=tag_turn_conv_taint_read_failed agent_id=%s root_task_ids=%s",
-                getattr(agent, "id", None),
-                root_ids,
-            )
-            return True
-    return False
-
-
 def _tag_turn(agent: Any, person: Optional[str], **inputs: Any) -> dict[str, Any]:
     store = _conversation_store_for_agent(agent)
     turn_index = int(inputs["turn_index"])
-    active_tainted = _is_active_task_tainted_for_tag_write(agent, store)
+    active_tainted = is_running_task_tainted(agent, store)
     rows = [
         store.tag_turn(
             conversation_id=inputs["conversation_id"],
@@ -1561,6 +1519,9 @@ def resolve_memory_review_job(
         _finish_review_job(agent, store, review_job_id, normalized_status, error_text)
         _mark_reviewed_turns(agent, job, review_job_id, normalized_status)
         _mark_reviewed_fact_summaries(agent, job, review_job_id, normalized_status)
+        if reviewed_person := str((job.source_payload or {}).get("canonical_user_id") or "").strip():
+            # Facts the review just created as sensitive.
+            tell_person_about_marks(agent, reviewed_person)
         updated = store.get_review_job(review_job_id)
         return json.dumps(
             {
@@ -1575,7 +1536,7 @@ def resolve_memory_review_job(
         return json.dumps({"error": str(exc)})
 
 
-PROVIDER = ToolProvider(name="memory", tools=(memory, topic_tags, resolve_memory_review_job))
+PROVIDER = ToolProvider(name="memory", tools=(memory, memory_marks, topic_tags, resolve_memory_review_job))
 
 __all__ = [
     "MEMORY_ACTIONS",

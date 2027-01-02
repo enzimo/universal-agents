@@ -585,6 +585,7 @@ class GatewayCommandOperationsApplication:
         thread_id: str | None = None,
         query_handler: QueryHandler | None = None,
         canonical_user_id: str | None = None,
+        private_chat: bool = False,
     ) -> GatewayResponse:
         return await self._submission.submit(
             GatewayInteractiveSubmissionRequest(
@@ -596,6 +597,7 @@ class GatewayCommandOperationsApplication:
                     chat_id=chat_id,
                     thread_id=thread_id,
                     canonical_user_id=canonical_user_id,
+                    private_chat=private_chat,
                 ),
                 query_handler=query_handler,
             )

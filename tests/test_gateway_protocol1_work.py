@@ -312,6 +312,7 @@ def test_task_request_protocol1_carries_parallel_thread_authority_and_no_chat_fi
                 follows_task_id="task_prev_0",
                 time_zone="Europe/Berlin",
                 parallel_thread=True,
+                private_chat=True,
                 replied_message=replied,
             )
         )
@@ -344,6 +345,7 @@ def test_task_request_protocol1_carries_parallel_thread_authority_and_no_chat_fi
     assert body["work"]["delivery_ref"] == dref
     assert body["work"]["delivery_mode"] == "interactive"
     assert body["work"]["parallel_thread"] is True
+    assert body["work"]["private_chat"] is True
     assert body["work"]["conversation_id"] == "conv_parallel_1"
     assert body["work"]["follows_task_id"] == "task_prev_0"
     assert body["work"]["time_zone"] == "Europe/Berlin"

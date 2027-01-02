@@ -4402,6 +4402,25 @@ body.is-theme-customizing {
   padding: 3px 7px;
 }
 
+/* Whether others in a group chat may hear a personal memory; the words say it, the color only helps. */
+.memory-mark {
+  display: inline-block;
+  margin-top: 8px;
+  border: 1px solid var(--status-enabled-border);
+  border-radius: 999px;
+  background: var(--status-enabled-bg);
+  color: var(--status-enabled-ink);
+  font-size: 0.7rem;
+  font-weight: 780;
+  padding: 3px 7px;
+}
+
+.memory-mark.is-sensitive {
+  border-color: var(--status-paused-border);
+  background: var(--status-paused-bg);
+  color: var(--status-paused-ink);
+}
+
 .memory-item-actions,
 .memory-editor-actions {
   display: flex;

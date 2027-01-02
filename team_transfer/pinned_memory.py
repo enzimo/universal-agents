@@ -25,6 +25,8 @@ Why these choices:
   intentionally omitted from the transfer; the destination instance regenerates
   summaries in the background according to its own ``agent.memory.review``
   settings.
+- A personal fact's sensitivity mark travels with who set it, so what the
+  person decided stays their decision. Dream topics do not travel.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from pydantic import BaseModel, Field, JsonValue
 
 from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
+    SECTION_UPGRADES,
     TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
@@ -91,7 +94,7 @@ def _removed_people(source: ExportSource) -> list[str]:
 
 class PinnedMemorySection:
     name: ClassVar[str] = "pinned_memory"
-    schema_version: ClassVar[int] = 1
+    schema_version: ClassVar[int] = 2
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = PinnedMemoryFactRecordV1
@@ -246,6 +249,13 @@ def _plan(records: SectionRecords, context: ImportContext) -> list["PlannedFact"
     )
 
 
+def _upgrade_pinned_memory_v1_to_v2(records: SectionRecords) -> SectionRecords:
+    """v2 adds a personal fact's sensitivity mark; a v1 fact has none, so it counts as not reviewed."""
+
+    return records
+
+
+SECTION_UPGRADES[(PinnedMemorySection.name, 1, PinnedMemorySection.schema_version)] = _upgrade_pinned_memory_v1_to_v2
 # Facts name no team; the team's facts are written to ``ImportContext.team_id``.
 TEAM_ID_RENAMES[PinnedMemorySection.name] = holds_no_team_id
 

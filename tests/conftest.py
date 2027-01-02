@@ -20,12 +20,28 @@ if str(PROJECT_ROOT) not in sys.path:
 from live_provider_safety import sanitize_provider_failure  # noqa: E402
 from tests.checkout_leak_guard import leaked_entries, top_level_entries  # noqa: E402
 from tests.postgres_marker_guard import unmarked_postgres_cases  # noqa: E402
+from tests.postgres_worker_isolation import (  # noqa: E402
+    setup_worker_database as _setup_postgres_worker_database,
+    teardown_worker_database as _teardown_postgres_worker_database,
+)
 from tests.upgrade_schemas import (  # noqa: E402,F401 - pytest hooks: --upgrade-from, --capture-schema
     pytest_addoption,
-    pytest_configure,
+    pytest_configure as _upgrade_pytest_configure,
     pytest_runtest_setup,
-    pytest_unconfigure,
+    pytest_unconfigure as _upgrade_pytest_unconfigure,
 )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    _setup_postgres_worker_database(config=config)
+    _upgrade_pytest_configure(config)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    try:
+        _upgrade_pytest_unconfigure(config)
+    finally:
+        _teardown_postgres_worker_database()
 import storage.sqlite_connection as _sqlite_connection  # noqa: E402
 
 # The product commits with synchronous=FULL, so a commit survives a power loss

@@ -49,6 +49,8 @@ jobs:
         run: python -m pip_audit -r requirements.lock.txt --no-deps --progress-spinner off
       - name: Audit development pins
         run: python -m pip_audit -r requirements-dev.lock.txt --no-deps --progress-spinner off
+      - name: Audit documentation pins
+        run: python -m pip_audit -r requirements.docs.lock.txt --no-deps --progress-spinner off
       - name: Audit isolated SkillSpector pins
         run: python -m pip_audit -r requirements.skillspector.lock.txt --no-deps --progress-spinner off
       - name: Audit installed dependency graph

@@ -110,3 +110,39 @@ def test_derived_fact_summaries_are_omitted_from_transfer(tmp_path: Path) -> Non
     assert long_row.summary_text is None
     assert long_row.summary_source_sha256 is None
     assert long_row.has_current_summary() is False
+
+
+def test_sensitivity_marks_arrive_with_who_set_them(tmp_path: Path) -> None:
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    old_path = _old_instance(tmp_path)
+    memory = create_pinned_memory_repository(GatewayInstanceConfig.load(old_path).manager_storage_settings)
+    mark = {"writer": SYSTEM_MEMORY_WRITER, "memory_id": 1}
+    memory.replace_usermem(canonical_user_id="usr_ana", sensitivity="ordinary", sensitivity_set_by="person", **mark)
+    memory.replace_usermem(canonical_user_id="usr_ben", sensitivity="sensitive", **mark)
+
+    _, target = _transfer(tmp_path, old_path)
+
+    config = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    facts = create_pinned_memory_repository(config.manager_storage_settings).list_unexpired_facts()
+    assert {(fact.canonical_user_id, fact.sensitivity, fact.sensitivity_set_by) for fact in facts} == {
+        ("", None, None), ("usr_ana", "ordinary", "person"), ("usr_ben", "sensitive", "agent"),
+    }
+
+
+def test_an_export_from_before_the_marks_still_imports(tmp_path: Path, monkeypatch) -> None:
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    old_path = _old_instance(tmp_path)
+    out = tmp_path / "team.uatransfer"
+    with monkeypatch.context() as earlier:
+        earlier.setattr(PinnedMemorySection, "schema_version", 1)
+        export_team(
+            export_source(old_path), out, PASSPHRASE, owner_person_id="usr_ana", sections=SECTIONS,
+            key_derivation=new_key_derivation(**FAST_KEYS),
+        )
+    with TransferReader.open(out, PASSPHRASE) as reader:
+        import_team(reader, tmp_path / "new", dry_run=False, sections=SECTIONS)
+    config = GatewayInstanceConfig.load(tmp_path / "new" / "instance_config.yaml")
+    facts = create_pinned_memory_repository(config.manager_storage_settings).list_unexpired_facts()
+    assert len(facts) == 3 and {fact.sensitivity for fact in facts} == {None}

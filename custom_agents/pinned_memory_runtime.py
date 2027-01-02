@@ -36,7 +36,7 @@ from custom_messages.contracts.control_v1 import (
     PINNED_MEMORY_SORT_NEWEST,
     PinnedMemoryFactPayload,
 )
-from storage.change_ledger import ChangeWriter
+from storage.change_ledger import ChangeWriter, ChangeWriterKind
 from storage.operation_outcomes import CommandOutcome
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import (
@@ -51,6 +51,14 @@ from storage.pinned_memory_repository import (
     pinned_memory_record_digest_values,
 )
 from time_presentation import format_user_timestamp
+from ua_kernel.memory_sensitivity import (
+    ORDINARY,
+    SENSITIVE,
+    SENSITIVITY_MARKS,
+    SET_BY_AGENT,
+    SET_BY_PERSON,
+    shown_as_sensitive,
+)
 
 
 PINNED_MEMORY_BANKS = {COREMEM_BANK, USERMEM_BANK}
@@ -130,6 +138,10 @@ class PinnedMemoryCommand:
     summary_text: Optional[str] = None
     allowed_summary_fact_text_hashes: Optional[tuple[str, ...]] = None
     summary_review_job_id: Optional[str] = None
+    # usermem only (ua_kernel.memory_sensitivity). ``mark_from_person``: the
+    # person said it, so it stands as their own choice.
+    sensitivity: Optional[str] = None
+    mark_from_person: bool = False
 
 
 class PinnedMemoryService:
@@ -190,6 +202,8 @@ class PinnedMemoryService:
             invalid_after_utc=command.invalid_after_utc,
             timezone_name=command.timezone_name,
             source_key=command.source_key,
+            sensitivity=command.sensitivity,
+            mark_from_person=command.mark_from_person,
             command_outcome=outcome,
         )
 
@@ -205,6 +219,8 @@ class PinnedMemoryService:
             invalid_after_utc=command.invalid_after_utc,
             timezone_name=command.timezone_name,
             expected_record_digest=command.expected_record_digest,
+            sensitivity=command.sensitivity,
+            mark_from_person=command.mark_from_person,
             command_outcome=outcome,
         )
 
@@ -487,6 +503,8 @@ class PinnedMemoryService:
         invalid_after_utc: Optional[str] = None,
         timezone_name: Optional[str] = None,
         source_key: Optional[str] = None,
+        sensitivity: Optional[str] = None,
+        mark_from_person: bool = False,
         command_outcome: Optional[CommandOutcome] = None,
     ) -> dict[str, Any]:
         self._ensure_write_allowed(bank=bank, action="create")
@@ -509,6 +527,7 @@ class PinnedMemoryService:
                 actor=context.actor.payload(),
                 writer=_memory_writer(context),
                 source_key=source_key,
+                sensitivity=sensitivity,
                 command_outcome=command_outcome,
             )
         else:
@@ -524,6 +543,8 @@ class PinnedMemoryService:
                 actor=context.actor.payload(),
                 writer=_memory_writer(context),
                 source_key=source_key,
+                sensitivity=sensitivity,
+                sensitivity_set_by=_mark_setter(context, mark_from_person),
                 command_outcome=command_outcome,
             )
         return self._result_with_fact(bank=bank, action="create", scope=scope, row=write.fact, event_id=write.event_id)
@@ -541,6 +562,8 @@ class PinnedMemoryService:
         invalid_after_utc: Optional[str] = None,
         timezone_name: Optional[str] = None,
         expected_record_digest: Optional[str] = None,
+        sensitivity: Optional[str] = None,
+        mark_from_person: bool = False,
         command_outcome: Optional[CommandOutcome] = None,
     ) -> dict[str, Any]:
         self._ensure_write_allowed(bank=bank, action="replace")
@@ -566,6 +589,7 @@ class PinnedMemoryService:
                 actor=context.actor.payload(),
                 writer=_memory_writer(context),
                 expected_record_digest=expected_version,
+                sensitivity=sensitivity,
                 command_outcome=command_outcome,
             )
         else:
@@ -582,6 +606,8 @@ class PinnedMemoryService:
                 actor=context.actor.payload(),
                 writer=_memory_writer(context),
                 expected_record_digest=expected_version,
+                sensitivity=sensitivity,
+                sensitivity_set_by=_mark_setter(context, mark_from_person),
                 command_outcome=command_outcome,
             )
         if write is None:
@@ -758,6 +784,15 @@ def _memory_writer(context: PinnedMemoryRequestContext) -> MemoryWriter:
 
     return MemoryWriter(team_id=str(context.team_id or ""), writer=context.writer)
 
+
+def _mark_setter(context: PinnedMemoryRequestContext, mark_from_person: bool) -> str:
+    """Whose choice a sensitivity mark is: the person's own controls, or what an agent was told by them."""
+
+    if context.writer.kind is ChangeWriterKind.PERSON or mark_from_person:
+        return SET_BY_PERSON
+    return SET_BY_AGENT
+
+
 _CAPACITY_SETTING = {COREMEM_BANK: "max_facts_per_team", USERMEM_BANK: "max_facts_per_user"}
 
 
@@ -810,6 +845,8 @@ def parse_pinned_memory_command(command_text: str, *, bank: str) -> PinnedMemory
             return PinnedMemoryCommand(bank=bank, action="show", memory_id=memory_id)
         if id_first_action in {"delete", "del", "remove", "rm"}:
             return PinnedMemoryCommand(bank=bank, action="delete", memory_id=memory_id)
+        if id_first_action == "mark":
+            return _mark_command(bank, parts[:1] + parts[2:])
         if id_first_action in {"replace", "edit", "update"}:
             options = _parse_options(parts[2:])
             fact_text = _collect_fact_text(parts[2:])
@@ -835,7 +872,9 @@ def parse_pinned_memory_command(command_text: str, *, bank: str) -> PinnedMemory
                 ),
                 timezone_name=str(options.get("tz") or options.get("timezone") or "").strip() or None,
             )
-        raise PinnedMemoryInputError(f"Unknown {bank} id-first action {id_first_action!r}. Use show, replace, or delete.")
+        raise PinnedMemoryInputError(f"Unknown {bank} id-first action {id_first_action!r}. Use show, replace, mark, or delete.")
+    if raw_action == "mark":
+        return _mark_command(bank, parts[1:])
     action = {
         "add": "create",
         "create": "create",
@@ -854,7 +893,7 @@ def parse_pinned_memory_command(command_text: str, *, bank: str) -> PinnedMemory
         "undo": "undo",
     }.get(raw_action)
     if action is None:
-        raise PinnedMemoryInputError(f"Unknown {bank} action {raw_action!r}. Use list, add, replace, or delete.")
+        raise PinnedMemoryInputError(f"Unknown {bank} action {raw_action!r}. Use list, add, replace, mark, or delete.")
     args = parts[1:]
     options = _parse_options(args)
     if action == "list":
@@ -908,6 +947,17 @@ def parse_pinned_memory_command(command_text: str, *, bank: str) -> PinnedMemory
         ),
         timezone_name=str(options.get("tz") or options.get("timezone") or "").strip() or None,
     )
+
+
+def _mark_command(bank: str, args: list[str]) -> PinnedMemoryCommand:
+    """``mark <id> sensitive|ordinary``: change only who may hear about a personal fact."""
+
+    usage = f"Usage: /{USERMEM_BANK} mark <id> {SENSITIVE}|{ORDINARY}"
+    if bank != USERMEM_BANK:
+        raise PinnedMemoryInputError(f"Only your own facts can be marked. {usage}")
+    if len(args) != 2 or not args[0].isdigit() or args[1].lower() not in SENSITIVITY_MARKS:
+        raise PinnedMemoryInputError(usage)
+    return PinnedMemoryCommand(bank=bank, action="replace", memory_id=int(args[0]), sensitivity=args[1].lower())
 
 
 def parse_memory_timestamp(raw_value: Optional[str], *, timezone_name: Optional[str] = None) -> Optional[str]:
@@ -1019,6 +1069,8 @@ def public_pinned_memory_fact(row: PinnedMemoryFactRow) -> dict[str, Any]:
         created_at_utc=row.created_at_utc,
         updated_at_utc=row.updated_at_utc,
         record_digest=pinned_memory_record_digest(row),
+        sensitivity=row.sensitivity,
+        marked_by=row.sensitivity_set_by,
     )
 
 
@@ -1026,6 +1078,9 @@ def _public_fact(*, metadata: dict[str, Any], source_key: Optional[str], **field
     view = PinnedMemoryFactPayload(**fields).model_dump(mode="json")
     view["metadata"] = public_pinned_memory_metadata(metadata)
     view["source_key"] = source_key
+    if view["bank"] == USERMEM_BANK:
+        # Agents read this view: a fact nobody reviewed counts as sensitive.
+        view["sensitive"] = shown_as_sensitive(view["sensitivity"])
     return view
 
 
@@ -1057,6 +1112,8 @@ def public_pinned_memory_fact_from_dict(row: dict[str, Any]) -> dict[str, Any]:
         created_at_utc=row["created_at_utc"],
         updated_at_utc=row["updated_at_utc"],
         record_digest=pinned_memory_record_digest_values(row),
+        sensitivity=row.get("sensitivity"),
+        marked_by=row.get("sensitivity_set_by"),
     )
 
 
@@ -1120,6 +1177,8 @@ def _render_fact_line(
             "valid_from="
             f"{format_user_timestamp(fact.get('valid_from_utc'), timezone_name=timezone_name)}"
         )
+    if fact.get("sensitivity"):
+        bits.append(f"marked={fact['sensitivity']} by {'you' if fact.get('marked_by') == SET_BY_PERSON else 'your agents'}")
     if fact.get("summary_text"):
         bits.append(f"summary={fact.get('summary_text')}")
     return " | ".join(bits)

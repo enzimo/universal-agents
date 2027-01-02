@@ -76,8 +76,19 @@ class ServiceTests(unittest.TestCase):
         with patch.object(start_service, "docker", return_value=self.result(stdout="id")) as docker:
             start_service.start("postgres")
         args = list(docker.call_args.args)
+        image = args.index("postgres:18-alpine")
         self.assertEqual(args[args.index("--tmpfs") + 1], "/var/lib/postgresql:size=2g")
-        self.assertLess(args.index("--tmpfs"), args.index("postgres:18-alpine"))
+        self.assertLess(args.index("--tmpfs"), image)
+        server_args = args[image + 1:]
+        for setting in (
+            "fsync=off",
+            "synchronous_commit=off",
+            "full_page_writes=off",
+            "autovacuum=off",
+            "checkpoint_timeout=30min",
+            "max_connections=300",
+        ):
+            self.assertIn(setting, server_args)
 
     def test_port_race_retries_after_removing_only_owned_failed_container(self):
         replies = [

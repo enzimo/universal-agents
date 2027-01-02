@@ -41,6 +41,7 @@ from custom_agents.turn_provenance import (
     neutralize_fence_tags,
 )
 from custom_agents.verified_sender import sanitize_single_line_metadata
+from ua_kernel.memory_sensitivity import SENSITIVE_LABEL, shown_as_sensitive
 from storage.dream_topic_repository import (
     DreamDecisionRecord,
     DreamTopicRecord,
@@ -1322,6 +1323,12 @@ class DreamTopicMapConfig:
     max_topics: int = DEFAULT_DREAM_TOPIC_MAP_MAX_TOPICS
 
 
+def _sensitive_label(topic: Optional[DreamTopicRecord]) -> str:
+    """``[sensitive] `` for a topic others in a group chat must not hear about, unreviewed ones included."""
+
+    return f"{SENSITIVE_LABEL} " if topic is None or shown_as_sensitive(topic.sensitivity) else ""
+
+
 def _activity_selection_key(topic: DreamTopicRecord) -> tuple[str, float, int, int, str]:
     """Select most active/recent topics first; tie-break deterministically."""
 
@@ -1360,7 +1367,7 @@ def _select_topics_for_map(
         if len(fresh_chosen) >= max_topics:
             break
         title = _clean_single_line(topic.title, max_chars=80) or topic.slug or topic.topic_id
-        line = f"- [{topic.topic_id}] {title}"
+        line = f"- [{topic.topic_id}] {_sensitive_label(topic)}{title}"
         cost = estimator(line) + 1
         if fresh_chosen and cost > remaining:
             continue
@@ -1432,7 +1439,7 @@ def build_dream_topic_map_snapshot(
         decs = active_decisions_by_topic.get(topic.topic_id, ())
         dec_sha = compute_active_decisions_sha256(decs)
         now_summary = _format_active_decisions_now_summary(decs)
-        line = f"- [{topic.topic_id}] {title}"
+        line = f"- [{topic.topic_id}] {_sensitive_label(topic)}{title}"
         delta_line = f"{line} | NOW: {now_summary}" if now_summary else line
         body_lines.append(line)
         entries.append(
@@ -1442,6 +1449,7 @@ def build_dream_topic_map_snapshot(
                 "active_decisions_sha256": dec_sha,
                 "line": line,
                 "delta_line": delta_line,
+                "sensitive": bool(_sensitive_label(topic)),
             }
         )
 
@@ -1612,6 +1620,7 @@ def _format_micro_card(
     """Render one compact Layer-4 decision micro-card; omits NOW: when tainted."""
 
     safe_title = _clean_single_line(topic.title, max_chars=72) or topic.slug or topic.topic_id
+    safe_title = f"{_sensitive_label(topic)}{safe_title}"
     date_label = _short_iso_date(topic.last_active_at_utc)
     any_dec_tainted = any(bool(d.external_content_tainted) for d in active_decisions)
     is_tainted = bool(topic.external_content_tainted) or any_dec_tainted
@@ -1651,6 +1660,7 @@ def _format_tripwire_badge(
         if topic is not None
         else topic_id
     ) or topic_id
+    title = f"{_sensitive_label(topic)}{title}"
     is_tainted = bool(decision.external_content_tainted) or bool(
         topic is not None and topic.external_content_tainted
     )

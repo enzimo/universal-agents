@@ -282,7 +282,12 @@ count (`settings_support.mjs` `createAttentionCount`; zero hides the badge—nev
 - **Memories:** **Personal** and **Team** secondary tabs, newest-updated first,
   showing read-only `Short version agents see: <summary>` when present, inline
   editing bound to record digest, and two-step delete confirmation on the same
-  button (`access_inbox.mjs`).
+  button (`access_inbox.mjs`). A personal memory carries one worded chip
+  (`.memory-mark`): green **Fine to mention in groups**, or amber **Sensitive**,
+  **Sensitive · suggested** (an agent's mark) and **Not reviewed · treated as
+  sensitive**. Until the person decides, an amber card also offers **Keep
+  sensitive** and **Fine to mention**; the editor has an **In group chats**
+  select.
 - **Appearance:** visible **Color Theme** picker plus **Customize Theme** (left
   drawer over the live background; **Cancel**/Escape reverts, **Done** saves,
   **Regenerate Mesh** on its own row above Cancel/Done, **Share settings** YAML
