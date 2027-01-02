@@ -1330,6 +1330,7 @@ def test_departure_sweep_clears_team_snapshots_once_per_standing_change(tmp_path
 
 
 @pytest.mark.live
+@pytest.mark.postgres
 def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: Path) -> None:
     import os
     from concurrent.futures import ThreadPoolExecutor
@@ -2087,6 +2088,7 @@ def test_clear_stored_layer2_snapshots_clears_upgraded_epochs_with_null_owner(
 
 
 @pytest.mark.live
+@pytest.mark.postgres
 def test_live_postgres_cleanup_pinned_delete_and_epoch_commit_lock_order_no_deadlock(
     tmp_path: Path,
 ) -> None:
