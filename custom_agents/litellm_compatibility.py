@@ -26,12 +26,23 @@ _BEDROCK_MODEL_PREFIX_RE = re.compile(
 _MODEL_VERSION_SUFFIX_RE = re.compile(r":\d+$")
 # Routing/tier suffix on gateway model IDs (e.g. openrouter/openai/gpt-4o:free, :extended).
 _ROUTING_TAG_SUFFIX_RE = re.compile(r":[a-z0-9._-]+$")
-# Proprietary OpenAI model families (GPT-3.5/4/4o/5+/N, chatgpt-*, and o-series).
-# Excludes open-weight gpt-oss models and non-OpenAI vendors.
+# Extra vendor/region prefixes that appear on OpenAI model tails across gateways
+# (e.g. us-gov.openai.gpt-5.4, in.openai.gpt-5.6-luna, databricks/databricks-gpt-5-4,
+# databricks/system.ai.gpt-6-2-astra, snowflake/openai-gpt-5). Applied inside
+# is_openai_model_id so normalize_model_id_tail does not alter unrelated classifiers.
+_OPENAI_MODEL_TAIL_PREFIX_RE = re.compile(
+    r"^(?:(?:us-gov|in)\.openai\.|databricks-|system\.ai\.|openai-)"
+)
+# Proprietary OpenAI model families: numbered GPT generations (3.5, 4/4o, 5+),
+# unnumbered gpt-<alias>-latest aliases, chatgpt-*, chat-latest, codex-mini, and o-series.
+# Explicitly excludes open-weight gpt-oss/gpt-j/gpt-neo models and non-OpenAI vendors.
 _OPENAI_MODEL_FAMILY_PATTERN = re.compile(
-    r"^(?:"
+    r"^(?!gpt-(?:oss|j|neo)(?:$|[-.:]))(?:"
     r"gpt-(?:3\.5|4o?|[5-9]|[1-9]\d+)(?:$|[-.])|"
+    r"gpt-[a-z0-9-]+-latest$|"
     r"chatgpt(?:$|[-.])|"
+    r"chat-latest$|"
+    r"codex-mini(?:$|[-.])|"
     r"o[1-9](?:$|[-.])"
     r")"
 )
@@ -69,6 +80,7 @@ def is_openai_model_id(model_id: object) -> bool:
         tail = tail[3:].split(":", 1)[0]
     else:
         tail = _ROUTING_TAG_SUFFIX_RE.sub("", tail)
+    tail = _OPENAI_MODEL_TAIL_PREFIX_RE.sub("", tail)
     return _OPENAI_MODEL_FAMILY_PATTERN.match(tail) is not None
 
 

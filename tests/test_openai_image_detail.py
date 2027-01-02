@@ -47,6 +47,9 @@ def test_normalize_model_id_tail_strips_gateway_bedrock_and_version_suffix() -> 
     assert normalize_model_id_tail("bedrock/openai.gpt-5.4") == "gpt-5.4"
     assert normalize_model_id_tail("us.anthropic.claude-haiku-4-5-20251001-v1:0") == "claude-haiku-4-5-20251001-v1"
     assert normalize_model_id_tail("  chatgpt/GPT-5.4  ") == "gpt-5.4"
+    # Extra gateway spellings live in is_openai_model_id so unrelated classifiers stay unchanged.
+    assert normalize_model_id_tail("databricks/databricks-gpt-5-4") == "databricks-gpt-5-4"
+    assert normalize_model_id_tail("us-gov.openai.gpt-5.4") == "us-gov.openai.gpt-5.4"
 
 
 @pytest.mark.parametrize(
@@ -65,6 +68,15 @@ def test_normalize_model_id_tail_strips_gateway_bedrock_and_version_suffix() -> 
         "gpt-5-image",
         "gpt-5.4",
         "gpt-6",
+        "gpt-sol-latest",
+        "gpt-terra-latest",
+        "gpt-luna-latest",
+        "gpt-astra-latest",
+        "gpt-mini-latest",
+        "gpt-chat-latest",
+        "gpt-daybreak-blue-latest",
+        "gpt-daybreak-red-latest",
+        "chat-latest",
         "chatgpt-4o-latest",
         "chatgpt/gpt-5.4",
         "o1",
@@ -73,7 +85,9 @@ def test_normalize_model_id_tail_strips_gateway_bedrock_and_version_suffix() -> 
         "o3-mini",
         "o4-mini",
         "openai/gpt-4o",
+        "openai/gpt-sol-latest",
         "litellm_proxy/openai/gpt-4o",
+        "litellm_proxy/openai/gpt-sol-latest",
         "openrouter/openai/gpt-4o:free",
         "openrouter/openai/gpt-4o:extended",
         "openrouter/openai/gpt-5.4:free",
@@ -81,13 +95,26 @@ def test_normalize_model_id_tail_strips_gateway_bedrock_and_version_suffix() -> 
         "vercel_ai_gateway/openai/gpt-5.4",
         "bedrock/openai.gpt-5.4",
         "bedrock_mantle/openai.gpt-5.4",
+        "bedrock_mantle/gpt-sol-latest",
+        "us-gov.openai.gpt-5.4",
+        "in.openai.gpt-5.6-luna",
         "databricks/gpt-5",
+        "databricks/databricks-gpt-5-4",
+        "databricks/system.ai.gpt-6-2-astra",
+        "snowflake/openai-gpt-5",
+        "gradient_ai/openai-gpt-4o",
         "aihubmix/gpt-4o",
+        "aihubmix/gpt-chat-latest",
         "replicate/openai/gpt-4o",
         "azure/gpt-4o",
+        "azure/codex-mini",
+        "azure/eu/codex-mini",
+        "azure/gpt-sol-latest",
         "azure_ai/gpt-4.1",
+        "azure_ai/codex-mini",
         "github/gpt-4o",
         "github_copilot/gpt-4.1",
+        "github_copilot/gpt-sol-latest",
         "ft:gpt-4o-mini-2024-07-18:org::id",
         "openai/ft:gpt-4o-2024-08-06:my-org:custom:id",
         "litellm_proxy/ft:gpt-4.1:org::id",
@@ -109,6 +136,8 @@ def test_is_openai_model_id_matches_openai_families_across_gateways(model_id: st
         "xai/grok-4",
         "x-ai/grok-4.20",
         "bedrock/openai.gpt-oss-120b:0",
+        "databricks/databricks-gpt-oss-120b",
+        "us-gov.openai.gpt-oss-20b-1:0",
         "ollama/gpt-oss:20b",
         "ollama/llama3.2-vision:11b",
         "vllm/qwen2.5-vl-72b",
@@ -116,6 +145,10 @@ def test_is_openai_model_id_matches_openai_families_across_gateways(model_id: st
         "openai/gpt-oss-120b",
         "litellm_proxy/openai/qwen2.5-vl-72b",
         "gpt-oss-120b",
+        "gpt-oss-latest",
+        "gpt-oss:latest",
+        "gpt-j-latest",
+        "gpt-neo-latest",
         "ft:llama-3-8b:org::id",
         "custom-local-model",
     ],
@@ -140,23 +173,29 @@ def test_is_openai_model_id_rejects_non_openai_models(model_id: str) -> None:
         "bedrock/openai.gpt-5.4",
         "databricks/gpt-5",
         "openrouter/openai/gpt-5.4:free",
-        "openrouter/openai/o3:extended",
         "azure/o3-mini",
         "litellm_proxy/openai/gpt-5.4",
-        # Non-reasoning OpenAI models should still match is_openai_model_id.
-        "gpt-4.1",
-        "gpt-5-image",
-        "ft:gpt-4o-mini-2024-07-18:org::id",
-        # Non-OpenAI models must be False for both.
-        "anthropic/claude-sonnet-4-5",
-        "azure/deepseek-r1",
-        "bedrock/openai.gpt-oss-120b:0",
-        "xai/grok-4",
     ],
 )
 def test_every_openai_reasoning_model_also_matches_is_openai_model_id(model_id: str) -> None:
-    if is_openai_reasoning_model(model_id):
-        assert is_openai_model_id(model_id) is True
+    assert is_openai_reasoning_model(model_id) is True
+    assert is_openai_model_id(model_id) is True
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "anthropic/claude-sonnet-4-5",
+        "azure/deepseek-r1",
+        "bedrock/openai.gpt-oss-120b:0",
+        "databricks/databricks-gpt-oss-120b",
+        "us-gov.openai.gpt-oss-20b-1:0",
+        "xai/grok-4",
+    ],
+)
+def test_non_openai_models_are_false_for_both_openai_detectors(model_id: str) -> None:
+    assert is_openai_reasoning_model(model_id) is False
+    assert is_openai_model_id(model_id) is False
 
 
 def test_is_openai_litellm_route_requires_openai_tail_for_custom_api_base() -> None:
@@ -168,6 +207,15 @@ def test_is_openai_litellm_route_requires_openai_tail_for_custom_api_base() -> N
     assert is_openai_litellm_route(model_id="litellm_proxy/openai/gpt-oss-120b", api_base=custom_base) is False
     assert is_openai_litellm_route(model_id="openai/gpt-4o", api_base=custom_base) is True
     assert is_openai_litellm_route(model_id="litellm_proxy/openai/gpt-4o", api_base=custom_base) is True
+    assert is_openai_litellm_route(model_id="openai/gpt-sol-latest", api_base="https://gateway.example/v1") is True
+    assert is_openai_litellm_route(
+        model_id="litellm_proxy/openai/gpt-sol-latest",
+        api_base="https://gateway.example/v1",
+    ) is True
+    assert is_openai_litellm_route(
+        model_id="databricks/databricks-gpt-5-4",
+        api_base="https://gateway.example/v1",
+    ) is True
 
     # Without a custom api_base, explicit openai/* targets OpenAI directly.
     assert is_openai_litellm_route(model_id="openai/future-vision-model", api_base=None) is True

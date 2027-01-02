@@ -471,3 +471,292 @@ def test_native_anthropic_model_streams_with_signed_context_key_binding_and_no_f
             _CALL_KEYS.reset(token)
 
     asyncio.run(_run())
+
+
+# Default OpenAI image detail='high' across factory routes (A1-A3) -----------------------------
+
+
+def _factory_image_and_tool_messages() -> list[dict]:
+    sample_png = b"\x89PNG\r\n\x1a\nfactory-image"
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"text": "Inspect this image"},
+                {"image": {"format": "png", "source": {"bytes": sample_png}}},
+                {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": None}},
+                {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": "low"}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "toolUse": {
+                        "toolUseId": "call_factory_img",
+                        "name": "take_screenshot",
+                        "input": {},
+                    }
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "toolResult": {
+                        "toolUseId": "call_factory_img",
+                        "status": "success",
+                        "content": [
+                            {"text": "captured"},
+                            {"image": {"format": "png", "source": {"bytes": sample_png}}},
+                            {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": "auto"}},
+                        ],
+                    }
+                }
+            ],
+        },
+    ]
+
+
+def test_openai_chat_completions_route_defaults_image_detail_to_high_without_mutating() -> None:
+    import copy
+    from strands.models.model import CacheConfig
+    from strands.models.openai import OpenAIModel
+    from custom_agents.openai_image_detail import OpenAIHighDetailChatModel
+    from custom_agents.prompt_caching import clone_model_with_cache_config
+
+    model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="openai_chat",
+            model_id="gpt-4o",
+            model_keys=env_model_keys("test-key", env_var="OPENAI_API_KEY"),
+        )
+    )
+    assert isinstance(model, OpenAIModel)
+    assert isinstance(model, OpenAIHighDetailChatModel)
+
+    messages = _factory_image_and_tool_messages()
+    snapshot = copy.deepcopy(messages)
+
+    request = model.format_request(messages)
+    assert messages == snapshot
+    assert request["messages"][0]["content"][1]["image_url"]["detail"] == "high"
+    assert request["messages"][0]["content"][2]["image_url"]["detail"] == "high"
+    assert request["messages"][0]["content"][3]["image_url"]["detail"] == "low"
+    assert request["messages"][-1]["role"] == "user"
+    assert request["messages"][-1]["content"][0]["image_url"]["detail"] == "high"
+    assert request["messages"][-1]["content"][1]["image_url"]["detail"] == "auto"
+
+    cloned = clone_model_with_cache_config(model, CacheConfig(cache_key="ua-chat-cache"))
+    cloned_request = cloned.format_request(messages)
+    assert cloned_request["messages"][0]["content"][1]["image_url"]["detail"] == "high"
+
+    # Base Strands OpenAIModel class remains unpatched.
+    raw = {"image": {"format": "png", "source": {"bytes": b"\x89PNG\r\n\x1a\nraw"}}}
+    assert OpenAIModel.format_request_message_content(raw)["image_url"]["detail"] == "auto"
+
+
+def test_openai_and_litellm_responses_routes_default_image_detail_to_high_for_openai_models() -> None:
+    import copy
+    from strands.models.model import CacheConfig
+    from custom_agents.openai_image_detail import OpenAIHighDetailResponsesModel
+    from custom_agents.prompt_caching import clone_model_with_cache_config
+
+    cases = [
+        (
+            StrandsModelFactoryConfig(
+                provider="openai",
+                model_id="gpt-4o",
+                model_keys=env_model_keys("test-key", env_var="OPENAI_API_KEY"),
+            ),
+            False,
+        ),
+        (
+            StrandsModelFactoryConfig(
+                provider="openai",
+                model_id="gpt-5.4",
+                model_keys=env_model_keys("test-key", env_var="OPENAI_API_KEY"),
+            ),
+            True,
+        ),
+        (
+            StrandsModelFactoryConfig(
+                provider="litellm",
+                model_id="openai/gpt-4o",
+                litellm_api_mode="responses",
+                litellm_api_base="https://proxy.example.test/v1",
+                model_keys=env_model_keys("test-key"),
+            ),
+            False,
+        ),
+        (
+            StrandsModelFactoryConfig(
+                provider="litellm",
+                model_id="openai/gpt-sol-latest",
+                litellm_api_mode="responses",
+                litellm_api_base="https://proxy.example.test/v1",
+                model_keys=env_model_keys("test-key"),
+            ),
+            False,
+        ),
+        (
+            StrandsModelFactoryConfig(
+                provider="litellm",
+                model_id="databricks/databricks-gpt-5-4",
+                litellm_api_mode="responses",
+                litellm_api_base="https://proxy.example.test/v1",
+                model_keys=env_model_keys("test-key"),
+            ),
+            False,
+        ),
+        (
+            StrandsModelFactoryConfig(
+                provider="litellm",
+                model_id="openai/gpt-5.4",
+                litellm_api_mode="responses",
+                litellm_api_base="https://proxy.example.test/v1",
+                model_keys=env_model_keys("test-key"),
+            ),
+            True,
+        ),
+        (
+            StrandsModelFactoryConfig(
+                provider="litellm",
+                model_id="custom-openai-model",
+                litellm_api_mode="responses",
+                litellm_api_base="https://api.openai.com/v1",
+                model_keys=env_model_keys("test-key"),
+            ),
+            False,
+        ),
+    ]
+
+    for config, expects_reasoning_adapter in cases:
+        model = build_strands_model(config)
+        assert isinstance(model, OpenAIResponsesModel)
+        assert isinstance(model, OpenAIHighDetailResponsesModel)
+        assert isinstance(model, OpenAIReasoningResponsesModel) is expects_reasoning_adapter
+
+        messages = _factory_image_and_tool_messages()
+        snapshot = copy.deepcopy(messages)
+        request = model._format_request(messages, [], model_state={})  # noqa: SLF001 - verifies wire contract.
+        assert messages == snapshot
+
+        user_parts = request["input"][0]["content"]
+        assert user_parts[1]["detail"] == "high"
+        assert user_parts[2]["detail"] == "high"
+        assert user_parts[3]["detail"] == "low"
+
+        tool_output = request["input"][2]["output"]
+        assert tool_output[1]["detail"] == "high"
+        assert tool_output[2]["detail"] == "auto"
+
+        cloned = clone_model_with_cache_config(model, CacheConfig(cache_key="ua-resp-cache"))
+        cloned_request = cloned._format_request(messages, [], model_state={})  # noqa: SLF001
+        assert cloned_request["input"][0]["content"][1]["detail"] == "high"
+
+    # Base Strands OpenAIResponsesModel class remains unpatched.
+    raw = {"image": {"format": "png", "source": {"bytes": b"\x89PNG\r\n\x1a\nraw"}}}
+    assert "detail" not in OpenAIResponsesModel._format_request_message_content(raw)  # noqa: SLF001
+
+
+def test_non_openai_providers_and_non_openai_litellm_responses_omit_openai_image_detail() -> None:
+    from custom_agents.model_keys import ResolvedKey, _CALL_KEYS
+    from custom_agents.openai_image_detail import OpenAIHighDetailResponsesModel
+    from custom_messages.contracts.model_keys_v1 import KeySource
+
+    sample_png = b"\x89PNG\r\n\x1a\nnon-openai-image"
+    single_image_messages = [
+        {"role": "user", "content": [{"image": {"format": "png", "source": {"bytes": sample_png}}}]}
+    ]
+
+    # Anthropic
+    anthropic_model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="anthropic",
+            model_id="claude-sonnet-4-5",
+            model_keys=env_model_keys("anth-key", env_var="ANTHROPIC_API_KEY"),
+        )
+    )
+    token = _CALL_KEYS.set(
+        {
+            "https://api.anthropic.com": ResolvedKey(
+                "https://api.anthropic.com", "anth-key", KeySource.STORED
+            )
+        }
+    )
+    try:
+        anthropic_req = anthropic_model.format_request(single_image_messages)
+    finally:
+        _CALL_KEYS.reset(token)
+    assert "detail" not in anthropic_req["messages"][0]["content"][0]
+
+    # Bedrock
+    bedrock_model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="bedrock",
+            model_id="us.anthropic.claude-sonnet-4-5-v1:0",
+        )
+    )
+    bedrock_req = bedrock_model.format_request(single_image_messages)
+    assert "detail" not in bedrock_req["messages"][0]["content"][0]["image"]
+
+    # Gemini
+    gemini_model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="gemini",
+            model_id="gemini-2.5-pro",
+            model_keys=env_model_keys("gem-key", env_var="GEMINI_API_KEY"),
+        )
+    )
+    gemini_req = gemini_model._format_request(single_image_messages, None, None, {})  # noqa: SLF001
+    assert "detail" not in gemini_req["contents"][0]["parts"][0]
+
+    # xAI, xAI OAuth, and non-OpenAI LiteLLM Responses stay on plain OpenAIResponsesModel.
+    non_openai_responses_configs = [
+        StrandsModelFactoryConfig(
+            provider="xai",
+            model_id="grok-4.5",
+            model_keys=env_model_keys("xai-key", env_var="XAI_API_KEY"),
+        ),
+        StrandsModelFactoryConfig(
+            provider="xai-oauth",
+            model_id="grok-4.5",
+            xai_oauth={"access_token": "xai-oauth-token"},
+        ),
+        StrandsModelFactoryConfig(
+            provider="litellm",
+            model_id="anthropic/claude-sonnet-4-5",
+            litellm_api_mode="responses",
+            litellm_api_base="https://proxy.example.test/v1",
+            model_keys=env_model_keys("test-key"),
+        ),
+        StrandsModelFactoryConfig(
+            provider="litellm",
+            model_id="openai/qwen2.5-vl-72b",
+            litellm_api_mode="responses",
+            litellm_api_base="http://vllm.local:8000/v1",
+            model_keys=env_model_keys("test-key"),
+        ),
+        StrandsModelFactoryConfig(
+            provider="litellm",
+            model_id="openai/gpt-oss-120b",
+            litellm_api_mode="responses",
+            litellm_api_base="http://vllm.local:8000/v1",
+            model_keys=env_model_keys("test-key"),
+        ),
+    ]
+
+    for config in non_openai_responses_configs:
+        model = build_strands_model(config)
+        assert isinstance(model, OpenAIResponsesModel)
+        assert not isinstance(model, OpenAIHighDetailResponsesModel)
+        req = model._format_request(_factory_image_and_tool_messages(), [], model_state={})  # noqa: SLF001
+        user_parts = req["input"][0]["content"]
+        assert "detail" not in user_parts[1]
+        assert "detail" not in user_parts[2]
+        assert user_parts[3]["detail"] == "low"
+        tool_output = req["input"][2]["output"]
+        assert "detail" not in tool_output[1]
+        assert tool_output[2]["detail"] == "auto"

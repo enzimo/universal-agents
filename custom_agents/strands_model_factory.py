@@ -8,7 +8,10 @@ import re
 from typing import Any, Mapping, Optional
 from urllib.parse import urlparse
 
-from custom_agents.litellm_compatibility import normalize_model_id_tail
+from custom_agents.litellm_compatibility import (
+    normalize_model_id_tail,
+    uses_openai_default_image_detail,
+)
 from custom_agents.model_keys import (
     NO_KEY_PLACEHOLDER,
     CallKeyedClientArgs,
@@ -177,18 +180,33 @@ def _build_provider_model(config: StrandsModelFactoryConfig) -> Any:
     return builder(config, provider, litellm_api_mode, model_metadata)
 
 
-def _responses_model_class(provider: str, model_id: str, litellm_api_mode: str) -> Any:
-    """Pick the reasoning-replay adapter for OpenAI reasoning models."""
-
-    from custom_agents.openai_reasoning_responses_model import OpenAIReasoningResponsesModel
-    from strands.models.openai_responses import OpenAIResponsesModel
+def _responses_model_class(
+    provider: str,
+    model_id: str,
+    litellm_api_mode: str,
+    *,
+    api_base: Optional[str] = None,
+) -> Any:
+    """Pick the Responses adapter for OpenAI reasoning, OpenAI high-detail, or generic routes."""
 
     if uses_openai_reasoning_responses_adapter(
         provider=provider,
         model_id=model_id,
         litellm_api_mode=litellm_api_mode,
     ):
+        from custom_agents.openai_reasoning_responses_model import OpenAIReasoningResponsesModel
+
         return OpenAIReasoningResponsesModel
+    if uses_openai_default_image_detail(
+        provider=provider,
+        model_id=model_id,
+        api_base=api_base,
+    ):
+        from custom_agents.openai_image_detail import OpenAIHighDetailResponsesModel
+
+        return OpenAIHighDetailResponsesModel
+    from strands.models.openai_responses import OpenAIResponsesModel
+
     return OpenAIResponsesModel
 
 
@@ -414,7 +432,12 @@ def _build_litellm_responses_model(
     request_timeout = _positive_request_timeout(config)
     if request_timeout is not None:
         client_args["timeout"] = request_timeout
-    model_class = _responses_model_class(provider, config.model_id, litellm_api_mode)
+    model_class = _responses_model_class(
+        provider,
+        config.model_id,
+        litellm_api_mode,
+        api_base=config.litellm_api_base,
+    )
     model = model_class(
         client_args=client_args,
         model_id=config.model_id,
@@ -529,11 +552,11 @@ def _build_openai_chat_model(
 ) -> Any:
     """Providers without their own builder use OpenAI's Chat Completions with OpenAI's key."""
 
-    from strands.models.openai import OpenAIModel
+    from custom_agents.openai_image_detail import OpenAIHighDetailChatModel
 
     endpoint = well_known_endpoint(EndpointKind.OPENAI)
     keys = _model_keys(config)
-    model = OpenAIModel(
+    model = OpenAIHighDetailChatModel(
         # The fixed address, so OPENAI_BASE_URL cannot send this key elsewhere.
         client_args={"api_key": openai_key_function(endpoint, keys), "base_url": _well_known_base(EndpointKind.OPENAI)},
         model_id=config.model_id,
