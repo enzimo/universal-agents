@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import functools
@@ -701,7 +701,7 @@ class WorkspaceEventBroker:
         )
 
         # If thread status changed and objectives/tasks were not already probed,
-        # refresh objectives/tasks promptly (C03).
+        # refresh objectives/tasks promptly (C03) without clobbering inflight probes.
         extra_domains: list[str] = []
         if (
             not is_first
@@ -709,13 +709,18 @@ class WorkspaceEventBroker:
             and snapshot.thread_status is not None
             and _stable_digest(snapshot.thread_status) != stream._thread_status_digest
         ):
-            if DOMAIN_OBJECTIVES not in due_domains:
-                extra_domains.append(DOMAIN_OBJECTIVES)
-            if DOMAIN_TASKS not in due_domains:
-                extra_domains.append(DOMAIN_TASKS)
-        if extra_domains:
             async with stream._state_lock:
-                stream._dirty_domains.difference_update(extra_domains)
+                for candidate in (DOMAIN_OBJECTIVES, DOMAIN_TASKS):
+                    if candidate in due_domains:
+                        continue
+                    running = stream._domain_inflight.get(candidate)
+                    if running is not None and not running.done():
+                        self._log_probe_stalled(stream, candidate)
+                        continue
+                    extra_domains.append(candidate)
+                if extra_domains:
+                    stream._dirty_domains.difference_update(extra_domains)
+        if extra_domains:
             extra_snapshot = await self._collect_probes(
                 stream,
                 due_domains=tuple(extra_domains),
@@ -740,7 +745,11 @@ class WorkspaceEventBroker:
             for domain in snapshot.succeeded_domains:
                 stream._last_probed_at[domain] = completed_at
                 stream._domain_failures.pop(domain, None)
-                stream._stale_domains.discard(domain)
+                if domain == DOMAIN_TASKS and snapshot.tasks_failed_agents:
+                    # Partial per-agent task failure leaves the tasks snapshot incomplete.
+                    stream._stale_domains.add(DOMAIN_TASKS)
+                else:
+                    stream._stale_domains.discard(domain)
             for domain in snapshot.failed_domains:
                 stream._last_probed_at[domain] = completed_at
                 stream._domain_failures[domain] = min(
@@ -793,6 +802,19 @@ class WorkspaceEventBroker:
             return False, None
         task: asyncio.Task[Any] = asyncio.create_task(coro_factory())
         stream._domain_inflight[domain] = task
+        caller_detached = False
+
+        def _on_probe_done(done_task: asyncio.Task[Any]) -> None:
+            if stream._domain_inflight.get(domain) is done_task:
+                stream._domain_inflight.pop(domain, None)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None and caller_detached:
+                    self._log_probe_failure(stream, domain)
+            if caller_detached and not self._closing and domain in stream._dirty_domains:
+                stream._bump_wakeup()
+
+        task.add_done_callback(_on_probe_done)
         effective_timeout = (
             self.probe_timeout_seconds
             if timeout_seconds is None
@@ -805,9 +827,13 @@ class WorkspaceEventBroker:
             )
             return True, result
         except TimeoutError:
+            caller_detached = True
             self._log_probe_failure(stream, domain)
+            if task.done() and not self._closing and domain in stream._dirty_domains:
+                stream._bump_wakeup()
             return False, None
         except asyncio.CancelledError:
+            caller_detached = True
             raise
         except Exception:
             self._log_probe_failure(stream, domain)
@@ -1173,10 +1199,13 @@ class WorkspaceEventBroker:
                     evict_bytes=False,
                 )
                 emitted = True
-            if (
+            unread_changed = (
                 prev_counts is not None
                 and prev_counts.get("unread_notices") != counts.get("unread_notices")
-            ):
+            ) or (
+                prev_counts is None and int(counts.get("unread_notices") or 0) > 0
+            )
+            if unread_changed:
                 stream._append_locked(
                     "inbox.notices",
                     {"counts": dict(counts)},
@@ -1347,14 +1376,17 @@ async def _drain_transcript_messages(
     response: web.StreamResponse,
     write_timeout: float,
     first_page: Any = None,
-) -> tuple[str, int, int]:
+    page_gate: Callable[[], Awaitable[bool]] | None = None,
+) -> tuple[str, int, int, bool]:
     """Page durable transcript events directly without buffering in memory.
 
     When ``first_page`` is provided (for example after cursor validation on the
     restart path), it is drained before fetching subsequent pages so the frame
-    format stays in one place (C23).
+    format stays in one place (C23). When ``page_gate`` is provided, it is
+    checked before fetching each subsequent page so revoked sessions or a
+    closing broker stop multi-page catchup immediately.
 
-    Returns ``(updated_transcript_cursor, updated_transcript_seq, emitted_count)``.
+    Returns ``(updated_transcript_cursor, updated_transcript_seq, emitted_count, stopped)``.
     """
 
     current_tc = transcript_cursor
@@ -1419,7 +1451,9 @@ async def _drain_transcript_messages(
             emitted += 1
         if not page.has_more:
             break
-    return current_tc, current_tseq, emitted
+        if page_gate is not None and not await page_gate():
+            return current_tc, current_tseq, emitted, True
+    return current_tc, current_tseq, emitted, False
 
 
 async def stream_workspace_events(
@@ -1441,6 +1475,10 @@ async def stream_workspace_events(
         requested_cursor = _resolve_requested_cursor(request)
     except WorkspaceEventCursorError as exc:
         raise web.HTTPBadRequest(text=str(exc)) from exc
+    if broker.closing:
+        raise web.HTTPServiceUnavailable(
+            text="External workspace event stream is shutting down."
+        )
 
     response = web.StreamResponse(
         headers={
@@ -1455,27 +1493,54 @@ async def stream_workspace_events(
     stream = broker.stream_for(owner)
     stream.add_subscriber()
     write_timeout = broker.write_timeout_seconds
-    try:
-        state_seq, transcript_cursor, transcript_seq, should_continue = (
-            await _initialize_client_stream(
-                broker=broker,
-                stream=stream,
-                requested_cursor=requested_cursor,
-                response=response,
-                write_timeout=write_timeout,
+
+    async def _check_page_gate() -> bool:
+        if (
+            broker.closing
+            or request.transport is None
+            or request.transport.is_closing()
+        ):
+            return False
+        try:
+            await asyncio.to_thread(auth.require_workspace_session, request)
+        except (web.HTTPUnauthorized, web.HTTPForbidden):
+            await _write_frame(
+                response,
+                _format_sse_frame(
+                    event_id=None,
+                    event_type="unauthorized",
+                    payload={"reason": "session_invalid"},
+                ),
+                timeout=write_timeout,
             )
+            return False
+        return True
+
+    try:
+        (
+            state_seq,
+            transcript_cursor,
+            transcript_seq,
+            seen_generation,
+            should_continue,
+        ) = await _initialize_client_stream(
+            broker=broker,
+            stream=stream,
+            requested_cursor=requested_cursor,
+            response=response,
+            write_timeout=write_timeout,
+            page_gate=_check_page_gate,
         )
         if not should_continue:
             return response
 
-        seen_generation = stream.wakeup_generation
         last_frame_at = float(broker._clock())
         while (
             not broker.closing
             and request.transport is not None
             and not request.transport.is_closing()
         ):
-            seen_generation, woke = await stream.wait_for_generation(
+            seen_generation, _woke = await stream.wait_for_generation(
                 seen_generation, broker.poll_interval_seconds
             )
             if (
@@ -1486,23 +1551,12 @@ async def stream_workspace_events(
                 break
 
             # Re-verify bearer session and active token standing off the loop.
-            try:
-                await asyncio.to_thread(auth.require_workspace_session, request)
-            except (web.HTTPUnauthorized, web.HTTPForbidden):
-                await _write_frame(
-                    response,
-                    _format_sse_frame(
-                        event_id=None,
-                        event_type="unauthorized",
-                        payload={"reason": "session_invalid"},
-                    ),
-                    timeout=write_timeout,
-                )
+            if not await _check_page_gate():
                 break
 
             # 1. Drain any new durable transcript messages directly in bounded pages.
             try:
-                transcript_cursor, transcript_seq, msg_count = (
+                transcript_cursor, transcript_seq, msg_count, stopped = (
                     await _drain_transcript_messages(
                         application=broker.application,
                         owner=owner,
@@ -1511,6 +1565,7 @@ async def stream_workspace_events(
                         transcript_cursor=transcript_cursor,
                         response=response,
                         write_timeout=write_timeout,
+                        page_gate=_check_page_gate,
                     )
                 )
             except TranscriptCursorError as exc:
@@ -1522,9 +1577,17 @@ async def stream_workspace_events(
                     write_timeout=write_timeout,
                 )
                 break
+            if stopped:
+                break
 
             # 2. Run deduplicated snapshot domain refresh (probes run outside lock).
             await broker.refresh_owner(owner, force_all=False, baseline_only=False)
+            if (
+                broker.closing
+                or request.transport is None
+                or request.transport.is_closing()
+            ):
+                break
 
             # 3. Emit any newly appended state events after state_seq.
             try:
@@ -1572,7 +1635,7 @@ async def stream_workspace_events(
             now = float(broker._clock())
             if msg_count > 0 or state_count > 0:
                 last_frame_at = now
-            elif not woke and (now - last_frame_at) >= broker.heartbeat_seconds:
+            elif (now - last_frame_at) >= broker.heartbeat_seconds:
                 await _write_frame(response, b": heartbeat\n\n", timeout=write_timeout)
                 last_frame_at = now
     except (ConnectionError, TimeoutError):
@@ -1601,11 +1664,15 @@ async def _initialize_client_stream(
     requested_cursor: WorkspaceCursor | None,
     response: web.StreamResponse,
     write_timeout: float,
-) -> tuple[int, str, int, bool]:
-    """Perform initial baseline or resume handshake; returns (state_seq, tc, tseq, continue)."""
+    page_gate: Callable[[], Awaitable[bool]] | None = None,
+) -> tuple[int, str, int, int, bool]:
+    """Perform initial baseline or resume handshake; returns (state_seq, tc, tseq, seen_gen, continue)."""
 
     owner = stream.owner
     if requested_cursor is None:
+        # Capture wakeup generation BEFORE handshake I/O so any revocation or state
+        # wakeup arriving during refresh_owner or frame writes triggers promptly.
+        seen_generation = stream.wakeup_generation
         transcript_cursor = await asyncio.to_thread(
             broker.application.transcripts.snapshot_cursor
         )
@@ -1617,6 +1684,8 @@ async def _initialize_client_stream(
             force_all=not stream._initialized,
             baseline_only=not stream._initialized,
         )
+        if broker.closing:
+            return 0, "", 0, seen_generation, False
         state_seq = stream.latest_state_seq
         cursor_str = format_workspace_cursor(
             stream_id=stream.stream_id,
@@ -1641,7 +1710,7 @@ async def _initialize_client_stream(
             ),
             timeout=write_timeout,
         )
-        return state_seq, transcript_cursor, transcript_seq, True
+        return state_seq, transcript_cursor, transcript_seq, seen_generation, True
 
     is_restart = requested_cursor.stream_id != stream.stream_id
     initial_state_seq = stream.latest_state_seq if is_restart else requested_cursor.state_seq
@@ -1668,8 +1737,9 @@ async def _initialize_client_stream(
                 reason=str(exc),
                 write_timeout=write_timeout,
             )
-            return 0, "", 0, False
+            return 0, "", 0, stream.wakeup_generation, False
 
+        seen_generation = stream.wakeup_generation
         # Pass baseline_only=not stream._initialized so live subscribers on an already-
         # initialized stream never lose diff events when another client reconnects stale (F4).
         await broker.refresh_owner(
@@ -1677,6 +1747,8 @@ async def _initialize_client_stream(
             force_all=True,
             baseline_only=not stream._initialized,
         )
+        if broker.closing:
+            return 0, "", 0, seen_generation, False
 
         # Emit ONE atomic resync frame FIRST carrying (new_stream_id, latest_state_seq,
         # requested transcript_cursor) so a disconnect right after resync safely drains
@@ -1710,7 +1782,7 @@ async def _initialize_client_stream(
 
         # Now drain the pre-fetched page and any remaining durable transcript pages via the shared helper (C23).
         try:
-            transcript_cursor, transcript_seq, _ = await _drain_transcript_messages(
+            transcript_cursor, transcript_seq, _, stopped = await _drain_transcript_messages(
                 application=broker.application,
                 owner=owner,
                 stream_id=stream.stream_id,
@@ -1719,6 +1791,7 @@ async def _initialize_client_stream(
                 response=response,
                 write_timeout=write_timeout,
                 first_page=first_page,
+                page_gate=page_gate,
             )
         except TranscriptCursorError as exc:
             await _emit_cursor_reset(
@@ -1728,10 +1801,51 @@ async def _initialize_client_stream(
                 reason=str(exc),
                 write_timeout=write_timeout,
             )
-            return 0, "", 0, False
-        return state_seq, transcript_cursor, transcript_seq, True
+            return 0, "", 0, seen_generation, False
+        if stopped:
+            return state_seq, transcript_cursor, transcript_seq, seen_generation, False
+        return state_seq, transcript_cursor, transcript_seq, seen_generation, True
 
+    # Validate BOTH state_seq and durable transcript cursor BEFORE calling refresh_owner so
+    # bogus or out-of-range same-stream cursors cannot amplify into full backend probes.
+    try:
+        async with stream._state_lock:
+            stream.events_after(requested_cursor.state_seq)
+    except WorkspaceCursorResetRequired as exc:
+        await _emit_cursor_reset(
+            broker=broker,
+            stream=stream,
+            response=response,
+            reason=exc.reason,
+            write_timeout=write_timeout,
+        )
+        return 0, "", 0, stream.wakeup_generation, False
+
+    try:
+        await asyncio.to_thread(
+            broker.application.transcripts.cursor_sequence,
+            requested_cursor.transcript_cursor,
+        )
+        first_page = await asyncio.to_thread(
+            broker.application.transcripts.list_events,
+            owner_canonical_user_id=owner,
+            after_cursor=requested_cursor.transcript_cursor,
+            limit=TRANSCRIPT_PAGE_LIMIT,
+        )
+    except TranscriptCursorError as exc:
+        await _emit_cursor_reset(
+            broker=broker,
+            stream=stream,
+            response=response,
+            reason=str(exc),
+            write_timeout=write_timeout,
+        )
+        return 0, "", 0, stream.wakeup_generation, False
+
+    seen_generation = stream.wakeup_generation
     await broker.refresh_owner(owner, force_all=True, baseline_only=False)
+    if broker.closing:
+        return 0, "", 0, seen_generation, False
     try:
         async with stream._state_lock:
             pending_state = stream.events_after(requested_cursor.state_seq)
@@ -1743,10 +1857,10 @@ async def _initialize_client_stream(
             reason=exc.reason,
             write_timeout=write_timeout,
         )
-        return 0, "", 0, False
+        return 0, "", 0, seen_generation, False
 
     try:
-        transcript_cursor, transcript_seq, _ = await _drain_transcript_messages(
+        transcript_cursor, transcript_seq, _, stopped = await _drain_transcript_messages(
             application=broker.application,
             owner=owner,
             stream_id=stream.stream_id,
@@ -1754,6 +1868,8 @@ async def _initialize_client_stream(
             transcript_cursor=requested_cursor.transcript_cursor,
             response=response,
             write_timeout=write_timeout,
+            first_page=first_page,
+            page_gate=page_gate,
         )
     except TranscriptCursorError as exc:
         await _emit_cursor_reset(
@@ -1763,7 +1879,9 @@ async def _initialize_client_stream(
             reason=str(exc),
             write_timeout=write_timeout,
         )
-        return 0, "", 0, False
+        return 0, "", 0, seen_generation, False
+    if stopped:
+        return initial_state_seq, transcript_cursor, transcript_seq, seen_generation, False
 
     state_seq = initial_state_seq
 
@@ -1797,7 +1915,7 @@ async def _initialize_client_stream(
     if not emitted_any:
         await _write_frame(response, b": connected\n\n", timeout=write_timeout)
 
-    return state_seq, transcript_cursor, transcript_seq, True
+    return state_seq, transcript_cursor, transcript_seq, seen_generation, True
 
 
 async def _emit_cursor_reset(

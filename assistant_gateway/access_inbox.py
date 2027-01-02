@@ -1684,6 +1684,8 @@ class GatewayAccessInbox:
         person = self.person(person_id)
         if person is None:
             raise HandDownRefused("You are not an active member of this team.")
+        if not self._settings.authorization_enabled:
+            raise HandDownRefused("Access control is off on this instance.")
         try:
             decision = AccessReviewChoice(str(choice or "").strip())
         except ValueError as exc:
@@ -1943,12 +1945,18 @@ class GatewayAccessInbox:
         person = self.person(person_id)
         if person is None:
             return {"marked": 0, "unread_notices": 0}
-        requests = self.requests()
-        store, roles = requests.service.store, _notice_roles(person)
+        if self._settings.authorization_enabled:
+            requests = self.requests()
+            store = requests.service.store
+            now = requests.service.clock()
+        else:
+            store = self.access_store()
+            now = datetime.now(timezone.utc)
+        roles = _notice_roles(person)
         muted_kinds = self._muted_notice_kinds()
         marked = store.mark_notices_read(
             self._settings.team_id, person_id=person_id, roles=roles, notice_ids=notice_ids,
-            at=requests.service.clock(), muted_kinds=muted_kinds,
+            at=now, muted_kinds=muted_kinds,
         )
         unread = store.notice_page(
             self._settings.team_id, person_id=person_id, roles=roles, unread_only=True, offset=0, limit=0,
@@ -1965,6 +1973,8 @@ class GatewayAccessInbox:
         person = self.person(person_id)
         if person is None:
             raise HandDownRefused("You are not an active member of this team.")
+        if not self._settings.authorization_enabled:
+            raise HandDownRefused("Access control is off on this instance.")
         return self.requests().service.revoke_by_person(person, grant_id)
 
     async def revoke_grant(self, person_id: str, grant_id: str) -> list[str]:

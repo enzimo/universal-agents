@@ -968,22 +968,39 @@ class GatewayTranscriptService:
             stream_id = self._repository.get_transcript_stream_state().stream_id
         return self._encode_event_cursor(stream_id, max(0, int(event_sequence)))
 
+    @staticmethod
+    def _parse_cursor_sequence(
+        raw_sequence: object,
+        *,
+        min_value: int,
+        error_message: str,
+    ) -> int:
+        # Cap at signed 64-bit SQLite integer max so crafted cursors return 400
+        # instead of triggering OverflowError inside SQLite queries.
+        max_store_int = (1 << 63) - 1
+        if isinstance(raw_sequence, bool) or not isinstance(raw_sequence, (int, str)):
+            raise TranscriptCursorError(error_message)
+        if isinstance(raw_sequence, str) and len(raw_sequence.strip()) > 24:
+            raise TranscriptCursorError(error_message)
+        try:
+            sequence = int(raw_sequence)
+        except ValueError as exc:
+            raise TranscriptCursorError(error_message) from exc
+        if sequence < min_value or sequence > max_store_int:
+            raise TranscriptCursorError(error_message)
+        return sequence
+
     def cursor_sequence(self, cursor: str) -> int:
         """Return the durable integer sequence encoded inside a transcript event cursor."""
 
         payload = self._decode_payload(cursor)
         if payload.get("kind") != "events":
             raise TranscriptCursorError("Event cursor kind is invalid.")
-        raw_sequence = payload.get("sequence")
-        if isinstance(raw_sequence, bool) or not isinstance(raw_sequence, (int, str)):
-            raise TranscriptCursorError("Event cursor sequence is invalid.")
-        try:
-            sequence = int(raw_sequence)
-        except ValueError as exc:
-            raise TranscriptCursorError("Event cursor sequence is invalid.") from exc
-        if sequence < 0:
-            raise TranscriptCursorError("Event cursor sequence is invalid.")
-        return sequence
+        return self._parse_cursor_sequence(
+            payload.get("sequence"),
+            min_value=0,
+            error_message="Event cursor sequence is invalid.",
+        )
 
     @staticmethod
     def safe_presentation_text(*, content: str, message_type: str) -> str:
@@ -1169,16 +1186,11 @@ class GatewayTranscriptService:
         payload = self._decode_payload(cursor)
         if payload.get("kind") != "history" or payload.get("session") != session_key:
             raise TranscriptCursorError("History cursor does not match this session.")
-        raw_sequence = payload.get("sequence")
-        if isinstance(raw_sequence, bool) or not isinstance(raw_sequence, (int, str)):
-            raise TranscriptCursorError("History cursor sequence is invalid.")
-        try:
-            sequence = int(raw_sequence)
-        except ValueError as exc:
-            raise TranscriptCursorError("History cursor sequence is invalid.") from exc
-        if sequence < 1:
-            raise TranscriptCursorError("History cursor sequence is invalid.")
-        return sequence
+        return self._parse_cursor_sequence(
+            payload.get("sequence"),
+            min_value=1,
+            error_message="History cursor sequence is invalid.",
+        )
 
     def _encode_event_cursor(self, stream_id: str, sequence: int) -> str:
         return self._encode_payload(
@@ -1200,15 +1212,11 @@ class GatewayTranscriptService:
             raise TranscriptCursorError(
                 "Event cursor belongs to a replaced transcript stream."
             )
-        raw_sequence = payload.get("sequence")
-        if isinstance(raw_sequence, bool) or not isinstance(raw_sequence, (int, str)):
-            raise TranscriptCursorError("Event cursor sequence is invalid.")
-        try:
-            sequence = int(raw_sequence)
-        except ValueError as exc:
-            raise TranscriptCursorError("Event cursor sequence is invalid.") from exc
-        if sequence < 0:
-            raise TranscriptCursorError("Event cursor sequence is invalid.")
+        sequence = self._parse_cursor_sequence(
+            payload.get("sequence"),
+            min_value=0,
+            error_message="Event cursor sequence is invalid.",
+        )
         if sequence > stream.latest_event_sequence:
             raise TranscriptCursorError(
                 "Event cursor is ahead of this transcript stream."
