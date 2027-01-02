@@ -972,6 +972,7 @@ class AgentDefaultValues:
             "preserve_recent_messages": 8,
             "preserve_head_tokens": 1000,
             "preserve_tail_tokens": 1000,
+            "max_images_per_request": 4,
             "projected_token_pressure": {
                 "enabled": True,
                 "threshold_ratio": 0.85,

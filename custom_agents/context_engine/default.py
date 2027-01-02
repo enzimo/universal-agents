@@ -118,7 +118,8 @@ from custom_agents.verified_sender import (
     render_verified_sender_line,
     resolve_verified_sender,
 )
-from custom_agents.token_estimation import count_text_tokens
+from custom_agents.context_images import estimate_messages_media_tokens
+from custom_agents.token_estimation import count_message_tokens, count_text_tokens, estimate_tokens
 from ua_kernel.ports.agent_tools_runtime import WorkspaceArtifactStorageHandle
 from custom_agents.workspace_prompt_context import build_workspace_turn_context
 from ua_kernel.instance_layout import InstanceLayout, workspace_scope
@@ -220,6 +221,7 @@ class DefaultContextEngine:
         system_prompt: str = "",
         context_window_tokens: Optional[int] = None,
         turn_context_window: Optional[Callable[[], Optional[int]]] = None,
+        turn_model: Optional[Callable[[], Any]] = None,
         soft_context_ratio: float = 0.85,
         reserved_output_tokens: int = 4096,
         model: Any = None,
@@ -260,6 +262,7 @@ class DefaultContextEngine:
         # the team's (a person's own model, custom_agents.person_model_runtime).
         # Read per assembly: one engine serves turns that run at once.
         self.turn_context_window = turn_context_window
+        self.turn_model = turn_model
         self.soft_context_ratio = self._bounded_ratio(soft_context_ratio, default=0.85)
         self.reserved_output_tokens = max(0, int(reserved_output_tokens or 0))
         self.model = model
@@ -621,6 +624,7 @@ class DefaultContextEngine:
         current_request_context = ""
         degraded_sections = set(request.degraded_sections or ())
 
+        direct_media_tokens = self._estimate_direct_media_tokens(request.direct_media_blocks)
         # Layer 1: account for the agent-static system prompt even though it is passed separately.
         if self.system_prompt:
             sections.append(
@@ -1080,6 +1084,24 @@ class DefaultContextEngine:
                     ],
                     extra_reserved_tokens=post_history_reserve,
                 )
+                if available_thread_tokens is not None and direct_media_tokens > 0:
+                    # Cap media's deduction to at most half the available history budget
+                    # while keeping at least 4,096 tokens so summary and recent turns stay.
+                    protected = min(available_thread_tokens, max(4096, available_thread_tokens // 2))
+                    deducted = min(direct_media_tokens, max(0, available_thread_tokens - protected))
+                    if deducted < direct_media_tokens:
+                        self.logger.info(
+                            "[%s] Capped direct media deduction from history budget so summary and recent turns "
+                            "stay: event=direct_media_history_deduction_capped conversation_id=%s "
+                            "direct_media_tokens=%s deducted_tokens=%s available_before=%s available_after=%s",
+                            self.agent_id,
+                            conversation_id,
+                            direct_media_tokens,
+                            deducted,
+                            available_thread_tokens,
+                            available_thread_tokens - deducted,
+                        )
+                    available_thread_tokens -= deducted
                 projected = self.history_projector.project(
                     store=self.conversation_store,
                     conversation_id=conversation_id,
@@ -1359,6 +1381,18 @@ class DefaultContextEngine:
                     source="ContextAssemblyRequest.provider_prompt_suffix",
                 )
             )
+        if direct_media_tokens > 0:
+            sections.append(
+                ContextSection(
+                    name="direct_media_attachments",
+                    text="",
+                    priority=85,
+                    pinned=True,
+                    source="ContextAssemblyRequest.direct_media_blocks",
+                    char_count=0,
+                    estimated_tokens=direct_media_tokens,
+                )
+            )
 
         stable_prompt = self._build_prompt(stable_parts)
         dynamic_prompt = self._build_prompt(
@@ -1374,6 +1408,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=dynamic_prompt,
+            direct_media_tokens=direct_media_tokens,
         )
 
         # Build the optional Layer-4 Active Working Brief using only the headroom remaining below
@@ -1601,6 +1636,7 @@ class DefaultContextEngine:
                 history_tokens=history_tokens,
                 current_user_block=current_user_block,
                 dynamic_prompt=warning_dynamic_prompt,
+                direct_media_tokens=direct_media_tokens,
             )
             if hard_limit is None or warning_estimated_tokens <= hard_limit:
                 self._append_prompt_section(
@@ -1629,30 +1665,55 @@ class DefaultContextEngine:
 
         if hard_limit is not None and estimated_tokens > hard_limit:
             source_lengths = self._source_lengths(sections)
-            message = (
-                "Assembled context exceeds the hard input budget: "
-                f"estimated_tokens={estimated_tokens}, hard_limit_tokens={hard_limit}, "
-                f"max_context_tokens={max_tokens}, reserved_output_tokens={self.reserved_output_tokens}. "
-                "Reduce pinned context, lower retrieved history, or increase llm.context_window_tokens."
-            )
-            self.logger.error("[%s] %s", self.agent_id, message)
-            if self.hard_limit_behavior in {"error", "recover_then_error"}:
-                raise ContextBudgetExceededError(
-                    message,
-                    estimated_tokens=estimated_tokens,
-                    hard_limit_tokens=hard_limit,
-                    max_context_tokens=max_tokens,
-                    reserved_output_tokens=self.reserved_output_tokens,
-                    source_lengths=source_lengths,
+            estimated_without_direct_media = max(0, estimated_tokens - direct_media_tokens)
+            if estimated_without_direct_media <= hard_limit:
+                self.logger.warning(
+                    "[%s] Estimated context exceeds hard input budget only because of direct media "
+                    "estimates; sending request so the provider can decide: estimated_tokens=%s "
+                    "estimated_tokens_without_direct_media=%s direct_media_tokens=%s "
+                    "hard_limit_tokens=%s max_context_tokens=%s reserved_output_tokens=%s",
+                    self.agent_id,
+                    estimated_tokens,
+                    estimated_without_direct_media,
+                    direct_media_tokens,
+                    hard_limit,
+                    max_tokens,
+                    self.reserved_output_tokens,
                 )
-            warnings.append(
-                {
-                    "warning": "context_hard_limit_exceeded",
-                    "estimated_tokens": estimated_tokens,
-                    "hard_limit_tokens": hard_limit,
-                    "hard_limit_behavior": self.hard_limit_behavior,
-                }
-            )
+                warnings.append(
+                    {
+                        "warning": "context_hard_limit_exceeded_by_media_estimate",
+                        "estimated_tokens": estimated_tokens,
+                        "estimated_tokens_without_direct_media": estimated_without_direct_media,
+                        "direct_media_tokens": direct_media_tokens,
+                        "hard_limit_tokens": hard_limit,
+                    }
+                )
+            else:
+                message = (
+                    "Assembled context exceeds the hard input budget: "
+                    f"estimated_tokens={estimated_tokens}, hard_limit_tokens={hard_limit}, "
+                    f"max_context_tokens={max_tokens}, reserved_output_tokens={self.reserved_output_tokens}. "
+                    "Reduce pinned context, lower retrieved history, or increase llm.context_window_tokens."
+                )
+                self.logger.error("[%s] %s", self.agent_id, message)
+                if self.hard_limit_behavior in {"error", "recover_then_error"}:
+                    raise ContextBudgetExceededError(
+                        message,
+                        estimated_tokens=estimated_tokens,
+                        hard_limit_tokens=hard_limit,
+                        max_context_tokens=max_tokens,
+                        reserved_output_tokens=self.reserved_output_tokens,
+                        source_lengths=source_lengths,
+                    )
+                warnings.append(
+                    {
+                        "warning": "context_hard_limit_exceeded",
+                        "estimated_tokens": estimated_tokens,
+                        "hard_limit_tokens": hard_limit,
+                        "hard_limit_behavior": self.hard_limit_behavior,
+                    }
+                )
 
         assembly_token = uuid.uuid4().hex
         context_epoch_id = (
@@ -2499,6 +2560,26 @@ class DefaultContextEngine:
             return None
         return epoch if isinstance(epoch, dict) else None
 
+    def _active_model(self) -> Any:
+        override = self.turn_model() if self.turn_model is not None else None
+        return override if override is not None else self.model
+
+    def _estimate_direct_media_tokens(self, blocks: Sequence[Mapping[str, Any]]) -> int:
+        if not blocks:
+            return 0
+        messages = [{"role": "user", "content": list(blocks)}]
+        model = self._active_model()
+        if callable(getattr(model, "count_tokens", None)):
+            return count_message_tokens(model, messages)
+        text_tokens = sum(
+            estimate_tokens(b["text"]) for b in blocks if isinstance(b, Mapping) and isinstance(b.get("text"), str)
+        )
+        return text_tokens + estimate_messages_media_tokens(messages, model=model)
+
+    @staticmethod
+    def _direct_media_section_tokens(sections: Sequence[ContextSection]) -> int:
+        return sum(s.estimated_tokens for s in sections if s.name == "direct_media_attachments")
+
     def _estimate_layered_tokens(
         self,
         *,
@@ -2506,6 +2587,7 @@ class DefaultContextEngine:
         history_tokens: int,
         current_user_block: str,
         dynamic_prompt: str,
+        direct_media_tokens: int = 0,
     ) -> int:
         total = self.estimate_tokens(self.system_prompt) if self.system_prompt else 0
         if stable_prompt:
@@ -2515,6 +2597,7 @@ class DefaultContextEngine:
             total += self.estimate_tokens(current_user_block)
         if dynamic_prompt:
             total += self.estimate_tokens(dynamic_prompt)
+        total += max(0, int(direct_media_tokens or 0))
         return total
 
     def _build_prompt(
@@ -2710,6 +2793,7 @@ class DefaultContextEngine:
                     history_tokens=history_tokens,
                     current_user_block=current_user_block,
                     dynamic_prompt=candidate_dynamic_prompt,
+                    direct_media_tokens=self._direct_media_section_tokens(sections),
                 )
                 effective_brief_ceiling = hard_limit
                 if (
@@ -2850,6 +2934,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -2951,6 +3036,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -3052,6 +3138,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -3215,6 +3302,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -3336,6 +3424,7 @@ class DefaultContextEngine:
             history_tokens=history_tokens,
             current_user_block=current_user_block,
             dynamic_prompt=candidate_dynamic_prompt,
+            direct_media_tokens=self._direct_media_section_tokens(sections),
         )
         effective_ceiling = hard_limit
         if (
@@ -3370,6 +3459,7 @@ class DefaultContextEngine:
                 history_tokens=history_tokens,
                 current_user_block=current_user_block,
                 dynamic_prompt=notice_prompt,
+                direct_media_tokens=self._direct_media_section_tokens(sections),
             )
             if hard_limit is not None and notice_est > hard_limit:
                 self.logger.warning(
@@ -3485,7 +3575,7 @@ class DefaultContextEngine:
                 self.logger.warning("[%s] Context plugin %s hook failed: %s", self.agent_id, hook_name, exc)
 
     def estimate_tokens(self, text: str) -> int:
-        return count_text_tokens(self.model, text)
+        return count_text_tokens(self._active_model(), text)
 
     @staticmethod
     def _bounded_ratio(value: float, *, default: float) -> float:

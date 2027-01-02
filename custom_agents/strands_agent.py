@@ -97,6 +97,7 @@ from config_loader import (
 from custom_agents.person_model_runtime import (
     select_turn_model,
     turn_context_window,
+    turn_model,
     turn_settings_with_person_model,
 )
 from custom_agents.status_findings import agent_status_findings
@@ -1699,6 +1700,7 @@ class UniversalAgent(BaseModel):
             system_prompt=self.system_prompt,
             context_window_tokens=self.resolved_context_window_tokens(),
             turn_context_window=lambda: turn_context_window(self),
+            turn_model=lambda: turn_model(self),
             model=self.strands_runtime.strands_model,
             knowledge_catalog_config=kb_catalog_cfg,
             **context_engine_kwargs_from_config(context_engine_config),

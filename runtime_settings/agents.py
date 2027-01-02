@@ -286,6 +286,17 @@ def validate_coding_clarity_clearing_config(
     return out
 
 
+def _validate_max_images_per_request(value: Any, *, field_prefix: str) -> Optional[int]:
+    """Validate ``inner_loop_context.max_images_per_request`` (null, 0 to disable, or positive int)."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(
+            f"{field_prefix}.max_images_per_request must be null, 0 (to disable), or a positive integer."
+        )
+    return value
+
+
 def validate_inner_loop_context_config(
     value: Any,
     *,
@@ -299,6 +310,8 @@ def validate_inner_loop_context_config(
         value = {}
     if not isinstance(value, dict):
         raise ValueError(f"{field_prefix} must be a mapping (got {type(value).__name__}).")
+    if "max_images_per_request" in value:
+        _validate_max_images_per_request(value["max_images_per_request"], field_prefix=field_prefix)
     if "coding_clarity_clearing" in value:
         validate_coding_clarity_clearing_config(
             value["coding_clarity_clearing"],
@@ -310,6 +323,11 @@ def validate_inner_loop_context_config(
         value,
         copy.deepcopy(AGENT_DEFAULTS.inner_loop_context.value),
     )
+    if "max_images_per_request" in merged:
+        merged["max_images_per_request"] = _validate_max_images_per_request(
+            merged["max_images_per_request"],
+            field_prefix=field_prefix,
+        )
     if "coding_clarity_clearing" in merged:
         merged["coding_clarity_clearing"] = validate_coding_clarity_clearing_config(
             merged["coding_clarity_clearing"],

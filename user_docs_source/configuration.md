@@ -1750,6 +1750,35 @@ conversation history crosses a clarity ceiling:
   native conversation history replaced the shifting full/summary window and are
   removed automatically when upgrading older configuration files.
 
+### Images and documents in model context
+
+Universal Agents includes images and documents when estimating how much room a
+turn uses for compaction, tool-result reduction, and budget checks, using the
+model the turn actually runs on (including a person's own model when active).
+Image token estimates come from each image's pixel dimensions (read from PNG,
+GIF, WebP, or JPEG headers) using the active provider family's documented
+rules; text documents are counted by length, and PDFs and other binary
+documents use a small fixed estimate that is corrected by the model provider's
+reported usage after the first call. An estimate alone never refuses a turn or
+wipes out conversation history: direct image estimates may take at most half of
+the available history budget and always leave at least 4,096 tokens (or the
+remaining history budget when smaller) so the compacted summary and recent
+turns stay, logging `event=direct_media_history_deduction_capped` when the cap
+applies. If the provider still rejects the request, normal overflow recovery
+handles it and can replace already-answered tool images below the normal limit,
+oldest first, until the request fits (unseen images are still never replaced).
+
+- `agent.inner_loop_context.max_images_per_request` (default `4`): maximum
+  number of tool-loaded images kept in a single model request. When a turn
+  loads more images than the limit plus one batch (`max(1, limit // 2)`),
+  Universal Agents replaces the oldest already-seen tool images in one batch
+  with short text references naming the attachment ID or workspace path so the
+  model can load them again with `load_local_media_for_model_context`. Batching
+  keeps earlier messages unchanged between batches so prompt caching stays
+  effective. Images the model has not answered about yet are never replaced,
+  and images sent directly in the person's own message are not included in this
+  limit. Set to `0` or `null` to turn image replacement off.
+
 ### Knowledge base catalog
 
 At the start of each conversation, agents receive a compact, cache-stable list

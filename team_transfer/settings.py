@@ -183,7 +183,8 @@ class SettingsSection:
     # 40: retired agent.memory_graph_enabled and state.storage.sqlite.vector settings left it.
     # 41: optional llm.system1 reflex tier (enabled, provider, model_id, timeout_ms,
     #     worker_compression_timeout_ms) joined it.
-    schema_version: ClassVar[int] = 41
+    # 42: agent.inner_loop_context.max_images_per_request (default 4; 0 or null to disable) joined it.
+    schema_version: ClassVar[int] = 42
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -886,6 +887,8 @@ __all__ = [
 # V41 added optional llm.system1 (enabled='auto', provider=None, model_id=None, timeout_ms=500,
 # post_turn_timeout_ms=2500, worker_compression_timeout_ms=2500); older exports omit it and inherit
 # the fail-open defaults while explicit choices travel unchanged.
+# V42 added agent.inner_loop_context.max_images_per_request (default 4; 0 or null to disable);
+# older exports omit it and inherit the default while explicit choices travel unchanged.
 
 
 def _prune_emptied_mappings(before: Any, after: Any) -> Any:
@@ -937,7 +940,7 @@ def _clean_nested_setting_record(record: dict[str, Any], path: tuple[str, ...]) 
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """Convert v0.10.0+ settings records (v30..v40) to version 41 by dropping retired keys."""
+    """Convert v0.10.0+ settings records (v30..prior) to the current schema version by dropping retired keys."""
 
     retired = {
         *RETIRED_LEGACY_SSE_SETTINGS,
@@ -958,6 +961,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40):
+for _source in range(30, SettingsSection.schema_version):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

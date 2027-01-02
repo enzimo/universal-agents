@@ -1649,3 +1649,42 @@ def test_team_transfer_settings_v40_upgrades_to_v41_and_v41_system1_round_trips(
     assert imported_v41.llm.system1.timeout_ms == 750
     assert imported_v41.llm.system1.post_turn_timeout_ms == 3000
     assert imported_v41.llm.system1.worker_compression_timeout_ms == 2000
+
+
+def test_team_transfer_settings_v41_upgrades_to_v42_and_max_images_round_trips(
+    tmp_path: Path,
+) -> None:
+    """v41 settings exports upgrade cleanly into v42 inheriting max_images_per_request=4, and explicit choices round-trip."""
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    class ExportedAsV41(SettingsSection):
+        schema_version = 41
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            return SectionExport(
+                records=[
+                    SettingV1(path=("heartbeat", "enabled"), value=False).model_dump(mode="json"),
+                ]
+            )
+
+    src_v41, _ = _old_instance(tmp_path / "src-v41-img")
+    dst_v41 = tmp_path / "dst-v41-img"
+    plan_v41 = _import(_export(tmp_path / "src-v41-img", src_v41, ExportedAsV41()), dst_v41, dry_run=False)
+    assert not plan_v41.by_outcome(RecordOutcome.REFUSED)
+    assert not plan_v41.by_outcome(RecordOutcome.ATTENTION)
+    imported_v41 = GatewayInstanceConfig.load(dst_v41 / "instance_config.yaml")
+    assert imported_v41.agent.inner_loop_context["max_images_per_request"] == 4
+
+    for custom_limit in (8, 0, None):
+        tag = "none" if custom_limit is None else str(custom_limit)
+
+        def _set_limit(config: Any, limit: Any = custom_limit) -> None:
+            config.agent.inner_loop_context["max_images_per_request"] = limit
+
+        src, _ = _old_instance(tmp_path / f"src-v42-{tag}", _set_limit)
+        dst = tmp_path / f"dst-v42-{tag}"
+        plan = _import(_export(tmp_path / f"src-v42-{tag}", src), dst, dry_run=False)
+        assert not plan.by_outcome(RecordOutcome.REFUSED)
+        assert not plan.by_outcome(RecordOutcome.ATTENTION)
+        imported = GatewayInstanceConfig.load(dst / "instance_config.yaml")
+        assert imported.agent.inner_loop_context["max_images_per_request"] == custom_limit

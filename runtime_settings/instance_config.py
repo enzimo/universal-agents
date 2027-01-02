@@ -308,6 +308,15 @@ def _drop_incidental_config_nulls(data: Dict[str, Any]) -> Dict[str, Any]:
         catalog = _nested_config_value(data, model_path)
         if isinstance(catalog, dict):
             _set_nested_config_value(sanitized, model_path, catalog)
+    # Explicit null disables the non-null default (4) for max_images_per_request.
+    max_image_paths: list[tuple[str, ...]] = [("agent", "inner_loop_context", "max_images_per_request")]
+    max_image_paths.extend(
+        ("agent_types", agent_type, "agent", "inner_loop_context", "max_images_per_request")
+        for agent_type in data.get("agent_types") or {}
+    )
+    for max_image_path in max_image_paths:
+        if _nested_config_value(data, max_image_path) is None:
+            _set_nested_config_value(sanitized, max_image_path, None)
     return sanitized
 
 
@@ -716,6 +725,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.inner_loop_context.preserve_recent_messages": "Preserve recent messages from aggressive reduction where possible.",
     "agent.inner_loop_context.preserve_head_tokens": "Head excerpt tokens retained for filtered noisy results.",
     "agent.inner_loop_context.preserve_tail_tokens": "Tail excerpt tokens retained for filtered noisy results.",
+    "agent.inner_loop_context.max_images_per_request": "Maximum tool-loaded images kept in one model request before older already-seen ones are replaced in batches with reloadable text references (default 4; set to 0 or null to disable). Images sent directly in the person's own message are not included in this limit.",
     "agent.inner_loop_context.projected_token_pressure": "Proactive old-tool-result reduction based on projected input tokens.",
     "agent.inner_loop_context.projected_token_pressure.enabled": "Enable proactive old-tool-result reduction based on projected tokens.",
     "agent.inner_loop_context.projected_token_pressure.threshold_ratio": "Trigger when projected input reaches this context-window ratio.",

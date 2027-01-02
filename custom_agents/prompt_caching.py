@@ -28,6 +28,7 @@ from strands.types.exceptions import (
     ModelThrottledException,
 )
 
+from custom_agents.context_images import rebind_media_token_counting
 from custom_agents.model_keys import rebind_model_keys
 from custom_agents.model_stream_watchdog import (
     guard_model_stream,
@@ -612,6 +613,7 @@ def clone_model_with_cache_config(
     cloned.config = new_config
     watchdog_limits = strip_model_stream_watchdog(cloned)
     rebind_model_keys(cloned)
+    rebind_media_token_counting(cloned)
     if watchdog_limits is not None:
         guard_model_stream(cloned, watchdog_limits)
     return cloned

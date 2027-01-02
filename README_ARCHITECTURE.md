@@ -11160,6 +11160,52 @@ direct database connections or widening trust boundaries:
     remain byte-identical between batches. Native Anthropic
     `clear_tool_uses_20250919` is intentionally kept disabled because the
     installed Strands SDK strips `context_management` before requests are sent.
+  - *Image and document token counting and batched image replacement (`custom_agents/context_images.py`):*
+    `build_strands_model` wraps each model's `count_tokens` method (rebound on
+    cache clones via `rebind_media_token_counting`) so heuristic token counts
+    include images and documents while skipping extra media estimates when
+    `use_native_token_count` is `True` (preventing double-counting with
+    provider-native counts or baseline usage). Image dimensions are read with
+    bounded stdlib header parsers for PNG, GIF, WebP, and JPEG (capped segment
+    and fill-byte walks, never parsing untrusted PDF or binary document bytes),
+    scored with documented upper-tier rules per provider family (Anthropic,
+    OpenAI/xAI, Gemini, or the max across families for unrecognized model IDs
+    such as LiteLLM aliases), with a fixed `BINARY_DOCUMENT_ESTIMATE_TOKENS`
+    (1,600) estimate for PDFs and other binary documents, byte-length counting
+    for text documents, and a per-block debug-logged fallback so a malformed
+    media block can never fail or stall a turn. `DefaultContextEngine` counts
+    `direct_media_blocks` using the turn's active model (`turn_model`,
+    including a person's own model, which `PersonModelHook` also applies on
+    `BeforeInvocationEvent` so Strands' first-call projection uses it) in
+    history budgets, `source_lengths`, and soft-limit warnings without refusing
+    a turn when only the media estimate exceeds the hard input limit. Direct
+    media estimates may deduct at most half of the available conversation
+    history budget and always preserve at least 4,096 tokens (or the full
+    remaining history budget when smaller) so the compacted summary and recent
+    turns remain, logging `event=direct_media_history_deduction_capped` when
+    the cap applies; if the provider still rejects the request, normal overflow
+    recovery handles it. `TaskAwareToolResultOffloader` separates media blocks
+    before checking the per-call tool-result token cap (and skips the cap when
+    every non-media block was already replaced by hygiene) so loaded images and
+    documents stay intact. Before each model call,
+    `FilteredToolResultConversationManager` enforces
+    `agent.inner_loop_context.max_images_per_request` (default `4`, `0` or
+    `null` disables) across tool-loaded images only (the person's own direct
+    images are not counted toward the limit and are never replaced): once live
+    tool-loaded images exceed `limit + max(1, limit // 2)`, the oldest
+    already-seen tool-result images (from messages before the last assistant
+    message) are replaced in one batch with quoted, length-bounded, valid-UTF-8
+    text references (naming `load_local_media_for_model_context` by
+    `attachment_id` or workspace `path` only when that tool produced the image,
+    and naming the producing tool to re-run otherwise), updating the sibling
+    JSON's `loaded_into_model_context` and `message` fields in the same batch
+    and logging `event=context_images_replaced` with `task_id` and real token
+    delta. Adjusted projected input never exceeds the raw projection and
+    retains freed tokens across retries until a call succeeds; coding-profile
+    clarity clearing compares text tokens only so images never trigger it; and
+    reactive overflow recovery (`reduce_context`) may evict already-seen tool
+    images below `max_images_per_request` oldest-first until the request fits
+    while never replacing unseen images.
 - **Bounded disposable-context read-only sub-agent inspection (`custom_agents/readonly_inspection_subagent.py`, `custom_tools/readonly_inspection_tools.py`, `fn:readonly_inspection`):**
   Every agent holds `inspect_with_subagent` (`fn:readonly_inspection` in
   `agent_runtime`; excluded from `run_tool_script` via `SCRIPT_EXCLUDED_TOOLS`).
