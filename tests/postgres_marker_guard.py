@@ -39,19 +39,12 @@ LIVE_POSTGRES_DSN_ENV_VARS = frozenset(
 # Shrink-only exemption for existing single-marker files where every test
 # reading a PostgreSQL DSN env var must still carry at least one of
 # live/postgres so hermetic fast/upgrade never run it:
-# - test_conversation_repository.py: off-limits memory/compaction file outside
-#   this cleanup's scope; its two @pytest.mark.live PostgreSQL tests are not yet
-#   selected by postgres-live (-m postgres).
-# - test_terminalization_postgres.py: off-limits file outside this cleanup's
-#   scope (marked @pytest.mark.postgres without @pytest.mark.live).
 # - test_live_phase4_agents.py: live acceptance suite marked @pytest.mark.live;
 #   its _acceptance_storage helper defaults to SQLite when DSN is unset and
 #   test_live_phase4_7day_cutoff requires nats-server (not installed in postgres-live).
 _SINGLE_MARKER_EXEMPT_FILES = frozenset(
     {
-        "test_conversation_repository.py",
         "test_live_phase4_agents.py",
-        "test_terminalization_postgres.py",
     }
 )
 

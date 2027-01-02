@@ -773,6 +773,14 @@ def test_tests_workflow_fast_keeps_test_files_in_memory_and_uses_several_process
     assert int(step["env"]["UA_TEST_PROCESSES"]) > 1
 
 
+def test_photon_sidecar_discovers_every_js_unit_test_in_tests_directory() -> None:
+    step = _step_by_name(_load_tests_workflow()["jobs"]["photon-sidecar"]["steps"], "Test browser page lifecycle")
+    command = str(step["run"])
+    assert "tests/*.test.mjs" in command
+    assert "tests/*.test.cjs" in command
+    assert "node --test" in command
+
+
 def test_postgres_marker_guard_catches_direct_helper_fixture_and_const_readers(tmp_path: Path) -> None:
     sample = tmp_path / "test_sample_pg_guard.py"
     sample.write_text(

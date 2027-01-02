@@ -675,20 +675,3 @@ def test_chat_attachments_js_media_policy_matches_python() -> None:
     ]
     assert len(js["rows"]) == len(_SHARED_MEDIA_TYPE_SAMPLES)
     assert mismatches == []
-
-
-def test_chat_attachments_js_unit_tests() -> None:
-    node = shutil.which("node") or "node"
-    result = subprocess.run(
-        [
-            "rtk",
-            "proxy",
-            node,
-            "--test",
-            str(Path(__file__).with_name("chat_attachments.test.mjs")),
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
