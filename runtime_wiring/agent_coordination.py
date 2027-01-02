@@ -740,7 +740,7 @@ class _WorkerMediationAdapter:
         subtask_label: str,
         current_task_id: Optional[str] = None,
         note: Optional[str] = None,
-    ) -> tuple[Any, str]:
+    ) -> tuple[Any, str, Optional[str]]:
         from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
 
         optional_kwargs: dict[str, Any] = {}

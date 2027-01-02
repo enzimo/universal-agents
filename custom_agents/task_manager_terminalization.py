@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 from storage.task_manager_ports import run_task_archive_callbacks
 from storage.task_records import TaskInfo, TerminalizationOutcome
+from storage.task_runtime_state import is_task_finished_for_manager
 from custom_agents.task_state_transitions import entry_written_by_this_task
 from custom_messages.contracts.runtime_snapshot_v3 import (
     TERMINALIZED_TASK_STATES,
@@ -572,10 +573,13 @@ class TaskManagerTerminalizationMixin:
             importance = TaskHistoryImportance.HIGH
             details = {"reason": reason}
         else:
-            summary = "Task completed successfully."
+            from storage.task_runtime_state import partial_task_note
+
+            partial_note = partial_task_note(self, task_info.task)
+            summary = partial_note or "Task completed successfully."
             entry_type = TaskHistoryType.TASK_EVENT
             importance = TaskHistoryImportance.HIGH
-            details = None
+            details = {"outcome": "partial"} if partial_note else None
 
         history = list(getattr(task_info.task, "execution_history", None) or [])
         already_recorded = any(
@@ -1358,7 +1362,7 @@ class TaskManagerTerminalizationMixin:
         if not task_info:
             self.logger.warning("Tried to mark non-existent task %s as %s", task_id, to_state.value)
             return None
-        if self.is_terminal_state(task_info.state):
+        if is_task_finished_for_manager(self, task_id, task_info.state):
             self.logger.warning(
                 "Ignoring %s transition for terminal task %s in state %s.",
                 to_state.value,
@@ -1383,10 +1387,13 @@ class TaskManagerTerminalizationMixin:
         # Insert before try_transition_task_state so the very first durable
         # write saves both the terminal state and this record atomically.
         self.execution_state.terminalization_records[task_id] = record
+        allowed_from = set(_TERMINAL_ALLOWED_FROM)
+        if task_id in self.task_state.subtask_to_parent_map:
+            allowed_from.discard(ProgressState.PARTIAL)
         try:
             transitioned = self.runtime_operations_coordinator.try_transition_task_state(
                 task_id,
-                allowed_from=set(_TERMINAL_ALLOWED_FROM),
+                allowed_from=allowed_from,
                 to_state=to_state,
                 timestamp=timestamp,
                 reason=reason,
@@ -1438,7 +1445,7 @@ class TaskManagerTerminalizationMixin:
         for tid, info in list(self.task_state.tasks.items()):
             if excluded and tid == excluded:
                 continue
-            if active_only and self.is_terminal_state(getattr(info, "state", None)):
+            if active_only and is_task_finished_for_manager(self, tid, getattr(info, "state", None)):
                 continue
             task_obj = getattr(info, "task", None)
             pkt = getattr(task_obj, "worker_handoff_packet", None)

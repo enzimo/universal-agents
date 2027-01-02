@@ -1575,7 +1575,7 @@ async def _execute_turn_action_record(
     if isinstance(action, TaskResponseAction) and action.forward_subtask and action.forward_subtask.strip():
         from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
 
-        fwd_answer, fwd_state = resolve_forwarded_subtask_answer(
+        fwd_answer, fwd_state, fwd_missing = resolve_forwarded_subtask_answer(
             self,
             subtask_label=action.forward_subtask.strip(),
             current_task_id=getattr(incoming_content, "task_id", None),
@@ -1583,12 +1583,14 @@ async def _execute_turn_action_record(
         )
         now_iso = datetime.now(timezone.utc).isoformat()
         prog_state = ProgressState.PARTIAL if fwd_state == "partial" else ProgressState.COMPLETED
-        content = content.model_copy(
-            update={
-                "answer": fwd_answer,
-                "task_state": [(prog_state, now_iso)],
-            }
-        )
+        update_fields: dict[str, Any] = {
+            "answer": fwd_answer,
+            "task_state": [(prog_state, now_iso)],
+        }
+        if prog_state is ProgressState.PARTIAL and fwd_missing:
+            # Put forwarded missing first so _partial_outcome reads it at task.errors[0].
+            update_fields["errors"] = [fwd_missing, *(e for e in (content.errors or []) if e != fwd_missing)]
+        content = content.model_copy(update=update_fields)
         comms_message.msg_content = content
     if isinstance(action, TaskResponseAction):
         await _repair_invalid_explicit_suppressed_task_response(

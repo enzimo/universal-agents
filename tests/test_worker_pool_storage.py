@@ -104,16 +104,18 @@ def test_requeue_after_a_handback_keeps_a_newer_claim(repository):
 
 
 def test_listing_by_parent_and_root(repository):
-    for index in range(3):
+    for index in range(4):
         _publish(repository, task_id=f"t{index}")
     _publish(repository, task_id="other", parent="p2")
     repository.mark_closed(team_id="t", task_id="t0", status="finished")
-    assert [r.task_id for r in repository.list_for_parent("t", "p")] == ["t0", "t1", "t2"]
-    assert len(repository.list_for_root("t", "root")) == 4
+    repository.mark_closed(team_id="t", task_id="t1", status="finished_partially")
+    assert [r.task_id for r in repository.list_for_parent("t", "p")] == ["t0", "t1", "t2", "t3"]
+    assert len(repository.list_for_root("t", "root")) == 5
     assert status_counts(list(repository.list_for_parent("t", "p"))) == {
         "queued": 2,
         "running": 0,
         "finished": 1,
+        "finished_partially": 1,
         "failed": 0,
         "cancelled": 0,
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Dict, Optional
 from weakref import WeakValueDictionary
 
@@ -17,6 +18,7 @@ from runtime_settings.message_routing import (
 )
 from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
 from storage.task_records import TaskInfo
+from storage.task_runtime_state import is_task_finished_for_manager
 from custom_agents._ports import (
     DELEGATED_WORK_RUNTIME_PORT,
     PROTOCOL1_WORK_PORT,
@@ -286,7 +288,9 @@ async def _pending_graph_subtasks(
             agent.task_manager.get_parent_task_id, item.task.task_id
         )
         and not await agent.task_manager.operations_runtime.run(
-            agent.task_manager.is_terminal_state, item.state
+            partial(is_task_finished_for_manager, agent.task_manager),
+            item.task.task_id,
+            item.state,
         )
     ]
 

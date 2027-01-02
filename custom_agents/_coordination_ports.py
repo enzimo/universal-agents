@@ -392,7 +392,7 @@ class WorkerMediationPort(Protocol):
         subtask_label: str,
         current_task_id: Optional[str] = None,
         note: Optional[str] = None,
-    ) -> tuple[Any, str]: ...
+    ) -> tuple[Any, str, Optional[str]]: ...
 
 
 class AgentLivenessPort(Protocol):

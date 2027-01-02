@@ -7,7 +7,11 @@ from storage.task_runtime_state import RuntimeOwnerIdentity
 from storage.task_runtime_state import ObjectiveRuntimeState
 from storage.task_runtime_state import PlanRuntimeState
 from storage.task_runtime_state import TaskRuntimeState
-from storage.task_runtime_state import cache_plan_objective, cache_task_objective
+from storage.task_runtime_state import (
+    cache_plan_objective,
+    cache_task_objective,
+    is_task_finished_in_state,
+)
 import logging
 from storage.change_ledger import ChangeRefused
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
@@ -1819,7 +1823,12 @@ class ObjectiveCoordinator:
         active_task_ids: List[str] = []
         for linked_task_id in sorted(linked_task_ids):
             task_info = self.operations.get_task_info(linked_task_id)
-            if task_info is not None and not self.operations.is_terminal_state(task_info.state):
+            if task_info is not None and not is_task_finished_in_state(
+                self.task_state,
+                linked_task_id,
+                task_info.state,
+                is_terminal_state=self.operations.is_terminal_state,
+            ):
                 active_task_ids.append(linked_task_id)
         return active_task_ids
 

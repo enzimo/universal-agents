@@ -302,7 +302,7 @@ async def inspect_delegated_work(task_id: str = "") -> str:
     """
 
     from custom_agents.delegated_work_runtime import delegated_tasks
-    from storage.delegated_task_repository import status_counts
+    from storage.delegated_task_repository import DELEGATED_FINISHED_PARTIALLY, status_counts
 
     agent = _agent()
     root, error = await _current_request(agent)
@@ -319,11 +319,16 @@ async def inspect_delegated_work(task_id: str = "") -> str:
     for record in records:
         info = await run(manager.get_task_info, record.task_id)
         statement = str(getattr(getattr(info, "task", None), "problem_statement", "") or "")
+        display_status = (
+            "finished partially"
+            if record.status == DELEGATED_FINISHED_PARTIALLY
+            else record.status
+        )
         rows.append(
             {
                 "task_id": record.task_id,
                 "worker_type": record.named_agent_type,
-                "status": record.status,
+                "status": display_status,
                 "worker": record.holder_agent_name or record.holder_agent_id,
                 "taken_at": record.claimed_at_utc.isoformat() if record.claimed_at_utc else None,
                 "published_at": record.published_at_utc.isoformat(),
@@ -381,41 +386,40 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
     task_root = await run(manager.runtime_operations_coordinator.resolve_root_task_id, task_id) if info else None
     if info is None or parent_id is None or task_root != root:
         return _error("That task is not a delegated task of the current request.")
-    if manager.is_terminal_state(info.state):
-        return json.dumps({"task_id": task_id, "status": info.state.value, "note": "Already ended."})
-    now = datetime.now(timezone.utc).isoformat()
     from custom_agents.access_runtime import verified_person_id
+    from custom_agents.delegated_work_runtime import _OPEN_SUBTASK_STATES
+    from storage.task_runtime_state import is_task_finished_for_manager
 
-    await run(
-        partial(
-            manager.record_execution_graph_cancelled,
+    now = datetime.now(timezone.utc).isoformat()
+    cleaned_reason = reason.strip()
+
+    def _cancel_on_lane() -> str | None:
+        latest = manager.get_task_info(task_id)
+        if latest is None or is_task_finished_for_manager(manager, task_id, latest.state):
+            return latest.state.value if latest is not None else info.state.value
+        manager.record_execution_graph_cancelled(
             root_task_id=root,
             task_ids=[task_id],
             canonical_user_id=verified_person_id(agent),
             command_id=f"cancel_delegated:{task_id}",
-            reason=reason.strip(),
+            reason=cleaned_reason,
             cancelled_at=now,
         )
-    )
-    await run(
-        partial(
-            manager.runtime_operations_coordinator.try_transition_task_state,
+        if not manager.runtime_operations_coordinator.try_transition_task_state(
             task_id,
-            allowed_from={
-                ProgressState.ACCEPTED,
-                ProgressState.IN_PROGRESS,
-                ProgressState.WAITING,
-                ProgressState.PAUSED,
-                ProgressState.PARTIAL,
-                ProgressState.RETRYING,
-                ProgressState.UNDEFINED,
-            },
+            allowed_from=set(_OPEN_SUBTASK_STATES),
             to_state=ProgressState.CANCELLED,
             timestamp=now,
-            reason=reason.strip(),
+            reason=cleaned_reason,
             source="cancel_delegated_task",
-        )
-    )
+        ):
+            after = manager.get_task_info(task_id)
+            return after.state.value if after is not None else latest.state.value
+        return None
+
+    ended_state = await run(_cancel_on_lane)
+    if ended_state is not None:
+        return json.dumps({"task_id": task_id, "status": ended_state, "note": "Already ended."})
     await run(manager.bubble_subtask_result, parent_id, task_id)
     # C31: Mark the S label cancelled and close any open owed_question waits for this child subtask.
     from custom_agents.label_intent import work_ledger_for_agent

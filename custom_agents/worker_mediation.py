@@ -2137,8 +2137,8 @@ def resolve_forwarded_subtask_answer(
     subtask_label: str,
     current_task_id: Optional[str] = None,
     note: Optional[str] = None,
-) -> tuple[Any, str]:
-    """Resolve ``forward_subtask='S<n>'`` into a verbatim ``TaskAnswer`` + outcome state (0 rewrite turns, A2)."""
+) -> tuple[Any, str, Optional[str]]:
+    """Resolve ``forward_subtask='S<n>'`` into ``(TaskAnswer, state, missing)`` (0 rewrite turns, A2)."""
 
     from custom_agents.label_intent import resolve_target_reference, work_ledger_for_agent
     from custom_agents.work_ledger import LABEL_KIND_SUBTASK
@@ -2184,6 +2184,8 @@ def resolve_forwarded_subtask_answer(
         else []
     )
     cleaned_note = str(note or "").strip()[:1000] or None
+    resolved_state = "partial" if outcome_state == "partial" else "completed"
+    raw_missing = str(s_meta.get("result_missing") or "").strip() or None
     task_answer = TaskAnswer(
         answer=answer_text,
         forwarded_from_task_id=subtask_id,
@@ -2191,8 +2193,7 @@ def resolve_forwarded_subtask_answer(
         forwarded_text_file=dict(raw_text_file) if raw_text_file is not None else None,
         forwarded_artifacts=forwarded_artifacts,
     )
-    resolved_state = "partial" if outcome_state == "partial" else "completed"
-    return task_answer, resolved_state
+    return task_answer, resolved_state, (raw_missing if resolved_state == "partial" else None)
 
 
 __all__ = [

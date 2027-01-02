@@ -128,7 +128,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     TaskSnapshotRecord,
 )
 from custom_messages.contracts.task_v1 import access_interrupt_request_ids, entry_written_by_this_task
-from custom_messages.enums import MessageMetaType, ProgressState
+from custom_messages.enums import MessageMetaType, ProgressState, SUBTASK_TERMINAL_STATES
 from custom_messages.records.plans import PlanRecord
 from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
 from storage.tool_setup_run_repository import UnreadableToolSetupRunError
@@ -266,6 +266,10 @@ class SavedWork:
             record = tasks.get(task_id)
             return record is not None and record.state not in TERMINAL_STATES
 
+        def is_open_subtask(task_id: str) -> bool:
+            record = tasks.get(task_id)
+            return record is not None and record.state not in SUBTASK_TERMINAL_STATES
+
         latest: dict[str, tuple[datetime, str]] = {}
         for batch in snapshot.turn_action_batches.values():
             if batch.peer_reply:
@@ -281,7 +285,7 @@ class SavedWork:
             tasks=tasks,
             queued=frozenset(snapshot.task_queue),
             parents_with_open_delegations=frozenset(
-                parent for child, parent in snapshot.subtask_to_parent_map.items() if is_open(child)
+                parent for child, parent in snapshot.subtask_to_parent_map.items() if is_open_subtask(child)
             ),
             tasks_with_pending_pause=frozenset(
                 pause.task_id for pause in snapshot.recoverable_pause_records.values() if pause.status == PENDING_PAUSE

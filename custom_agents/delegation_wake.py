@@ -49,10 +49,15 @@ _FAILURE_WORDS = {
 
 
 def counts_text(counts: dict[str, int]) -> str:
-    """'9 of 24 done, 4 running, 11 waiting for a free worker' (zero parts left out)."""
+    """'9 of 24 done (2 finished partially), 4 running, 11 waiting for a free worker' (zero parts left out)."""
 
     total = sum(counts.values())
-    parts = [f"{counts.get('finished', 0)} of {total} done"]
+    partial_done = counts.get("finished_partially", 0)
+    done = counts.get("finished", 0) + partial_done
+    done_part = f"{done} of {total} done"
+    if partial_done:
+        done_part += f" ({partial_done} finished partially)"
+    parts = [done_part]
     for key, words in (
         ("running", "running"),
         ("queued", "waiting for a free worker"),

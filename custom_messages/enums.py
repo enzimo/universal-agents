@@ -100,6 +100,26 @@ class ProgressState(StrEnum):
     WAITING        = "waiting"
 
 
+# Delegated subtask records tracked by their requester enter PARTIAL only when
+# the worker returns a final ``partial`` outcome (local runnable tasks keep
+# PARTIAL non-terminal via ``TaskManager.is_terminal_state``).
+SUBTASK_TERMINAL_STATES: frozenset[ProgressState] = frozenset(
+    {
+        ProgressState.COMPLETED,
+        ProgressState.PARTIAL,
+        ProgressState.FAILED,
+        ProgressState.CANCELLED,
+        ProgressState.ABANDONED,
+    }
+)
+
+
+def is_subtask_terminal_state(state: ProgressState) -> bool:
+    """Whether a delegated subtask record on its requester has reached a final state."""
+
+    return state in SUBTASK_TERMINAL_STATES
+
+
 class TaskHistorySource(StrEnum):
     SYSTEM = "system"
     AGENT  = "agent"

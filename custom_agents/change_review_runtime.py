@@ -667,10 +667,12 @@ async def resume_live_change_review_interrupt_if_decided(agent: Any, task_id: st
 def _change_review_waits(agent: Any) -> list[tuple[str, str, str]]:
     """This agent's unfinished tasks waiting on a change review: ``(task_id, review_request_id, case_id)``."""
 
+    from storage.task_runtime_state import is_task_finished_for_manager
+
     manager = agent.task_manager
     waits: list[tuple[str, str, str]] = []
     for info in manager.list_task_infos():
-        if manager.is_terminal_state(info.state):
+        if is_task_finished_for_manager(manager, info.task.task_id, info.state):
             continue
         blocker = TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker(manager, info.task.task_id)
         if is_change_review_blocker(blocker):

@@ -14,12 +14,10 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
-
-if TYPE_CHECKING:
-    from custom_messages.enums import ProgressState
+from typing import Any, Dict, List, Optional
 
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoverablePauseRecord, RecoveryTaskLink, RuntimeMailboxEventRecord, TaskRuntimeLeaseRecord, TaskStateProjectionRecord, TaskTerminalizationRecord, TurnActionBatchRecord, TurnActionOutboxRecord
+from custom_messages.enums import ProgressState, is_subtask_terminal_state
 from storage.task_records import TaskInfo
 from custom_messages.contracts.task_v1 import TaskQuery
 
@@ -39,6 +37,52 @@ class TaskRuntimeState:
     partial_tool_call_limit_overrides: Dict[str, int] = field(default_factory=dict)
     runtime_resume_directives: Dict[str, str] = field(default_factory=dict)
     human_interaction_blockers: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+
+def is_task_finished_in_state(
+    task_state: Optional[TaskRuntimeState],
+    task_id: str,
+    state: Any,
+    *,
+    is_terminal_state: Callable[[Any], bool],
+) -> bool:
+    """Whether ``task_id`` has reached a finished state in ``task_state``.
+
+    Delegated subtask records tracked in ``task_state.subtask_to_parent_map``
+    finish in ``SUBTASK_TERMINAL_STATES`` (including ``ProgressState.PARTIAL``),
+    while local root/runnable tasks keep ``ProgressState.PARTIAL`` non-terminal.
+    """
+    subtask_map = getattr(task_state, "subtask_to_parent_map", None)
+    if subtask_map is not None and task_id in subtask_map:
+        return is_subtask_terminal_state(state)
+    return bool(is_terminal_state(state))
+
+
+def is_task_finished_for_manager(
+    manager: Any,
+    task_id: str,
+    state: Any,
+) -> bool:
+    """Apply the single delegated-vs-local terminal rule for ``task_id`` on ``manager``."""
+    return is_task_finished_in_state(
+        manager.task_state,
+        task_id,
+        state,
+        is_terminal_state=manager.is_terminal_state,
+    )
+
+
+def partial_task_note(task_manager: Any, task: Any) -> Optional[str]:
+    """Return 'Finished partially. ...' when ``task`` forwards a PARTIAL subtask, else None."""
+    sub_id = getattr(getattr(task, "answer", None), "forwarded_from_task_id", None)
+    if not sub_id or task_manager is None:
+        return None
+    get_info = getattr(task_manager, "get_task_info", None)
+    sub_info = get_info(sub_id) if callable(get_info) else None
+    if sub_info is None or getattr(sub_info, "state", None) != ProgressState.PARTIAL:
+        return None
+    missing = "; ".join(str(item).strip() for item in (getattr(task, "errors", None) or ()) if str(item).strip())
+    return f"Finished partially. Missing: {missing}" if missing else "Finished partially."
 
 
 

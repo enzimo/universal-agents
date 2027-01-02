@@ -9,10 +9,12 @@ from storage.task_runtime_state import (
     TurnStartNotes,
     add_runtime_resume_directive,
     forget_task_records,
+    is_task_finished_for_manager,
     release_turn_start_notes,
 )
 from custom_agents.task_state_transitions import (
     apply_task_state_tracking,
+    bubble_partial_subtask_history,
     build_task_history_entry,
     mark_terminal_tracking_effect,
 )
@@ -90,6 +92,7 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistorySource,
     TaskHistoryType,
+    is_subtask_terminal_state,
 )
 from custom_messages.records.objectives import (
     ObjectiveRecord,
@@ -2412,6 +2415,8 @@ class TaskManager(
                         related_task_id=updated_subtask_info.task.task_id,
                         agent_name=updated_subtask_info.meta.to_agent_name,
                     )
+                elif updated_subtask_info.state == ProgressState.PARTIAL:
+                    bubble_partial_subtask_history(self, parent_task_id, updated_subtask_info)
                 elif updated_subtask_info.state == ProgressState.FAILED and getattr(
                     updated_subtask_info.task, "errors", None
                 ):
@@ -2470,7 +2475,7 @@ class TaskManager(
             return [
                 subtask
                 for subtask in subtasks
-                if not self.is_terminal_state(subtask.state)
+                if not is_subtask_terminal_state(subtask.state)
             ]
 
         pending: List[TaskInfo] = []
@@ -2478,7 +2483,7 @@ class TaskManager(
             pending.extend(
                 subtask
                 for subtask in subtasks
-                if not self.is_terminal_state(subtask.state)
+                if not is_subtask_terminal_state(subtask.state)
             )
         return pending
 
@@ -2606,8 +2611,8 @@ class TaskManager(
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:
             return False
-        if self.is_terminal_state(new_state) and not self.is_terminal_state(
-            previous_state
+        if is_task_finished_for_manager(self, task_id, new_state) and not is_task_finished_for_manager(
+            self, task_id, previous_state
         ):
             self.lifecycle_callbacks.run_terminal_callbacks(
                 task_id, new_state, timestamp, logger=self.logger
@@ -3058,9 +3063,15 @@ class TaskManager(
                     md += "  Answer:\n"
                     md += render_fenced_message_content(raw_sub_ans, label="SUBTASK ANSWER") + "\n"
                 if getattr(subtask, "errors", None):
-                    md += "  Errors:\n"
-                    for sub_err in subtask.errors:
-                        md += render_fenced_message_content(str(sub_err), label="SUBTASK ERROR") + "\n"
+                    heading, label = (
+                        ("Missing", "SUBTASK MISSING")
+                        if state == ProgressState.PARTIAL
+                        else ("Errors", "SUBTASK ERROR")
+                    )
+                    md += f"  {heading}:\n" + "".join(
+                        render_fenced_message_content(str(item), label=label) + "\n"
+                        for item in subtask.errors
+                    )
 
         return md
 

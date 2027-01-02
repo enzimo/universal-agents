@@ -54,6 +54,32 @@ from ua_kernel.agent_roles import TaskCommands, TaskLookup, TaskPlanLinks, TaskS
 logger = logging.getLogger(__name__)
 
 
+def bubble_partial_subtask_history(
+    manager: Any, parent_task_id: str, updated_subtask_info: Any
+) -> None:
+    """Record a delegated subtask's partial finish and any missing items on its parent."""
+
+    missing_items = [
+        str(item).strip()
+        for item in (updated_subtask_info.task.errors or [])
+        if str(item).strip()
+    ]
+    missing_suffix = f" Missing: {'; '.join(missing_items)}" if missing_items else ""
+    manager.append_history_entry(
+        parent_task_id,
+        f"Subtask {updated_subtask_info.task.task_id} finished partially.{missing_suffix}",
+        entry_type=TaskHistoryType.SUBTASK_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        related_task_id=updated_subtask_info.task.task_id,
+        agent_name=updated_subtask_info.meta.to_agent_name,
+        details=(
+            {"outcome": "partial", "missing": missing_items}
+            if missing_items
+            else {"outcome": "partial"}
+        ),
+    )
+
+
 class _HistoryEntryHost(TaskLookup, TaskCommands, TaskPlanLinks, Protocol):
     pass
 

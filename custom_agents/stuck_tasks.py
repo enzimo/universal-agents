@@ -114,7 +114,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     TaskSnapshotRecord,
     decode_runtime_snapshot,
 )
-from custom_messages.enums import ProgressState, TaskHistoryType
+from custom_messages.enums import ProgressState, SUBTASK_TERMINAL_STATES, TaskHistoryType
 from runtime_settings.stuck_tasks import StuckTaskSettings
 from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckSubjectKind, StuckWorkIncidentV1
@@ -244,11 +244,18 @@ class StuckTasks:
         return owners
 
     @staticmethod
+    def _is_record_finished(snapshot: RuntimeSnapshotV3, record: TaskSnapshotRecord) -> bool:
+        """Delegated subtask records finish in SUBTASK_TERMINAL_STATES (including PARTIAL); root tasks keep PARTIAL open."""
+        if record.task_id in snapshot.subtask_to_parent_map:
+            return record.state in SUBTASK_TERMINAL_STATES
+        return record.state in TERMINAL_STATES
+
+    @staticmethod
     def held_tasks(owners: Iterable[OwnerWork]) -> dict[str, HeldTask]:
         held: dict[str, HeldTask] = {}
         for owner in owners:
             for record in owner.snapshot.tasks:
-                if record.state not in TERMINAL_STATES:
+                if not StuckTasks._is_record_finished(owner.snapshot, record):
                     held[record.task_id] = HeldTask(owner.owner_agent_id, owner.owner_named_agent_type, record)
         return held
 
@@ -432,7 +439,7 @@ class StuckTasks:
                 )
 
         live_owners = self._owners_gone(owners, held, now, add)
-        self._handbacks(now, held, agent_ids, found)
+        self._handbacks(now, owners, held, agent_ids, found)
         waiting_requests = AccessRepository(self.agent.task_manager.storage_settings).list_requests(
             self.team_id, status=AccessRequestStatus.WAITING
         )
@@ -457,7 +464,7 @@ class StuckTasks:
                 live.add(owner.owner_agent_id)
                 continue
             for record in owner.snapshot.tasks:
-                if record.state not in TERMINAL_STATES:
+                if not self._is_record_finished(owner.snapshot, record):
                     add(held[record.task_id], TASK_OWNER_GONE, gone_since)
         return live
 
@@ -564,16 +571,29 @@ class StuckTasks:
     def _handbacks(
         self,
         now: datetime,
+        owners: list[OwnerWork],
         held: dict[str, HeldTask],
         agent_ids: set[str],
         found: dict[tuple[str, str], StuckFinding],
     ) -> None:
+        from storage.delegated_task_repository import OPEN_DELEGATED_STATUSES, DelegatedTaskRepository
+
         threshold = timedelta(seconds=self.settings.handback_unclaimed_after_seconds)
-        repository = WorkerHandbackRepository(self.agent.task_manager.storage_settings)
+        storage_settings = self.agent.task_manager.storage_settings
+        repository = WorkerHandbackRepository(storage_settings)
+        finished_saved = {
+            r.task_id for o in owners for r in o.snapshot.tasks if self._is_record_finished(o.snapshot, r)
+        }
+        delegated_repo: DelegatedTaskRepository | None = None
         for handback, updated in repository.list_redispatched(self.team_id, updated_before=now - threshold):
             task = handback.handed_back
-            if task.task_id in held:
-                continue  # an agent picked it up
+            if task.task_id in held or task.task_id in finished_saved:
+                continue  # picked up or already finished
+            if delegated_repo is None:
+                delegated_repo = DelegatedTaskRepository(storage_settings)
+            delegated_row = delegated_repo.get(self.team_id, task.task_id)
+            if delegated_row is not None and delegated_row.status not in OPEN_DELEGATED_STATUSES:
+                continue  # delegated task row is already closed
             key = (task.task_id, TASK_HANDBACK_UNCLAIMED)
             found.setdefault(
                 key,

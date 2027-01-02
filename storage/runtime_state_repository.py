@@ -15,7 +15,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     decode_runtime_snapshot,
 )
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
-from custom_messages.enums import ProgressState
+from custom_messages.enums import ProgressState, is_subtask_terminal_state
 from custom_messages.wire.authority_bindings import is_schedule_permit_binding
 from storage.schedule_worker_repository import ScheduleWorkerRepository
 from storage.schedule_occurrences import ensure_occurrence_schema
@@ -1014,6 +1014,7 @@ class _RelationalRuntimeStateRepository:
                         team_id=source.team_id,
                         owner_agent_id=source.owner_agent_id,
                         records=remaining_parts.records,
+                        close_delegated_threads=True,
                     )
                 if replacement is not None and replacement_parts is not None and replacement.team_id:
                     self._close_terminal_snapshot_tasks_on_conn(
@@ -1021,6 +1022,7 @@ class _RelationalRuntimeStateRepository:
                         team_id=replacement.team_id,
                         owner_agent_id=replacement.owner_agent_id,
                         records=replacement_parts.records,
+                        close_delegated_threads=True,
                     )
                 conn.commit()
         except RuntimeCustodyLost as lost:
@@ -1166,6 +1168,7 @@ class _RelationalRuntimeStateRepository:
                         team_id=replacement.team_id,
                         owner_agent_id=replacement.owner_agent_id,
                         records=parts.records,
+                        close_delegated_threads=True,
                     )
                 retired_sources = [owner for owner in expected if owner != replacement.owner_agent_id]
                 if retired_sources:
@@ -1385,6 +1388,18 @@ class _RelationalRuntimeStateRepository:
             raise
 
 
+    def _close_delegated_thread_rows_on_conn(
+        self, conn: Any, *, team_id: str, owner_agent_id: str, task_id: str, now_iso: str
+    ) -> None:
+        close_thread_delegation_on_conn(
+            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
+            child_task_id=task_id, now=now_iso,
+        )
+        close_thread_question_on_conn(
+            conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id,
+            question_id=task_id, now=now_iso,
+        )
+
     def _close_terminal_snapshot_tasks_on_conn(
         self,
         conn: Any,
@@ -1392,9 +1407,16 @@ class _RelationalRuntimeStateRepository:
         team_id: str,
         owner_agent_id: str,
         records: dict[tuple[str, str], str],
+        close_delegated_threads: bool = False,
     ) -> None:
-        """Close open WorkLedger entries for every task whose saved snapshot state is terminal (C08, C11)."""
-
+        """Close open WorkLedger entries (and on recovery/adoption, pre-upgrade delegated thread rows)."""
+        # Upgrade step (0.10.x / earlier 0.11.x -> 0.11.x): close_delegated_threads cleans up
+        # open thread-delegation/question rows for transferred pre-upgrade PARTIAL subtasks.
+        # Removal: remove close_delegated_threads once Universal Agents 0.13.0 ships.
+        delegated_subtask_ids = (
+            {k for sec, k in records if sec == "subtask_to_parent_map"} if close_delegated_threads else set()
+        )
+        now_iso = datetime.now(timezone.utc).isoformat() if close_delegated_threads else ""
         terminal_by_state: dict[str, list[str]] = {}
         for section, record_key in records:
             if section != "tasks":
@@ -1403,6 +1425,15 @@ class _RelationalRuntimeStateRepository:
             effective_state = rec_state or task_state
             if effective_state in TERMINALIZED_TASK_STATES:
                 terminal_by_state.setdefault(effective_state.value, []).append(record_key)
+            if (
+                close_delegated_threads
+                and record_key in delegated_subtask_ids
+                and task_state is not None
+                and is_subtask_terminal_state(task_state)
+            ):
+                self._close_delegated_thread_rows_on_conn(
+                    conn, team_id=team_id, owner_agent_id=owner_agent_id, task_id=record_key, now_iso=now_iso
+                )
         for term_state, tids in terminal_by_state.items():
             close_work_ledger_tasks_on_conn(
                 conn,
@@ -1863,6 +1894,9 @@ class _RelationalRuntimeStateRepository:
             for section, record_id in existing.keys() - records.keys():
                 conn.execute(f"DELETE FROM active_task_runtime_records WHERE owner_agent_id = {bind} AND section = {bind} AND record_id = {bind}",
                              (owner_agent_id, section, record_id))
+        delegated_subtask_ids = {k for sec, k in records if sec == "subtask_to_parent_map"}
+        if not replace_all:
+            delegated_subtask_ids |= {k for sec, k in existing if sec == "subtask_to_parent_map"}
         # Competing snapshot owners can admit the same roots in a different
         # model order. Acquire their request-row locks in the same task order
         # before custody checks choose the one holder, instead of deadlocking.
@@ -1887,6 +1921,7 @@ class _RelationalRuntimeStateRepository:
                     team_id,
                     task,
                     previous_state=previous_state,
+                    is_delegated_subtask=record_id in delegated_subtask_ids,
                 )
 
     def _checked_task_snapshot(
@@ -1912,7 +1947,7 @@ class _RelationalRuntimeStateRepository:
 
     def _record_task_outcome(
         self, conn: Any, owner_agent_id: str, team_id: Optional[str], task: TaskSnapshotRecord,
-        *, previous_state: Any,
+        *, previous_state: Any, is_delegated_subtask: bool = False,
     ) -> None:
         """Keep request lifecycle and schedule outcomes in the task's transaction."""
 
@@ -1960,6 +1995,17 @@ class _RelationalRuntimeStateRepository:
                 owner_agent_id=owner_agent_id,
                 question_id=task.task_id,
                 now=now_iso,
+            )
+        elif (
+            team_id
+            and is_delegated_subtask
+            and task.state != previous_state
+            and is_subtask_terminal_state(task.state)
+        ):
+            # Delegated subtasks finish in PARTIAL without adding PARTIAL to TERMINALIZED_TASK_STATES.
+            self._close_delegated_thread_rows_on_conn(
+                conn, team_id=team_id, owner_agent_id=owner_agent_id,
+                task_id=task.task_id, now_iso=datetime.now(timezone.utc).isoformat(),
             )
 
     @staticmethod
