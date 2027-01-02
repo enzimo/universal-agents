@@ -12,7 +12,9 @@ Enforces the Phase 5 transport rules:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import re
 import ssl
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
@@ -112,6 +114,45 @@ def prepare_nats_tls_options(
     return normalized, None
 
 
+_NATS_SUBJECT_TOKEN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_nats_subject_token(value: str, *, field_name: str) -> str:
+    text = str(value).strip()
+    if not text or not _NATS_SUBJECT_TOKEN.fullmatch(text):
+        raise ValueError(
+            f"{field_name} must be a single NATS subject token (letters, digits, '_' or '-'): {value!r}"
+        )
+    return text
+
+
+def _format_listen_address(host: str, port: int, *, field_name: str) -> str:
+    if type(port) is not int or not (1 <= port <= 65535):
+        raise ValueError(f"{field_name} port must be an integer between 1 and 65535, got {port!r}.")
+    raw_host = str(host or "")
+    if any(ch in raw_host for ch in ("\n", "\r", "\x00")):
+        raise ValueError("NATS configuration strings must not contain newline or NUL characters.")
+    text = raw_host.strip()
+    if not text or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"{field_name} host must be non-empty without whitespace or control characters.")
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1]
+        try:
+            ipaddress.IPv6Address(inner)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} host has invalid bracketed IPv6 address: {host!r}") from exc
+        formatted_host = f"[{inner}]"
+    elif ":" in text:
+        try:
+            ipaddress.IPv6Address(text)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} host has invalid IPv6 address: {host!r}") from exc
+        formatted_host = f"[{text}]"
+    else:
+        formatted_host = text
+    return f"{formatted_host}:{port}"
+
+
 def _conf_str(value: str | Path) -> str:
     text = str(value)
     if any(ch in text for ch in ("\n", "\r", "\x00")):
@@ -142,10 +183,13 @@ def render_hub_tls_leafnode_block(
 
     leaf_tls = "\n".join(f"  {line}" for line in tls_lines)
     client_tls = "\n".join(tls_lines)
+    listen_addr = _format_listen_address(
+        leaf_listen_host, leaf_listen_port, field_name="leaf_listen"
+    )
     return (
         f"tls {{\n{client_tls}\n}}\n\n"
         f"leafnodes {{\n"
-        f"  listen: {_conf_str(f'{leaf_listen_host}:{leaf_listen_port}')}\n"
+        f"  listen: {_conf_str(listen_addr)}\n"
         f"  tls {{\n{leaf_tls}\n  }}\n"
         f"}}\n"
     )
@@ -201,18 +245,20 @@ def render_remote_leaf_server_config(
 
     mappings_block = ""
     if hub_jetstream_domain and store_dir is None:
-        hub_dom = hub_jetstream_domain.strip()
-        if hub_dom:
-            mappings_block = (
-                "mappings {\n"
-                f'  "$JS.API.>": {_conf_str(f"$JS.{hub_dom}.API.>")}\n'
-                f'  "$KV.>": {_conf_str(f"$JS.{hub_dom}.API.$KV.>")}\n'
-                "}\n\n"
-            )
+        hub_dom = _validate_nats_subject_token(
+            hub_jetstream_domain, field_name="hub_jetstream_domain"
+        )
+        mappings_block = (
+            "mappings {\n"
+            f'  "$JS.API.>": {_conf_str(f"$JS.{hub_dom}.API.>")}\n'
+            f'  "$KV.>": {_conf_str(f"$JS.{hub_dom}.API.$KV.>")}\n'
+            "}\n\n"
+        )
 
+    listen_addr = _format_listen_address(listen_host, listen_port, field_name="listen")
     return (
         f"server_name: {_conf_str(server_name)}\n"
-        f"listen: {_conf_str(f'{listen_host}:{listen_port}')}\n"
+        f"listen: {_conf_str(listen_addr)}\n"
         "max_control_line: 32768\n\n"
         f"{js_block}"
         f"{mappings_block}"
@@ -236,9 +282,18 @@ def render_federation_peer_export_subjects(
     (partitioning always runs inside the receiving account, never on cross-account imports).
     """
 
-    slot = f"x-{peer_installation}"
+    validated_peer = _validate_nats_subject_token(
+        peer_installation, field_name="peer_installation"
+    )
+    slot = f"x-{validated_peer}"
+    validated_teams = sorted(
+        {
+            _validate_nats_subject_token(team, field_name="allowed_teams entry")
+            for team in allowed_teams
+        }
+    )
     subjects: list[str] = []
-    for team in sorted(set(allowed_teams)):
+    for team in validated_teams:
         subjects.append(f"ua.v1.{team}.{slot}.work.>")
     return tuple(subjects)
 

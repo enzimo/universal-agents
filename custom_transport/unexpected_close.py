@@ -57,6 +57,7 @@ class UnexpectedCloseSignal:
         self._force_exit_fn = force_exit_fn
         self._lock = threading.Lock()
         self._timer: Optional[threading.Timer] = None
+        self._deadline_cancelled = False
 
     def make_handler(
         self,
@@ -113,6 +114,9 @@ class UnexpectedCloseSignal:
             return
 
         def _force_exit() -> None:
+            with self._lock:
+                if self._deadline_cancelled:
+                    return
             logger.error(
                 "Cleanup did not finish within %.1fs after the NATS connection closed; "
                 "forcing the stop. event=%s grace_seconds=%.1f%s",
@@ -126,6 +130,8 @@ class UnexpectedCloseSignal:
         timer = threading.Timer(grace, _force_exit)
         timer.daemon = True
         with self._lock:
+            if self._deadline_cancelled:
+                return
             self._timer = timer
         timer.start()
 
@@ -152,6 +158,7 @@ class UnexpectedCloseSignal:
         """
 
         with self._lock:
+            self._deadline_cancelled = True
             timer = self._timer
             self._timer = None
         if timer is not None:

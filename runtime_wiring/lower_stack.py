@@ -230,11 +230,14 @@ class _BrokerCredentialResolutionAdapter:
         from ua_kernel.credential_scopes import CredentialOwnerScope
         from secure_tools.providers import ToolResult
 
-        scope = (
-            CredentialOwnerScope.user(owner_id)
-            if owner_scope_kind == "user"
-            else CredentialOwnerScope.team(team_id)
-        )
+        if owner_scope_kind == "user":
+            scope = CredentialOwnerScope.user(owner_id)
+        elif owner_scope_kind == "team":
+            scope = CredentialOwnerScope.team(team_id)
+        else:
+            raise ValueError(
+                f"Unsupported SSH credential owner_scope_kind: {owner_scope_kind!r}"
+            )
         resolved = resolve_secret_field(
             credential_key,
             field_name,

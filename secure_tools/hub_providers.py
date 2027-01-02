@@ -57,8 +57,10 @@ class FileParams(CredentialParams):
             not path.parts
             or path.is_absolute()
             or str(path) != value
-            or path.parts[0] in {".cache", ".git"}
-            or any(part in {"..", "."} or part.startswith("-") for part in path.parts)
+            or any(
+                part in {"..", ".", ".cache", ".git"} or part.startswith("-")
+                for part in path.parts
+            )
             or any(
                 ord(char) < 32 or ord(char) == 127 or char in "\\*?[]" for char in value
             )

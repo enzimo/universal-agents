@@ -57,11 +57,20 @@ async def request_account_info(nc: Any) -> dict[str, Any]:
     The caller decides what each means.
     """
 
-    reply: dict[str, Any] = json.loads(
+    reply = json.loads(
         (await nc.request(ACCOUNT_INFO_SUBJECT, b"", timeout=ACCOUNT_INFO_TIMEOUT_SECONDS)).data
     )
+    if not isinstance(reply, dict):
+        raise ValueError(
+            f"JetStream account info returned non-object JSON ({type(reply).__name__})."
+        )
     if "error" in reply:
-        APIError.from_error(reply["error"])  # raises the error's kind
+        error_payload = reply["error"]
+        if not isinstance(error_payload, dict):
+            raise ValueError(
+                f"JetStream account info returned malformed error payload ({type(error_payload).__name__})."
+            )
+        APIError.from_error(error_payload)  # raises the error's kind
     return reply
 
 

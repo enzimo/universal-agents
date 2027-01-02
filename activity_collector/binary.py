@@ -99,9 +99,9 @@ def inject_collector_postgres_dsn(
     storage_cfg = getattr(collector_cfg, "storage", None)
     if getattr(storage_cfg, "backend", None) != STORAGE_BACKEND_POSTGRES:
         return collector_env
-    if collector_env.get(ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV) or collector_env.get(
-        f"{ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV}_FILE"
-    ):
+    if str(collector_env.get(ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV) or "").strip() or str(
+        collector_env.get(f"{ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV}_FILE") or ""
+    ).strip():
         return collector_env
     resolved = config.resolve_activity_collector_storage_settings(env=source_env)  # type: ignore[attr-defined]
     if resolved.postgres_dsn:
