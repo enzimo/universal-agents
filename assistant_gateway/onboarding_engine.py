@@ -93,6 +93,7 @@ AGENT_RUNTIME_TEMPLATE_KEYS = {
     "restart_executing_task_grace_seconds",
     "same_role_runtime_takeover_enabled",
     "max_tool_calls_per_task",
+    "repeated_call_guard",
     "max_tool_result_tokens_per_call",
     "max_wait_minutes_without_approval",
     "max_wait_minutes_with_approval",

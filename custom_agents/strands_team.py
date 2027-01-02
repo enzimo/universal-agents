@@ -28,6 +28,7 @@ from default_values import (
     TRANSPORT_DEFAULTS,
 )
 from ua_kernel.instance_layout import InstanceLayout
+from runtime_settings.repeated_call_guard_contract import DEFAULT_REPEATED_CALL_GUARD
 from runtime_settings.timed_waits import TimedWaitLimits
 from custom_agents.lease_loss_wind_down import is_winding_down
 from custom_agents.agent_instantiation_skill import (
@@ -910,6 +911,9 @@ def create_strands_agent(config: dict):
         ),
         "max_tool_calls_per_task": config.get(
             "max_tool_calls_per_task", AGENT_DEFAULTS.max_tool_calls_per_task.value
+        ),
+        "repeated_call_guard": config.get(
+            "repeated_call_guard", DEFAULT_REPEATED_CALL_GUARD
         ),
         "max_tool_result_tokens_per_call": config.get(
             "max_tool_result_tokens_per_call",

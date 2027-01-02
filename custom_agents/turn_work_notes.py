@@ -50,7 +50,14 @@ from access_catalog.tool_use_unwrap import NameResolver, unwrap_tool_use
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, entry_written_by_this_task
 from custom_messages.enums import MessageMetaType
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from ua_kernel.redaction import redact_text
+
+_DEFAULT_SENSITIVE_RULES = SensitiveContentRules()
+# Cap whole-text redaction at 8 KiB so worst-case hyphen-heavy inputs stay fast
+# in async turn-work recording while still covering large headers and whitespace
+# prefixes before slicing to a 160-char preview.
+_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS = 8_192
 
 # History entry ``details["event"]`` for a saved turn note.
 TURN_WORK_EVENT = "turn_work_before_wait"
@@ -266,15 +273,44 @@ def classify_python_env_path(
     return None, cleaned
 
 
-def _preview(value: Any, max_chars: int) -> str:
+def _drop_trailing_partial_token(text: str) -> str:
+    """Drop a trailing token that may have been cut mid-secret by a prefix slice."""
+    if not text or text[-1].isspace():
+        return text
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx].isspace() or text[idx] in ",;|&\"'":
+            return text[:idx]
+    return text
+
+
+def _preview(
+    value: Any,
+    max_chars: int,
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> str:
+    if max_chars <= 0:
+        return ""
     if isinstance(value, str):
-        text = value
+        raw_text = value
     else:
         try:
-            text = json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
+            raw_text = json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
         except (TypeError, ValueError):
-            text = str(value)
-    text = redact_coding_text(" ".join(text.split()))
+            raw_text = str(value)
+    # Redact the full text up to 8 KiB; when slicing a larger payload, drop any
+    # trailing partial token so a cut secret cannot slip into the visible
+    # preview after earlier redactions shrink the prefix.
+    if len(raw_text) > _PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS:
+        raw_window = raw_text[:_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS]
+        if not raw_text[_PREVIEW_WHOLE_TEXT_REDACTION_MAX_CHARS].isspace():
+            raw_window = _drop_trailing_partial_token(raw_window)
+    else:
+        raw_window = raw_text
+    normalized = " ".join(raw_window.split())
+    active_rules = rules if isinstance(rules, SensitiveContentRules) else _DEFAULT_SENSITIVE_RULES
+    redacted_coding = redact_coding_text(normalized)
+    text, _ = active_rules.redact(redacted_coding)
     return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
 
 
@@ -295,6 +331,7 @@ def tool_calls_from_messages(
     *,
     exclude_tool_names: Iterable[str] = (),
     resolve_name: Optional[NameResolver] = None,
+    rules: Optional[SensitiveContentRules] = None,
 ) -> list[dict[str, Any]]:
     """The tools a turn called, in order: name, input preview and result status.
 
@@ -309,13 +346,13 @@ def tool_calls_from_messages(
     for block in _walk_blocks(list(messages)):
         tool_use = block.get("toolUse")
         if isinstance(tool_use, Mapping):
-            call = _tool_call(tool_use, excluded, resolve_name=resolve_name)
+            call = _tool_call(tool_use, excluded, resolve_name=resolve_name, rules=rules)
             if call is not None:
                 calls.append(call)
                 if tool_use.get("toolUseId"):
                     by_id[str(tool_use["toolUseId"])] = call
         else:
-            _apply_result(block.get("toolResult"), by_id)
+            _apply_result(block.get("toolResult"), by_id, rules=rules)
     return calls
 
 
@@ -324,7 +361,12 @@ def _sanitize_short(value: Any, max_chars: int = 240) -> str:
     return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
 
 
-def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
+def _capture_call_metadata(
+    name: str,
+    tool_input: Any,
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> dict[str, Any]:
     """Capture bounded structured path/command/work_dir fields before input preview truncation."""
     if not isinstance(tool_input, Mapping):
         return {}
@@ -350,9 +392,9 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
                 meta["paths"] = [_sanitize_short(raw_path, 240)]
         raw_cmd = tool_input.get("command")
         if isinstance(raw_cmd, str) and raw_cmd.strip():
-            meta["commands"] = [_sanitize_short(redact_coding_text(raw_cmd), MAX_INPUT_PREVIEW_CHARS)]
+            meta["commands"] = [_preview(raw_cmd, MAX_INPUT_PREVIEW_CHARS, rules=rules)]
         elif action == "run" and isinstance(tool_input.get("path"), str) and str(tool_input.get("path")).strip():
-            meta["commands"] = [_sanitize_short(redact_coding_text(str(tool_input.get("path"))), MAX_INPUT_PREVIEW_CHARS)]
+            meta["commands"] = [_preview(str(tool_input.get("path")), MAX_INPUT_PREVIEW_CHARS, rules=rules)]
     elif name == "shell":
         commands: list[str] = []
         work_dirs: list[str] = []
@@ -361,16 +403,16 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
             work_dirs.append(_sanitize_short(raw_wd, 240))
         raw_cmd = tool_input.get("command")
         if isinstance(raw_cmd, str) and raw_cmd.strip():
-            commands.append(_sanitize_short(redact_coding_text(raw_cmd), MAX_INPUT_PREVIEW_CHARS))
+            commands.append(_preview(raw_cmd, MAX_INPUT_PREVIEW_CHARS, rules=rules))
         elif isinstance(raw_cmd, list):
             for item in raw_cmd:
                 if isinstance(item, str) and item.strip():
                     if len(commands) < 4:
-                        commands.append(_sanitize_short(redact_coding_text(item), MAX_INPUT_PREVIEW_CHARS))
+                        commands.append(_preview(item, MAX_INPUT_PREVIEW_CHARS, rules=rules))
                 elif isinstance(item, Mapping):
                     sub_cmd = item.get("command")
                     if isinstance(sub_cmd, str) and sub_cmd.strip() and len(commands) < 4:
-                        commands.append(_sanitize_short(redact_coding_text(sub_cmd), MAX_INPUT_PREVIEW_CHARS))
+                        commands.append(_preview(sub_cmd, MAX_INPUT_PREVIEW_CHARS, rules=rules))
                     sub_wd = item.get("work_dir")
                     if isinstance(sub_wd, str) and sub_wd.strip():
                         clean_wd = _sanitize_short(sub_wd, 240)
@@ -398,7 +440,7 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
             meta["urls"] = urls
         raw_query = tool_input.get("query") or tool_input.get("q") or tool_input.get("search_query")
         if isinstance(raw_query, str) and raw_query.strip():
-            meta["query"] = _sanitize_short(redact_coding_text(raw_query), MAX_INPUT_PREVIEW_CHARS)
+            meta["query"] = _preview(raw_query, MAX_INPUT_PREVIEW_CHARS, rules=rules)
         artifact_ids: list[str] = []
         raw_aid = tool_input.get("artifact_id")
         if isinstance(raw_aid, str) and raw_aid.strip():
@@ -450,6 +492,7 @@ def _tool_call(
     excluded: set[str],
     *,
     resolve_name: Optional[NameResolver] = None,
+    rules: Optional[SensitiveContentRules] = None,
 ) -> Optional[dict[str, Any]]:
     unwrapped = unwrap_tool_use(tool_use, resolve_name=resolve_name)
     if unwrapped.unwrapped and unwrapped.name:
@@ -463,14 +506,19 @@ def _tool_call(
     preview_input = _sanitize_research_tool_input(tool_input) if is_research_tool_name(name) else tool_input
     call: dict[str, Any] = {
         "tool": name,
-        "input": _preview(preview_input, MAX_INPUT_PREVIEW_CHARS),
+        "input": _preview(preview_input, MAX_INPUT_PREVIEW_CHARS, rules=rules),
         "status": "no_result",
     }
-    call.update(_capture_call_metadata(name, tool_input))
+    call.update(_capture_call_metadata(name, tool_input, rules=rules))
     return call
 
 
-def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
+def _apply_result(
+    tool_result: Any,
+    by_id: dict[str, dict[str, Any]],
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> None:
     if not isinstance(tool_result, Mapping):
         return
     call = by_id.get(str(tool_result.get("toolUseId") or ""))
@@ -478,7 +526,7 @@ def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
         call["status"] = str(tool_result.get("status") or "unknown")
         tool_name = str(call.get("tool") or "")
         if tool_name in {"shell", "python_env"}:
-            preview = _extract_shell_result_preview(tool_result, tool_name=tool_name)
+            preview = _extract_shell_result_preview(tool_result, tool_name=tool_name, rules=rules)
             if preview:
                 call["result_preview"] = preview
         elif is_research_tool_name(tool_name):
@@ -555,7 +603,11 @@ def _last_non_empty_line(text: str) -> str:
     return ""
 
 
-def _parse_shell_command_block(raw: str) -> Optional[tuple[Optional[int], str]]:
+def _parse_shell_command_block(
+    raw: str,
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> Optional[tuple[Optional[int], str]]:
     """Parse one per-command block formatted by ``non_interactive_shell._format_tool_content``."""
     if "Exit Code:" not in raw or ("Output:" not in raw and "Error:" not in raw):
         return None
@@ -590,10 +642,14 @@ def _parse_shell_command_block(raw: str) -> Optional[tuple[Optional[int], str]]:
         rendered = f"exit {exit_code}: {summary_line}" if summary_line else f"exit {exit_code}"
     else:
         rendered = summary_line
-    return exit_code, _preview(rendered, MAX_INPUT_PREVIEW_CHARS) if rendered else ""
+    return exit_code, _preview(rendered, MAX_INPUT_PREVIEW_CHARS, rules=rules) if rendered else ""
 
 
-def _extract_python_env_result_preview(texts: list[str]) -> str:
+def _extract_python_env_result_preview(
+    texts: list[str],
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> str:
     for raw in reversed(texts):
         stripped = raw.strip()
         if not stripped.startswith("{"):
@@ -616,11 +672,16 @@ def _extract_python_env_result_preview(texts: list[str]) -> str:
         else:
             rendered = summary_line
         if rendered:
-            return _preview(rendered, MAX_INPUT_PREVIEW_CHARS)
+            return _preview(rendered, MAX_INPUT_PREVIEW_CHARS, rules=rules)
     return ""
 
 
-def _extract_shell_result_preview(tool_result: Mapping[str, Any], *, tool_name: str = "shell") -> str:
+def _extract_shell_result_preview(
+    tool_result: Mapping[str, Any],
+    *,
+    tool_name: str = "shell",
+    rules: Optional[SensitiveContentRules] = None,
+) -> str:
     """Capture a single-line bounded outcome preview for shell/python_env calls."""
     content = tool_result.get("content")
     if not isinstance(content, list):
@@ -634,13 +695,13 @@ def _extract_shell_result_preview(tool_result: Mapping[str, Any], *, tool_name: 
         return ""
 
     if tool_name == "python_env":
-        py_preview = _extract_python_env_result_preview(texts)
+        py_preview = _extract_python_env_result_preview(texts, rules=rules)
         if py_preview:
             return py_preview
 
     parsed_blocks: list[tuple[Optional[int], str]] = []
     for raw in texts:
-        parsed = _parse_shell_command_block(raw)
+        parsed = _parse_shell_command_block(raw, rules=rules)
         if parsed is not None and parsed[1]:
             parsed_blocks.append(parsed)
     if parsed_blocks:
@@ -653,7 +714,7 @@ def _extract_shell_result_preview(tool_result: Mapping[str, Any], *, tool_name: 
             continue
         line = _last_non_empty_line(raw)
         if line:
-            return _preview(line, MAX_INPUT_PREVIEW_CHARS)
+            return _preview(line, MAX_INPUT_PREVIEW_CHARS, rules=rules)
     return ""
 
 
@@ -737,30 +798,44 @@ def leaves_task_open(decision: Any) -> bool:
     return decision_starts_wait(decision) or not decision_finishes_task(decision)
 
 
-def sent_items(decision: Any) -> list[str]:
+def sent_items(
+    decision: Any,
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> list[str]:
     """Short descriptions of what the turn sent out, for the next turn."""
 
-    described = (_describe_sent(action) for action in getattr(decision, "actions", None) or [])
+    described = (_describe_sent(action, rules=rules) for action in getattr(decision, "actions", None) or [])
     return [item for item in described if item]
 
 
-def _describe_sent(action: Any) -> Optional[str]:
+def _describe_sent(
+    action: Any,
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> Optional[str]:
     action_type = getattr(action, "action_type", None)
     if action_type == "delegate_task":
-        return _describe_delegation(action)
+        return _describe_delegation(action, rules=rules)
     if action_type == "task_response":
         answer = getattr(getattr(action, "task", None), "answer", None)
         answer_text = getattr(answer, "answer", answer) if answer is not None else ""
-        return "final answer, held back and not sent: " + _preview(answer_text or "", MAX_SENT_PREVIEW_CHARS)
+        return "final answer, held back and not sent: " + _preview(
+            answer_text or "", MAX_SENT_PREVIEW_CHARS, rules=rules
+        )
     content = _action_content(action)
     if isinstance(content, TaskQuery) and content.query_type == MessageMetaType.REQUEST:
-        return f"question to the requester: {_preview(content.message, MAX_SENT_PREVIEW_CHARS)}"
+        return f"question to the requester: {_preview(content.message, MAX_SENT_PREVIEW_CHARS, rules=rules)}"
     if content is not None and action_starts_wait(action):
         return f"{action_type} request"
     return None
 
 
-def _describe_delegation(action: Any) -> str:
+def _describe_delegation(
+    action: Any,
+    *,
+    rules: Optional[SensitiveContentRules] = None,
+) -> str:
     escalation = getattr(action, "manager_escalation", None)
     target = getattr(action, "target_agent_name", None) or getattr(action, "target_named_agent_type", None)
     if is_worker_result_escalation(action):
@@ -770,7 +845,7 @@ def _describe_delegation(action: Any) -> str:
     else:
         kind = f"delegated task to {target}"
     statement = getattr(getattr(action, "task", None), "problem_statement", "") or ""
-    return f"{kind}: {_preview(statement, MAX_SENT_PREVIEW_CHARS)}"
+    return f"{kind}: {_preview(statement, MAX_SENT_PREVIEW_CHARS, rules=rules)}"
 
 
 def note_details(

@@ -2635,8 +2635,10 @@ decision or a setup step. Such a step keeps its pause even when the session
 reaches its limit or a required skill is not yet activated. The session
 records the usage up to the pause. The work after the person answers is not
 counted against the session budget yet: each resumed model call gets the
-step's per-call turn and token allowance again, and the step's tool-call
-limit is not checked after a resume. A step that pauses at the limit, once or
+step's per-call turn and token allowance again, and the Objective work-session
+step's tool-call limit is not enforced after a resume (unlike ordinary turns,
+which still pause when they reach `agent.max_tool_calls_per_task` after a
+resume). A step that pauses at the limit, once or
 several times, can therefore do more work than the budget allows; counting
 that work is planned. A required skill that is still missing stops the step
 when the person has answered, before its result is used, and the session ends
@@ -2678,11 +2680,52 @@ profile, but it cannot apply wider bounds without the same exact user acceptance
 flow.
 
 `agent.max_tool_calls_per_task` defaults to `150` cumulative calls across one
-ordinary task-processing invocation. It is not a per-turn allowance.
+ordinary task-processing invocation (including across live approval or wait
+resumes). It is not a per-turn allowance. When a delegated worker crosses 90%
+of this budget, the runtime asks it to include a brief `Found:` / `Done:` /
+`Left:` handover in the same message as its next tool call. If the worker hits
+the limit, the team lead receives that redacted handover (or, if the worker
+wrote none, a redacted summary of its saved work notes) inside the paused
+result within the existing 2,000-character detail limit.
 An accepted Objective work profile is separate: its `tool_calls` total is the
 authoritative session limit, while `checkpoint_reserve_tool_calls` holds at most
 five attempts for the checkpoint-only `record_objective_work_checkpoint` pass.
 The reserve does not fund research, shell, delegation, or other material work.
+
+`agent.repeated_call_guard` controls the guard that catches an agent calling the
+same tool with the exact same arguments and getting the same result repeatedly
+within one task turn. Allowed values are:
+
+- `observe` (default): counts consecutive identical calls and logs
+  `event=repeated_call_guard_would_warn` once per loop (when call 3 matches) and
+  `event=repeated_call_guard_would_refuse` for each later identical call (call 4
+  and later) with the tool name, repeat count, and task id (never argument
+  text), without changing what the model sees. Counting `would_warn` lines shows
+  how many loops occurred, counting `would_refuse` lines shows how many calls
+  `enforce` would have stopped, and the tool names show whether those calls are
+  valid polls. `observe` is the default so operators can measure real-world
+  repeat counts first before turning on refusals.
+- `enforce`: appends a plain-language notice to the 3rd identical result and
+  refuses the 4th and later identical calls before the tool or access checks
+  run, so no one-time access grant is spent. Any changed arguments, changed
+  result, wait call, or a different call that ran (status checks excepted) in
+  between resets the count.
+  `wait`, `long_wait`, `shared_work(action="wait")`, the structured turn answer,
+  and read-only status checks on running work are never refused. Polling through
+  `secure_cli`, `shell`, or MCP tools is not exempt and should use `wait`
+  between checks.
+- `off`: disables the guard completely.
+
+You can set `agent.repeated_call_guard` as a team default or override it per
+agent type under `agent_types.<type>.agent`. A tool result's `status` and
+`content` (what the model receives) are compared as returned — JSON included —
+with two exceptions: the call's own tool-use id and the `shell` tool's own
+`Duration Seconds:` header line (never command output or other tools' text).
+Because everything else in `status` and `content` is compared as returned,
+repeats of tools that return a new timestamp, generated id, or saved-output path
+on every call (such as `brave_web_search_artifact`, `searxng`, or
+`capture_web_screenshot`) are not caught; this avoids refusing a tool call whose
+saved output or data actually changed.
 
 `agent.max_wait_minutes_without_approval` (default `20`) and
 `agent.max_wait_minutes_with_approval` (default `1440`, hard ceiling `1440` =

@@ -84,7 +84,6 @@ from custom_messages.wire.authority_bindings import (
     SCHEDULER_ISSUER_ROLE,
 )
 from custom_agents.task_context_runtime import sign_system_escalation
-from ua_kernel.provider_errors import PROVIDER_TIMEOUT_USER_MESSAGE
 from storage.task_records import TaskInfo
 from custom_agents.task_admission_runtime import report_failed_admission
 from custom_agents._ports import TASK_QUEUE_RUNTIME_PORT
@@ -163,13 +162,9 @@ def _task_error_response_errors(
     existing_errors: Optional[list[str]],
     error_message: str,
 ) -> list[str]:
-    """Build terminal errors while keeping the timeout response clean and singular."""
+    """Build terminal errors without duplicate timestamped copies, prioritizing worker handovers (F7)."""
 
-    if error_message != PROVIDER_TIMEOUT_USER_MESSAGE:
-        errors = list(existing_errors or [])
-        if error_message not in errors:
-            errors.append(error_message)
-        return errors
+    from custom_agents.worker_limit_handover import WORKER_HANDOVER_SEPARATOR
 
     errors = [
         str(existing)
@@ -177,6 +172,8 @@ def _task_error_response_errors(
         if str(existing) != error_message
         and not _is_timestamped_copy_of_error(str(existing), error_message)
     ]
+    if WORKER_HANDOVER_SEPARATOR in error_message:
+        return [error_message, *errors]
     errors.append(error_message)
     return errors
 
@@ -2749,8 +2746,14 @@ async def apply_task_processing_result(
     now_ts = datetime.now(timezone.utc).isoformat()
     if isinstance(task_result, Task):
         if task_result.task_type == MessageMetaType.RESPONSE:
-            late_guidance = await consume_pending_proactive_guidance_message(
-                self, task_id
+            is_paused_response = bool(
+                task_result.task_state
+                and task_result.task_state[-1][0] == ProgressState.PAUSED
+            )
+            late_guidance = (
+                ""
+                if is_paused_response
+                else await consume_pending_proactive_guidance_message(self, task_id)
             )
             if late_guidance:
                 directive = (

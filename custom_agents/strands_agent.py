@@ -67,6 +67,7 @@ from custom_agents.custody_loss import install_custody_listeners
 from custom_agents.liveness_observation import LivenessObservation, SELF_REFRESH_SECONDS
 from custom_agents.agent_liveness import own_process_identity
 from storage.runtime_custody import DeferredMessageClaim, RuntimeCustodyLost
+from runtime_settings.repeated_call_guard_contract import DEFAULT_REPEATED_CALL_GUARD
 from runtime_settings.runtime_paths import (
     agent_layout,
     fill_missing_instance_paths,
@@ -171,6 +172,7 @@ from custom_agents.runtime_budget_policy import (
     runtime_pause_prompt,
     runtime_pause_identity,
 )
+from custom_agents.worker_limit_handover import build_paused_subtask_answer
 from custom_agents.runtime_recovery import (
     recover_runtime_after_restart,
 )
@@ -887,6 +889,13 @@ class UniversalAgent(BaseModel):
             "counter does not reset on each model turn. "
             "When exceeded, the runtime records a summary and fails the task to avoid infinite tool loops. "
             "Set null or <=0 to disable the limit."
+        ),
+    )
+    repeated_call_guard: str = Field(
+        default=DEFAULT_REPEATED_CALL_GUARD,
+        description=(
+            "Mode for the repeated identical tool-call guard: 'observe' (default, count and log only), "
+            "'enforce' (warn on 3rd identical call, refuse 4th+), or 'off'."
         ),
     )
     max_tool_result_tokens_per_call: Optional[int] = Field(
@@ -2868,6 +2877,7 @@ class UniversalAgent(BaseModel):
         msg_meta: MessageMeta,
         error_message: str,
         trigger: RecoverablePauseTrigger,
+        handover: Optional[str] = None,
     ) -> Task:
         paused_at = datetime.now(timezone.utc).isoformat()
         error_list = list(task_request.errors or [])
@@ -2882,7 +2892,11 @@ class UniversalAgent(BaseModel):
             task_type=MessageMetaType.RESPONSE,
             problem_statement=task_request.problem_statement,
             errors=error_list,
-            answer=f"Delegated work paused: {error_message}",
+            answer=build_paused_subtask_answer(
+                error_message,
+                handover=handover,
+                rules=getattr(getattr(self, "_telemetry_capture_settings", None), "rules", None),
+            ),
         )
         paused_task.execution_history.append(
             TaskHistoryEntry(

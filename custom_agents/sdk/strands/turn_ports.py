@@ -163,6 +163,7 @@ class SendPausedSubtaskResponseOperation(Protocol):
         msg_meta: MessageMeta,
         error_message: str,
         trigger: RecoverablePauseTrigger,
+        handover: Optional[str] = ...,
     ) -> Task: ...
 
 

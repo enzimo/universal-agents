@@ -2361,6 +2361,59 @@ model messages even when another task replaced the facade's current model.
 Copied child history stays available as history, but does not count as the
 parent's own work notes or waits.
 
+Two runtime guardrails bound tool-loop waste and preserve work when a delegated
+worker hits its tool-call cap:
+
+- **Repeated-call guard (`custom_agents/repeated_call_guard.py`,
+  `runtime_settings/repeated_call_guard_contract.py`):** configured by
+  `agent.repeated_call_guard` (`off`, `observe` default, or `enforce`) in team
+  defaults or per-agent-type overrides. `observe` is the default so operators
+  can inspect structured logs (`event=repeated_call_guard_would_warn` on the
+  3rd identical call and `event=repeated_call_guard_would_refuse` on the 4th
+  and later, naming tool, repeat count, and task id without argument text)
+  before enabling refusals. The guard unwraps `call_tool` (only when `call_tool`
+  is offered) and `run_tool_script` to judge the inner tool and exact arguments
+  at any nesting depth, and compares tool results' `status` and `content` as
+  returned with two exceptions: the call's own `toolUseId` and `shell`'s own
+  `Duration Seconds:` header line (Universal Agents' own warnings are appended
+  only after the guard hashes the raw result). In `enforce` mode, the 3rd
+  identical call in a row appends a warning and the 4th and later are refused in
+  `BeforeToolCallEvent` ahead of `AccessDecisionHook` (`+inf`), so a refused
+  repeat spends no one-time access grant and does no broker or access work. A
+  changed argument, changed result, completed wait call, or a different call
+  that ran (status checks excepted) in between resets the streak; `wait`,
+  `long_wait`, `shared_work(action="wait")`, the structured turn answer, and
+  read-only status checks on running work are never refused (a refused wait
+  where zero time elapsed does not clear the streak). Each Strands agent has its
+  own guard, which keeps only the current streak (one fixed-size digest pair and
+  a count). The streak is cleared when the invocation ends, unless it paused for
+  an interrupt. Tasks that run at the same time use separate Strands agents, so
+  their counts stay separate.
+- **Delegated worker tool-limit handover (`custom_agents/worker_limit_handover.py`,
+  `custom_agents/runtime_guardrails.py`):** `RuntimeGuardrailsPlugin` reads both
+  the active per-turn limit and tool-call count directly from the turn's
+  `ToolCallLimitCallbackHandler` (so partial-result limits, Objective work
+  sessions, `run_tool_script` outer calls, skipped calls in
+  `ChangesFirstToolExecutor`, parallel batches, and live interrupt resumes all
+  share one authoritative budget counter). When a delegated worker crosses 90%
+  of its active turn budget, `RuntimeGuardrailsPlugin` appends a brief request
+  to include `Found:`, `Done:`, and `Left:` each on its own line in the same
+  assistant message as its next tool call (not alone, so Strands does not force
+  a structured turn answer immediately). `WorkerHandoverCollector` captures
+  streamed post-warning text (keeping the last labelled handover, whether on
+  separate lines or one line, and preserving it if a later tool call cancels the
+  run). Fresh and resumed ordinary turns share
+  `LLMTurnExecutor.handle_tool_call_limit_exceeded`: before publishing the
+  paused result it settles any active steering hold and unread guidance (naming
+  unread guidance in the handover so the worker never re-runs after reporting a
+  pause); if the worker wrote no structured handover,
+  `resolve_worker_limit_handover` builds a concise summary from the current
+  turn's trailing tool calls and saved `turn_work_notes` (trimming oldest
+  first), redacts secrets with the team's `SensitiveContentRules` before length
+  trimming, and attaches the handover within Protocol 1's existing
+  2,000-character `outcome.detail` (or `failure.message` when policy disallows
+  pausing), with no message contract change.
+
 As a backstop, one task may send something out and wait for it at most five
 times (`MAX_WAITS_PER_TASK` in `ua_kernel/task_wait_limit.py`): a
 delegation, an escalation, a question or a credential form. A turn that would
@@ -5675,8 +5728,12 @@ session's limit or with a required skill not yet activated
 (`event=objective_work_boundary_after_pause`). The session records the usage
 up to the pause. The work after the resume is not counted against the
 session budget: each resumed call gets the turn's per-call turn and token
-allowance again, and the step's tool-call cap is not checked after a resume;
-counting resumed work and checking its limits is a follow-up. A required
+allowance again, and the Objective work-session step's tool-call cap is not
+enforced after a resume (its limit handler runs with `cancel_callback=None`,
+unlike ordinary turns whose cumulative `agent.max_tool_calls_per_task` limit
+still cancels and pauses a resumed call via
+`LLMTurnExecutor.handle_tool_call_limit_exceeded`); counting resumed work and
+checking session limits is a follow-up. A required
 skill that is still missing stops the resumed turn before its decision is
 carried out, as it stops a fresh turn
 (`LLMTurnExecutor.yield_for_missing_work_skills`,

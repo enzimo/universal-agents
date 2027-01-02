@@ -90,6 +90,12 @@ from custom_agents.reasoning_summary_recovery import (
     is_unsupported_reasoning_summary_error,
 )
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
+from custom_agents.worker_limit_handover import (
+    TOOL_CALL_LIMIT_HANDLER_KEY,
+    WORKER_HANDOVER_COLLECTOR_KEY,
+    WorkerHandoverCollector,
+    resolve_worker_limit_handover,
+)
 from custom_agents.structured_llm_messages import (
     COMPATIBLE_MODEL_AGENT_TURN_DECISION_FORCE_PROMPT,
     COMPATIBLE_WORKER_TURN_DECISION_FORCE_PROMPT,
@@ -311,7 +317,10 @@ async def _finalize_objective_work_invocation(
         # would drop the pause. The usage up to the pause is recorded above;
         # the work after the resume is not counted against the session budget:
         # each resumed call gets this turn's per-call limits again, and the
-        # tool-call cap is not checked after a resume. The boundary applies
+        # work-session step's tool-call cap is not enforced after a resume
+        # (its handler runs with cancel_callback=None, unlike ordinary turns
+        # whose cumulative tool-call limit still cancels and pauses a resumed
+        # call). The boundary applies
         # after the resume: missing skills stop the resumed turn before its
         # decision is carried out (LLMTurnExecutor.yield_for_missing_work_skills),
         # and the saved session status refuses the next plan step
@@ -370,6 +379,7 @@ async def _finalize_objective_work_invocation(
             RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY,
             None,
         )
+        checkpoint_kwargs["invocation_state"][TOOL_CALL_LIMIT_HANDLER_KEY] = checkpoint_handler
         checkpoint_prompt = (
             "CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS\n"
             f"Session {session.session_id} reached this boundary: {reason}\n"
@@ -860,6 +870,8 @@ class _TurnState:
     # Strands request_state instead (filtered_tool_result_context).
     context_retry_budget: dict[str, Any] = field(default_factory=dict)
     tool_call_limit_handler: ToolCallLimitCallbackHandler | None = None
+    worker_handover_collector: WorkerHandoverCollector | None = None
+    turn_work_recorded: bool = False
     partial_finalization_requested: bool = False
     runtime_instruction_parts: list[str] = field(init=False)
     invocation_started: float = field(init=False)
@@ -2533,55 +2545,20 @@ class LLMTurnExecutor:
                 error=e,
                 invocation_state=self._post_invocation_state(turn),
             )
-            if turn.is_peer_answer_turn:
-                raise
-            await self.effects.record_tool_call_limit_exceeded(
-                msg_content=turn.msg_content, limit_error=e
+            return await self.handle_tool_call_limit_exceeded(
+                msg_content=turn.msg_content,
+                msg_header=turn.msg_header,
+                msg_meta=turn.msg_meta,
+                active_task_id=turn.active_task_id,
+                limit_error=e,
+                strands_agent=self.model(),
+                decision_tool_name=turn.turn_decision_tool_name,
+                partial_finalization_requested=turn.partial_finalization_requested,
+                is_peer_answer_turn=turn.is_peer_answer_turn,
+                handover_collector=turn.worker_handover_collector,
+                turn_work_already_recorded=turn.turn_work_recorded,
+                tool_stop=turn.tool_stop,
             )
-            trigger = RecoverablePauseTrigger.TOOL_CALL_BUDGET_EXCEEDED
-            task_info = (
-                await self.tasks.runtime.run(
-                    self.tasks.get_task_info, turn.active_task_id
-                )
-                if turn.active_task_id
-                else None
-            )
-            if (
-                task_info is not None
-                and (not turn.partial_finalization_requested)
-                and (
-                    self.effects.runtime_budget_policy_mode()
-                    == RuntimeBudgetPolicyMode.USER_GUIDED.value
-                )
-                and self.effects.runtime_budget_trigger_enabled(trigger)
-                and (
-                    await self.tasks.runtime.run(
-                        self.tasks.count_recoverable_pauses, task_info.task.task_id
-                    )
-                    < self.effects.max_user_guided_pauses_per_task()
-                )
-            ):
-                friendly_reason = self.effects.friendly_budget_reason(
-                    trigger=trigger, msg_content=turn.msg_content, limit_error=e
-                )
-                if (
-                    isinstance(turn.msg_content, Task)
-                    and turn.msg_content.parent_task_id
-                ):
-                    return await self.effects.send_paused_subtask_response(
-                        task_request=turn.msg_content,
-                        msg_header=turn.msg_header,
-                        msg_meta=turn.msg_meta,
-                        error_message=f"Recoverable runtime pause: {friendly_reason}.",
-                        trigger=trigger,
-                    )
-                return await self.effects.send_runtime_pause_query(
-                    task_info=task_info,
-                    trigger=trigger,
-                    friendly_reason=friendly_reason,
-                    base_tool_call_limit=e.max_tool_calls,
-                )
-            raise
         except ValidationError as e:
             await self._write_context_debug_post_turn(
                 request=turn.context_request,
@@ -2878,6 +2855,9 @@ class LLMTurnExecutor:
         self.logger.debug(
             f"[{self.settings.id}] self.strands_runtime.strands_agent ID = {id(self.model())}"
         )
+        is_delegated_worker = bool(
+            isinstance(turn.msg_content, Task) and turn.msg_content.parent_task_id
+        )
         turn.invoke_kwargs = {
             "structured_output_model": turn.turn_decision_model,
             "structured_output_prompt": self._turn_decision_structured_output_prompt(),
@@ -2893,6 +2873,7 @@ class LLMTurnExecutor:
                     "provider": self.settings.model_provider,
                     "model_id": self.settings.model_id,
                     "expected_tool_name": turn.turn_decision_tool_name,
+                    "is_delegated_worker": is_delegated_worker,
                 },
                 CONTEXT_DEBUG_DUMP_INVOCATION_KEY: {
                     "agent_id": self.settings.id,
@@ -2982,6 +2963,7 @@ class LLMTurnExecutor:
                 source="UniversalAgent.process_llm_interaction",
             )
             turn.full_prompt = turn.assembly.prompt
+        turn.worker_handover_collector = None
         if tool_call_limit is not None:
             turn.tool_call_limit_handler = ToolCallLimitCallbackHandler(
                 max_tool_calls=tool_call_limit,
@@ -2991,6 +2973,18 @@ class LLMTurnExecutor:
                 else getattr(self.model(), "cancel", None),
                 resolve_name=self.resolve_tool_name,
             )
+        turn.invoke_kwargs["invocation_state"][TOOL_CALL_LIMIT_HANDLER_KEY] = (
+            turn.tool_call_limit_handler
+        )
+        if is_delegated_worker and not turn.is_peer_answer_turn:
+            turn.worker_handover_collector = WorkerHandoverCollector(
+                tool_call_limit_handler=turn.tool_call_limit_handler
+            )
+            turn.invoke_kwargs["invocation_state"][WORKER_HANDOVER_COLLECTOR_KEY] = (
+                turn.worker_handover_collector
+            )
+            callbacks.append(turn.worker_handover_collector)
+        if turn.tool_call_limit_handler is not None:
             callbacks.append(turn.tool_call_limit_handler)
         terminal_reasoning_enabled = self._terminal_reasoning_enabled()
         model_diagnostics = self._terminal_reasoning_model_diagnostics()
@@ -3522,6 +3516,11 @@ class LLMTurnExecutor:
                         raise asyncio.CancelledError(
                             f"Task {turn.active_task_id or '-'} stopped while held for steering."
                         )
+                    if (
+                        turn.tool_call_limit_handler is not None
+                        and turn.tool_call_limit_handler.limit_error is not None
+                    ):
+                        break
                     if await self._reinvoke_for_late_guidance(turn):
                         continue
                     break
@@ -3646,6 +3645,8 @@ class LLMTurnExecutor:
                 turn.tool_call_limit_handler.cancel_callback = getattr(
                     self.model(), "cancel", None
                 )
+            if turn.worker_handover_collector is not None:
+                turn.worker_handover_collector.reset_stream_buffer()
             turn.strands_invocation_attempt += 1
             return None
         (
@@ -3953,36 +3954,55 @@ class LLMTurnExecutor:
         strands_agent: Any = None,
         answer_held: bool = False,
     ) -> None:
-        """Save what this turn did when it leaves its task open (``turn_work_notes``).
+        """Save what this turn did when it leaves its task open (``turn_work_notes``)."""
 
-        Only a task request's own turn: answering a question about another
-        task, or a protocol message, has no later turn that continues it. A
-        decision that finishes the task saves nothing, unless the outbox held
-        its answer back (``answer_held``, ``record_held_answer_work``), and
-        neither does a turn that called no tools and sent nothing (for example
-        a check-back wake that only keeps waiting).
-        """
+        saved = await self._record_turn_work_for_task(
+            msg_content=turn.msg_content,
+            active_task_id=turn.active_task_id,
+            decision=decision,
+            decision_tool_name=turn.turn_decision_tool_name,
+            ended_by=ended_by,
+            strands_agent=strands_agent,
+            answer_held=answer_held,
+        )
+        if saved:
+            turn.turn_work_recorded = True
 
-        content = turn.msg_content
-        task_id = turn.active_task_id
+    async def _record_turn_work_for_task(
+        self,
+        *,
+        msg_content: ContentType,
+        active_task_id: Optional[str],
+        decision: Any,
+        decision_tool_name: str,
+        ended_by: Optional[str] = None,
+        strands_agent: Any = None,
+        answer_held: bool = False,
+    ) -> bool:
+        """Save a task request's turn work notes when its turn ends with the task open."""
+
         if not (
-            task_id
-            and isinstance(content, Task)
-            and content.task_type == MessageMetaType.REQUEST
+            active_task_id
+            and isinstance(msg_content, Task)
+            and msg_content.task_type == MessageMetaType.REQUEST
         ):
-            return
+            return False
         if decision is not None and not answer_held and not leaves_task_open(decision):
-            return
+            return False
         started_wait = decision is not None and decision_starts_wait(decision)
         model = self.model() if strands_agent is None else strands_agent
+        redaction_rules = getattr(
+            getattr(self.effects, "telemetry_capture_settings", None), "rules", None
+        )
         tool_calls = tool_calls_from_messages(
             list(getattr(model, "messages", None) or []),
-            exclude_tool_names=(turn.turn_decision_tool_name,),
+            exclude_tool_names=(decision_tool_name,) if decision_tool_name else (),
             resolve_name=self.resolve_tool_name,
+            rules=redaction_rules,
         )
-        sent = sent_items(decision) if decision is not None else []
+        sent = sent_items(decision, rules=redaction_rules) if decision is not None else []
         if not tool_calls and not sent:
-            return
+            return False
         details = note_details(
             tool_calls=tool_calls,
             sent=sent,
@@ -3993,7 +4013,7 @@ class LLMTurnExecutor:
             entry = await self.tasks.runtime.run(
                 partial(
                     self.tasks.record_turn_work,
-                    task_id,
+                    active_task_id,
                     details,
                     agent_name=self.settings.name,
                     agent_id=self.settings.id,
@@ -4004,27 +4024,144 @@ class LLMTurnExecutor:
                 "Could not save what a turn did before its task waited; its next turn may repeat work. "
                 "event=turn_work_note_failed agent_id=%s task_id=%s",
                 self.settings.id,
-                task_id,
+                active_task_id,
             )
-            return
+            return False
         if entry is None:
             self.logger.warning(
                 "Could not save what a turn did before its task waited; its next turn may repeat work. "
                 "event=turn_work_note_failed agent_id=%s task_id=%s reason=not_saved",
                 self.settings.id,
-                task_id,
+                active_task_id,
             )
-            return
+            return False
         self.logger.info(
             "Saved what a turn did before its task waited. event=turn_work_note_saved "
             "agent_id=%s task_id=%s ended_by=%s started_wait=%s tool_calls=%s sent=%s",
             self.settings.id,
-            task_id,
+            active_task_id,
             details["ended_by"],
             started_wait,
             len(tool_calls),
             len(sent),
         )
+        return True
+
+    async def handle_tool_call_limit_exceeded(
+        self,
+        *,
+        msg_content: ContentType,
+        msg_header: MessageHeader,
+        msg_meta: MessageMeta,
+        active_task_id: Optional[str],
+        limit_error: ToolCallLimitExceeded,
+        strands_agent: Any = None,
+        decision_tool_name: str = "",
+        partial_finalization_requested: bool = False,
+        is_peer_answer_turn: bool = False,
+        handover_collector: Optional[WorkerHandoverCollector] = None,
+        turn_work_already_recorded: bool = False,
+        tool_stop: Optional[ToolStopHandle] = None,
+    ) -> ContentType:
+        """Shared pause-and-handover handler for fresh and resumed turns hitting the tool-call limit."""
+
+        if is_peer_answer_turn:
+            raise limit_error
+        if active_task_id:
+            hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
+                active_task_id,
+                poll_stop=tool_stop.is_requested if tool_stop is not None else None,
+            )
+            if hold_outcome == "stopped" or (tool_stop is not None and tool_stop.is_requested()):
+                self.effects.raise_if_stop_requested(active_task_id)
+                raise asyncio.CancelledError(
+                    f"Task {active_task_id} stopped before handling tool-call limit."
+                )
+        model = self.model() if strands_agent is None else strands_agent
+        if not turn_work_already_recorded:
+            await self._record_turn_work_for_task(
+                msg_content=msg_content,
+                active_task_id=active_task_id,
+                decision=None,
+                decision_tool_name=decision_tool_name,
+                ended_by=ENDED_BY_TOOL_LIMIT,
+                strands_agent=model,
+            )
+        await self.effects.record_tool_call_limit_exceeded(
+            msg_content=msg_content, limit_error=limit_error
+        )
+        trigger = RecoverablePauseTrigger.TOOL_CALL_BUDGET_EXCEEDED
+        task_info = (
+            await self.tasks.runtime.run(self.tasks.get_task_info, active_task_id)
+            if active_task_id
+            else None
+        )
+        delegated_task: Optional[Task] = (
+            msg_content
+            if isinstance(msg_content, Task) and msg_content.parent_task_id
+            else None
+        )
+        handover: Optional[str] = None
+        if delegated_task is not None:
+            # Settle any unread guidance BEFORE publishing a paused result or failing
+            # so apply_task_processing_result never requeues an already-reported task (F1),
+            # while naming the unread guidance in the handover so nothing is lost.
+            unread_guidance = (
+                await self.effects.consume_pending_proactive_guidance_message(active_task_id)
+                if active_task_id
+                else ""
+            )
+            redaction_rules = getattr(
+                getattr(self.effects, "telemetry_capture_settings", None), "rules", None
+            )
+            handover = resolve_worker_limit_handover(
+                collector=handover_collector,
+                task=task_info.task if task_info is not None else delegated_task,
+                messages=list(getattr(model, "messages", None) or []),
+                limit_error=limit_error,
+                exclude_tool_names=(decision_tool_name,) if decision_tool_name else (),
+                resolve_name=self.resolve_tool_name,
+                rules=redaction_rules,
+                unread_guidance=unread_guidance,
+            )
+        if (
+            task_info is not None
+            and (not partial_finalization_requested)
+            and (
+                self.effects.runtime_budget_policy_mode()
+                == RuntimeBudgetPolicyMode.USER_GUIDED.value
+            )
+            and self.effects.runtime_budget_trigger_enabled(trigger)
+            and (
+                await self.tasks.runtime.run(
+                    self.tasks.count_recoverable_pauses, task_info.task.task_id
+                )
+                < self.effects.max_user_guided_pauses_per_task()
+            )
+        ):
+            friendly_reason = self.effects.friendly_budget_reason(
+                trigger=trigger, msg_content=msg_content, limit_error=limit_error
+            )
+            if delegated_task is not None:
+                return await self.effects.send_paused_subtask_response(
+                    task_request=delegated_task,
+                    msg_header=msg_header,
+                    msg_meta=msg_meta,
+                    error_message=f"Recoverable runtime pause: {friendly_reason}.",
+                    trigger=trigger,
+                    handover=handover,
+                )
+            return await self.effects.send_runtime_pause_query(
+                task_info=task_info,
+                trigger=trigger,
+                friendly_reason=friendly_reason,
+                base_tool_call_limit=limit_error.max_tool_calls,
+            )
+        if delegated_task is not None and handover:
+            # Carry the bounded, redacted handover into the existing failure text when
+            # policy disallows pausing (hard_stop, disabled trigger, or pause limit used up).
+            setattr(limit_error, "worker_handover", handover)
+        raise limit_error
 
     async def _complete_turn(self, turn: _TurnState) -> ContentType:
         if turn.work_session is not None:

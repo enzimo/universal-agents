@@ -21,7 +21,9 @@ from custom_agents.context_cache_diagnostics import register_prompt_cache_middle
 from custom_agents.context_debug_dump import register_context_debug_model_observer
 from custom_agents.person_model_runtime import PersonModelHook
 from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrierPlugin
+from custom_agents.repeated_call_guard import RepeatedCallGuardPlugin
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
+from runtime_settings.repeated_call_guard_contract import DEFAULT_REPEATED_CALL_GUARD
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_steering_runtime import RuntimeSteeringPlugin
@@ -53,6 +55,11 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     guardrails = RuntimeGuardrailsPlugin(
         structured_output_failure_threshold=agent.structured_output_failure_threshold,
         max_tool_calls=agent.max_tool_calls_per_task,
+        logger_=agent.logger,
+    )
+    repeated_call_guard = RepeatedCallGuardPlugin(
+        agent=agent,
+        mode=getattr(agent, "repeated_call_guard", DEFAULT_REPEATED_CALL_GUARD),
         logger_=agent.logger,
     )
     from custom_agents.access_runtime import AccessDecisionHook
@@ -142,6 +149,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         tool_result_offloader,
         TurnProvenanceHook(agent),
         guardrails,
+        repeated_call_guard,
         ReconnectControlBarrierPlugin(agent),
         WorkerSteeringHoldPlugin(agent),
         RuntimeSteeringPlugin(agent),
