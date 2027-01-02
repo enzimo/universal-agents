@@ -224,6 +224,58 @@ def test_well_known_providers_send_their_key_only_to_their_fixed_address(monkeyp
                for model in (openai_model, xai_model, anthropic_model, gemini_model))
 
 
+def test_native_gemini_omits_reasoning_effort_so_genai_config_validates(caplog) -> None:
+    """Native Gemini builds a valid GenerateContentConfig when reasoning_effort is set."""
+    with caplog.at_level("WARNING", logger="custom_agents.strands_model_factory"):
+        gemini_model = build_strands_model(
+            StrandsModelFactoryConfig(
+                provider="gemini",
+                model_id="gemini-2.5-flash",
+                reasoning_effort="medium",
+                max_output_tokens=2048,
+                temperature=0.2,
+                model_keys=env_model_keys("gemini-key", env_var="GEMINI_API_KEY"),
+            )
+        )
+
+    params = gemini_model.get_config().get("params") or {}
+    assert "reasoning_effort" not in params
+    assert params["max_output_tokens"] == 2048
+    assert params["temperature"] == 0.2
+    config = gemini_model._format_request_config(
+        tool_specs=None,
+        system_prompt="You are a test agent.",
+        params=params,
+    )
+    assert config.max_output_tokens == 2048
+    assert "event=model_parameter_omitted" in caplog.text
+    assert "parameter=reasoning_effort" in caplog.text
+
+
+def test_native_gemini_disable_reasoning_sets_thinking_budget_without_reasoning_effort() -> None:
+    """Disabling reasoning on Gemini 2.5 Flash sends thinking_config without reasoning_effort."""
+    gemini_model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="gemini",
+            model_id="gemini-2.5-flash",
+            reasoning_effort="medium",
+            disable_reasoning=True,
+            model_keys=env_model_keys("gemini-key", env_var="GEMINI_API_KEY"),
+        )
+    )
+
+    params = gemini_model.get_config().get("params") or {}
+    assert "reasoning_effort" not in params
+    assert params["thinking_config"] == {"thinking_budget": 0}
+    config = gemini_model._format_request_config(
+        tool_specs=None,
+        system_prompt="You are a test agent.",
+        params=params,
+    )
+    assert config.thinking_config is not None
+    assert config.thinking_config.thinking_budget == 0
+
+
 # Native Anthropic output-token limits & signed-context key binding (#127) ---------------------
 
 
