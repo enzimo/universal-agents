@@ -9,7 +9,8 @@ Every ``gog`` command line (typed Google actions and ``gog.exec``) and every
    broker's own credentials and configuration, local programs and servers,
    local repositories);
 3. for ``gh``, lets file-reading flags read only standard input and refuses
-   ``@file`` field values;
+   ``@file`` field values, and refuses ``--jq`` filters that read gh's
+   environment (``env``, ``$ENV``), which holds the person's token;
 4. for ``gog``, copies local files named by the command through a private
    temporary folder, limited to the requesting person's folders
    (``secure_tool_broker.task_files``);
@@ -28,6 +29,8 @@ list before this runs.
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -54,10 +57,25 @@ GOG_READONLY_FLAG = "--readonly"
 _GOG_OUTPUT_FLAGS = frozenset({"--out", "--output", "-o"})
 _GOG_OUTPUT_DIRECTORY_FLAGS = frozenset({"--out-dir", "--output-dir"})
 
+# gh's output filter flags (every command with --json, and 'gh api'). gh runs
+# the filter with access to its own environment: jq's ``env`` function and
+# ``$ENV`` variable return every variable of the gh process.
+_GH_FILTER_FLAGS = frozenset({"--jq", "-q"})
+# The word ``env`` anywhere except as a field of the input (``.env``, ``.a.env``),
+# and the ``$ENV`` variable. Matched on the filter's text, strings included,
+# because jq runs code inside strings (``"\(env)"``). jq has no way to build a
+# function name from data, so a filter without these words cannot read the
+# environment. A field named ``env`` is read as ``.env``.
+_JQ_ENV_FUNCTION = re.compile(r"(?<![A-Za-z0-9_$.])env(?![A-Za-z0-9_])|\.\.env(?![A-Za-z0-9_])")
+_JQ_ENV_VARIABLE = re.compile(r"\$\s*ENV(?![A-Za-z0-9_])")
+
+logger = logging.getLogger(__name__)
+
 REASON_COMMAND_LINE_REJECTED = "cli_command_line_rejected"
 REASON_COMMAND_BLOCKED = "cli_command_blocked"
 REASON_FLAG_BLOCKED = "cli_flag_blocked"
 REASON_LOCAL_FILE_REJECTED = "cli_local_file_rejected"
+REASON_FILTER_READS_ENVIRONMENT = "cli_filter_reads_environment"
 
 
 class CommandRefused(ValueError):
@@ -146,6 +164,44 @@ def _check_gh_files(rules: CommandFileRules, argv: Sequence[str], dotted: str) -
                 f"gh {dotted.replace('.', ' ')}: {name} values starting with '@' read a file on "
                 "the broker host; pass the content itself.",
                 reason_code=REASON_LOCAL_FILE_REJECTED,
+            )
+
+
+def jq_filter_reads_environment(expression: str) -> bool:
+    """Whether a jq filter names jq's environment (``env`` or ``$ENV``)."""
+
+    return bool(_JQ_ENV_FUNCTION.search(expression) or _JQ_ENV_VARIABLE.search(expression))
+
+
+def _refuse_environment_filters(argv: Sequence[str], dotted: str) -> None:
+    """Refuse a gh ``--jq`` filter that reads gh's environment.
+
+    Every value a filter flag could take is checked: the attached value, or
+    the argument after the flag. A flag at the end of the list has no value.
+    """
+
+    for index, token in enumerate(argv):
+        name, attached = split_flag(token)
+        if name not in _GH_FILTER_FLAGS:
+            continue
+        if attached is not None:
+            expression = attached
+        elif index + 1 < len(argv):
+            expression = argv[index + 1]
+        else:
+            continue
+        if jq_filter_reads_environment(expression):
+            logger.warning(
+                "Refused a gh output filter that reads gh's environment. "
+                "event=broker_cli_filter_reads_environment cli=gh command=%s flag=%s",
+                dotted or "-",
+                name,
+            )
+            raise CommandRefused(
+                f"gh {dotted.replace('.', ' ')}: the {name} filter uses 'env' or '$ENV', which read the "
+                "broker's environment; that is not available. To read a field named env, write it as '.env'.",
+                reason_code=REASON_FILTER_READS_ENVIRONMENT,
+                next_step="Remove 'env' and '$ENV' from the filter and run the command again.",
             )
 
 
@@ -250,6 +306,7 @@ def check_command_line(
     stage: TaskFileStage | None = None
     if cli == "gh":
         _check_gh_files(rules, parsed.argv, dotted)
+        _refuse_environment_filters(parsed.argv, dotted)
         if api_call is not None and api_call.method not in GH_API_INTERIM_METHODS:
             raise CommandRefused(
                 "gh api allows only GET or POST through the broker for now.",
@@ -324,8 +381,10 @@ __all__ = [
     "GH_API_INTERIM_METHODS",
     "REASON_COMMAND_BLOCKED",
     "REASON_COMMAND_LINE_REJECTED",
+    "REASON_FILTER_READS_ENVIRONMENT",
     "REASON_FLAG_BLOCKED",
     "REASON_LOCAL_FILE_REJECTED",
     "check_command_line",
     "check_installed_command_line",
+    "jq_filter_reads_environment",
 ]

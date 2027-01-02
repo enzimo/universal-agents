@@ -20,6 +20,8 @@ from secure_tool_broker.credential_sources.base import (
     CredentialSecretRequest,
     GITHUB_AUTH_AUTOMATION,
     SecretFieldMetadata,
+    refuse_option_like_ref,
+    refuse_option_like_search,
 )
 from secure_tool_broker.sealbox_cli import (
     auth_required_result,
@@ -253,6 +255,9 @@ class SealboxCredentialSource:
         return [item for item in parsed if isinstance(item, Mapping)]
 
     def search(self, request: CredentialSearchRequest) -> ToolResult:
+        refused = refuse_option_like_search("sealbox", request)
+        if refused is not None:
+            return refused
         listed = self._list_credentials(request)
         if isinstance(listed, ToolResult):
             if listed.content.get("error_code") == SEALBOX_TENANT_NOT_PROVISIONED:
@@ -294,6 +299,9 @@ class SealboxCredentialSource:
         )
 
     def get_metadata(self, ref: CredentialRef) -> ToolResult:
+        refused = refuse_option_like_ref("sealbox", ref)
+        if refused is not None:
+            return refused
         key = _item_reference(ref)
         if not key:
             return ToolResult(status="error", error="Sealbox item_id or item_name is required.")
@@ -342,6 +350,9 @@ class SealboxCredentialSource:
         )
 
     def get_secret(self, request: CredentialSecretRequest) -> str | ToolResult:
+        refused = refuse_option_like_ref("sealbox", request.ref)
+        if refused is not None:
+            return refused
         key = _item_reference(request.ref)
         if not key:
             return ToolResult(status="error", error="Sealbox item_id or item_name is required.")

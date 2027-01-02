@@ -24,6 +24,8 @@ from secure_tool_broker.credential_sources.base import (
     CredentialSecretRequest,
     GITHUB_AUTH_AUTOMATION,
     SecretFieldMetadata,
+    refuse_option_like_ref,
+    refuse_option_like_search,
 )
 from ua_kernel.redaction import parse_and_redact_stdout, redact_text
 from secure_tools.providers import ToolResult
@@ -341,6 +343,9 @@ class BitwardenCredentialSource:
         return result
 
     def search(self, request: CredentialSearchRequest) -> ToolResult:
+        refused = refuse_option_like_search("bitwarden", request)
+        if refused is not None:
+            return refused
         executable_path = shutil.which("bw")
         if not executable_path:
             return ToolResult(status="error", error="Required CLI is not installed or not on PATH: bw")
@@ -414,6 +419,9 @@ class BitwardenCredentialSource:
             return ToolResult(status="error", error=str(exc))
 
     def _get_item_json(self, ref: CredentialRef) -> Mapping[str, Any] | ToolResult:
+        refused = refuse_option_like_ref("bitwarden", ref)
+        if refused is not None:
+            return refused
         reference = _item_reference(ref)
         if not reference:
             return ToolResult(status="error", error="Bitwarden item_id or item_name is required.")

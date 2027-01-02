@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,11 +29,15 @@ from secure_tool_broker.task_files import FolderDecider, TaskFileRejected
 from secure_tool_broker.bitwarden_cli import ensure_bitwarden_server_configured_from_env, login_and_unlock_bitwarden_with_api_key
 from secure_tool_broker.credential_catalog import execute_credential_catalog_action, execute_secure_requests_action
 from secure_tool_broker.credential_state import (
+    BITWARDEN_SERVER_URL_ALIAS_ENV,
+    BITWARDEN_SERVER_URL_ENV,
     USERS_DIRNAME,
     active_credential_owner_id,
     broker_credential_file,
     credential_owner_environment,
     credential_owner_context,
+    github_cli_environment,
+    github_token_variables,
     write_private_broker_file,
 )
 from secure_tool_broker.credential_state_store import (
@@ -739,21 +744,41 @@ def get_auth_status(provider: str, *, team_id: str | None = None) -> AuthStatus:
     )
 
 
-def _prepare_github_env_from_state(env: dict[str, str]) -> ToolResult | None:
+def _prepare_github_env_from_state(env: dict[str, str], *, state_env: Mapping[str, str] | None = None) -> ToolResult | None:
     """Give gh the person's stored token; ``credential_owner_environment`` removed any other.
 
     Without a stored token gh uses the sign-in in the person's own
     ``GH_CONFIG_DIR`` (file-backed state), which is equally the person's.
+    ``state_env`` is the environment the credential store is read with, when
+    ``env`` is gh's narrowed one. The token is set only in the variables gh
+    uses for the hosts it belongs to (``github_token_variables``): gh sends
+    ``GH_ENTERPRISE_TOKEN`` to whichever other host a command names.
     """
 
-    stored = read_credential_state("github.token", env=env)
+    stored = read_credential_state("github.token", env=state_env if state_env is not None else env)
     if isinstance(stored, ToolResult):
         return stored
     if not stored:
         return None
-    env["GH_TOKEN"] = str(stored).strip()
-    env["GH_ENTERPRISE_TOKEN"] = str(stored).strip()
+    for name in github_token_variables(env):
+        env[name] = str(stored).strip()
     return None
+
+
+def _github_cli_run_environment() -> dict[str, str] | ToolResult:
+    """The whole environment of one agent-requested gh run for the active person.
+
+    gh's ``--jq`` filters can read gh's environment (``env``, ``$ENV``) and
+    agents write those filters, so the run gets an allowlist
+    (``credential_state.github_cli_environment``), never the person's
+    password-manager sessions or the broker's own settings.
+    """
+
+    owner_env = credential_owner_environment()
+    env = github_cli_environment(owner_env)
+    env["GH_PROMPT_DISABLED"] = "1"
+    refused = _prepare_github_env_from_state(env, state_env=owner_env)
+    return refused if refused is not None else env
 
 
 def _github_auth_status_with_token(executable_path: str, token: str, *, hostname: str | None = None) -> ToolResult:
@@ -914,11 +939,18 @@ def save_bitwarden_restart_unlock_request(
                 "Paste them into the form or configure BW_CLIENTID and BW_CLIENTSECRET in the broker environment."
             ),
         )
-    effective_server_url = str(server_url or os.getenv("BITWARDEN_SERVER_URL") or os.getenv("BW_SERVER_URL") or "").strip()
+    # The owner's own server (or the operator's default for them), never another person's.
+    effective_server_url = str(
+        server_url
+        or owner_env.get(BITWARDEN_SERVER_URL_ENV)
+        or owner_env.get(BITWARDEN_SERVER_URL_ALIAS_ENV)
+        or ""
+    ).strip()
+    expires_at_epoch = now + BITWARDEN_PENDING_RESTART_UNLOCK_TTL_SECONDS
     payload = {
         "version": 1,
         "created_at_epoch": now,
-        "expires_at_epoch": now + BITWARDEN_PENDING_RESTART_UNLOCK_TTL_SECONDS,
+        "expires_at_epoch": expires_at_epoch,
         "server_url": effective_server_url,
         "client_id": client_id_value,
         "client_secret": client_secret_value,
@@ -926,6 +958,7 @@ def save_bitwarden_restart_unlock_request(
         "owner_canonical_user_id": owner_id,
     }
     write_private_broker_file(pending_path, json.dumps(payload, indent=2, sort_keys=True))
+    _schedule_restart_unlock_removal(pending_path, expires_at_epoch=expires_at_epoch)
     return ToolResult(
         status="success",
         content={
@@ -942,6 +975,60 @@ def save_bitwarden_restart_unlock_request(
             "master_password_present": True,
         },
     )
+
+
+def remove_expired_restart_unlock_request(pending_path: Path, *, now_epoch: int | None = None) -> bool:
+    """Delete a saved restart-unlock request once its time is up; True when it was deleted.
+
+    The file holds the vault's master password and API key in plain text for
+    the 15 minutes the page promises. A broker that is not restarted in that
+    time never reaches ``process_pending_bitwarden_restart_unlock``, so the
+    file is removed here when it expires. A newer request for the same person
+    (a later expiry in the file) is left alone, and so is a file that cannot
+    be read as a request: startup reports and deletes that one.
+    """
+
+    try:
+        payload = json.loads(pending_path.read_text(encoding="utf-8"))
+        expires_at = int(payload.get("expires_at_epoch") or 0) if isinstance(payload, dict) else 0
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, TypeError) as exc:
+        logger.warning(
+            "A saved Bitwarden restart-unlock request could not be read at its expiry; it is left for startup "
+            "to report. event=bitwarden_pending_restart_unlock_unreadable error_type=%s",
+            type(exc).__name__,
+        )
+        return False
+    now = int(time.time()) if now_epoch is None else now_epoch
+    if not expires_at or now <= expires_at:
+        return False
+    try:
+        pending_path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        logger.error(
+            "An expired Bitwarden restart-unlock request could not be deleted; it still holds the master password. "
+            "event=bitwarden_pending_restart_unlock_delete_failed error_type=%s",
+            type(exc).__name__,
+        )
+        return False
+    logger.info(
+        "Deleted a Bitwarden restart-unlock request that expired before the broker restarted. "
+        "event=bitwarden_pending_restart_unlock_expired_deleted"
+    )
+    return True
+
+
+def _schedule_restart_unlock_removal(pending_path: Path, *, expires_at_epoch: int) -> None:
+    """Remove the saved request just after it expires, while this broker keeps running."""
+
+    delay = max(0.0, float(expires_at_epoch - int(time.time()))) + 1.0
+    timer = threading.Timer(delay, remove_expired_restart_unlock_request, args=(pending_path,))
+    timer.daemon = True
+    timer.name = "bitwarden-restart-unlock-expiry"
+    timer.start()
 
 
 def _bitwarden_status_with_session(session: str) -> ToolResult:
@@ -1555,13 +1642,12 @@ def _execute_cli_action(action: ValidatedAction, context: ToolContext, *, access
             # Only the person's own Google sign-in, in a fresh private gog home.
             with signed_in_google(command[0], person_id=context.canonical_user_id, team_id=context.team_id) as env:
                 return run.execute(env)
-        env = credential_owner_environment()
         if action.provider == "github":
-            env["GH_PROMPT_DISABLED"] = "1"
-            github_state_result = _prepare_github_env_from_state(env)
-            if github_state_result is not None:
-                return github_state_result
-        return run.execute(env)
+            github_env = _github_cli_run_environment()
+            if isinstance(github_env, ToolResult):
+                return github_env
+            return run.execute(github_env)
+        return run.execute(credential_owner_environment())
     except GoogleNotReady as exc:
         return exc.result
     finally:

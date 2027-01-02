@@ -1,12 +1,77 @@
-"""Provider-neutral credential source contracts for secure broker automations."""
+"""Provider-neutral credential source contracts for secure broker automations.
+
+Every adapter runs a password-manager CLI with values an agent supplied (an
+item id, a folder, a search text). A value that starts with ``-`` would be read
+by the CLI as one of its own options: for example ``-address=https://example``
+makes the Vault CLI send the person's Vault token to that server. Adapters
+therefore refuse such values before running anything
+(``refuse_option_like``); no item, folder or field name needs a leading dash.
+An adapter that reshapes a value first (the Vault adapter drops surrounding
+slashes) checks the argument it built as well, since ``/-address=...`` only
+starts with a dash afterwards.
+"""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from secure_tool_broker.auth_models import AuthStatus
 from secure_tools.providers import ToolResult
+
+
+LOGGER = logging.getLogger(__name__)
+
+CREDENTIAL_ARGUMENT_REJECTED = "credential_argument_rejected"
+
+
+def refuse_option_like(provider: str, **values: object) -> ToolResult | None:
+    """A refusal when any named value would be read as a command-line option, else None.
+
+    The refusal names the parameter, never its value.
+    """
+
+    for name, value in values.items():
+        if not str(value or "").strip().startswith("-"):
+            continue
+        LOGGER.warning(
+            "Refused a credential source value that starts with '-': the CLI would read it as an option. "
+            "event=credential_source_option_like_refused provider=%s parameter=%s",
+            provider,
+            name,
+        )
+        return ToolResult(
+            status="error",
+            error=(
+                f"The {name} value cannot start with '-': the {provider} command would read it as one of its "
+                "own options. Give the item, folder or field by its name or id."
+            ),
+            content={"error_code": CREDENTIAL_ARGUMENT_REJECTED, "provider": provider, "parameter": name},
+        )
+    return None
+
+
+def refuse_option_like_ref(provider: str, ref: "CredentialRef", **extra: object) -> ToolResult | None:
+    """``refuse_option_like`` for the parts of an item reference an adapter passes to its CLI."""
+
+    return refuse_option_like(
+        provider, item_id=ref.item_id, item_name=ref.item_name, vault=ref.vault, folder=ref.folder, **extra
+    )
+
+
+def refuse_option_like_search(provider: str, request: "CredentialSearchRequest") -> ToolResult | None:
+    """``refuse_option_like`` for the parts of a search an adapter passes to its CLI."""
+
+    return refuse_option_like(
+        provider,
+        query=request.query,
+        vault=request.vault,
+        folder=request.folder,
+        key=request.key,
+        name=request.name,
+        username=request.username,
+    )
 
 
 @dataclass(frozen=True)

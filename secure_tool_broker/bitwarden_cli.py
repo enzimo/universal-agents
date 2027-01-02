@@ -1,8 +1,22 @@
-"""Broker-side Bitwarden CLI configuration helpers."""
+"""Broker-side Bitwarden CLI configuration helpers.
+
+Each person's ``bw`` keeps its own state folder (``BITWARDENCLI_APPDATA_DIR``,
+``credential_state.credential_owner_environment``), and the server address is
+part of that state. The operator's address
+(``security_layer.bitwarden_server_url``) is therefore applied to each state
+folder the first time it is used (``ensure_bitwarden_server_configured_from_env``),
+not once for the whole broker: a person whose folder was never configured
+would sign in to Bitwarden's public service and send their API key there. A
+person's own address (``/auth bitwarden server <url>``,
+``set_bitwarden_server_url``) is kept in their folder and applies to them
+alone; it never changes the broker's own environment, which other people's
+work reads.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pty
 import re
@@ -14,16 +28,30 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
-from secure_tool_broker.credential_state import credential_owner_environment
+from secure_tool_broker.credential_state import (
+    BITWARDEN_SERVER_URL_ALIAS_ENV,
+    BITWARDEN_SERVER_URL_ENV,
+    BITWARDEN_SERVER_URL_FILENAME,
+    active_credential_owner_id,
+    broker_credential_file,
+    credential_owner_environment,
+    write_private_broker_file,
+)
 from ua_kernel.fd_wait import wait_readable
 from ua_kernel.redaction import parse_and_redact_stdout, redact_text
 from secure_tools.providers import ToolResult
 
 
-BITWARDEN_SERVER_URL_ENV_VARS = ("BITWARDEN_SERVER_URL", "BW_SERVER_URL")
+BITWARDEN_SERVER_URL_ENV_VARS = (BITWARDEN_SERVER_URL_ENV, BITWARDEN_SERVER_URL_ALIAS_ENV)
+
+LOGGER = logging.getLogger(__name__)
 
 _CONFIG_LOCK = threading.Lock()
-_LAST_CONFIGURED_SERVER_URL: str | None = None
+# The server address last applied to each bw state folder, by folder
+# (``""`` is the broker's own state, used when no person is active).
+_CONFIGURED_SERVER_URLS: dict[str, str] = {}
+_STATE_FOLDER_ENV = "BITWARDENCLI_APPDATA_DIR"
+_SERVER_MISMATCH_LOGGED_IN = "bitwarden_server_mismatch_logged_in"
 BW_SESSION_ASSIGNMENT_RE = re.compile(
     r"""(?x)
     (?:export\s+BW_SESSION|\$env:BW_SESSION|env:BW_SESSION)\s*=\s*
@@ -574,6 +602,18 @@ def login_and_unlock_bitwarden_with_api_key(
         command_env["BITWARDEN_SERVER_URL"] = normalized_url
         auth_diagnostics["configured_server_url_present"] = True
         auth_diagnostics["configured_server_url"] = normalized_url
+    elif active_credential_owner_id():
+        # No address on the form: this person's bw state must still point at the
+        # configured server before it signs in, or it signs in to Bitwarden's
+        # public service and sends the API key there. (The broker's own state,
+        # with no person, is configured at startup.)
+        default_refused = ensure_bitwarden_server_configured_from_env(command_env)
+        if default_refused is not None:
+            content = dict(default_refused.content or {})
+            content["bw_auth_diagnostics"] = auth_diagnostics
+            return BitwardenSessionResult(
+                ToolResult(status=default_refused.status, content=content, error=default_refused.error)
+            )
 
     status_command = [executable, "status"]
     status_completed = _run_bw(status_command, env=command_env, timeout_seconds=15)
@@ -756,33 +796,66 @@ def login_and_unlock_bitwarden_with_api_key(
 
 
 def ensure_bitwarden_server_configured_from_env(env: Mapping[str, str] | None = None) -> ToolResult | None:
-    global _LAST_CONFIGURED_SERVER_URL
+    """Apply the configured server address to the active owner's bw state folder, once per folder.
+
+    The address is the owner's own when they set one, else the operator's
+    (``credential_owner_environment``). An owner who is already signed in to
+    another server keeps it: they chose that server on the sign-in form, and
+    changing it would sign them out. The broker's own state (no owner) still
+    reports that mismatch, as before.
+    """
 
     try:
-        server_url = bitwarden_server_url_from_env(env)
+        owner_env = credential_owner_environment(env=env)
+        server_url = bitwarden_server_url_from_env(owner_env)
     except ValueError as exc:
         return ToolResult(status="error", error=str(exc))
     if not server_url:
         return None
+    state_folder = str(owner_env.get(_STATE_FOLDER_ENV) or "")
 
     with _CONFIG_LOCK:
-        if _LAST_CONFIGURED_SERVER_URL == server_url:
+        if _CONFIGURED_SERVER_URLS.get(state_folder) == server_url:
             return None
-        result = configure_bitwarden_server_url(server_url, env=env)
+        result = configure_bitwarden_server_url(server_url, env=owner_env)
         if result.status == "success":
-            _LAST_CONFIGURED_SERVER_URL = server_url
-        return result if result.status != "success" else None
+            _CONFIGURED_SERVER_URLS[state_folder] = server_url
+            return None
+        if active_credential_owner_id() and (result.content or {}).get("error_code") == _SERVER_MISMATCH_LOGGED_IN:
+            LOGGER.info(
+                "A person is signed in to a Bitwarden server other than the configured one; their server is kept. "
+                "event=bitwarden_server_kept_for_signed_in_person"
+            )
+            _CONFIGURED_SERVER_URLS[state_folder] = server_url
+            return None
+        return result
 
 
 def set_bitwarden_server_url(server_url: str, *, env: dict[str, str] | None = None) -> ToolResult:
-    global _LAST_CONFIGURED_SERVER_URL
+    """Set the Bitwarden server address: the active person's own, or the broker's when no person is active.
+
+    A person's address is stored in their credentials folder and applied to
+    their bw state only. It never reaches ``os.environ``: other people's work
+    reads the broker's environment, and one person's server there would
+    become the address other people's sign-ins default to.
+    """
 
     env_mapping = env if env is not None else os.environ
     result = configure_bitwarden_server_url(server_url, env=env_mapping)
     if result.status != "success":
         return result
     normalized_url = str((result.content or {}).get("server_url") or "").strip()
-    if normalized_url:
-        env_mapping["BITWARDEN_SERVER_URL"] = normalized_url
-        _LAST_CONFIGURED_SERVER_URL = normalized_url
+    if not normalized_url:
+        return result
+    if active_credential_owner_id():
+        owner_env = credential_owner_environment(env=env_mapping)
+        server_file = broker_credential_file("bitwarden", BITWARDEN_SERVER_URL_FILENAME)
+        if server_file is not None:
+            write_private_broker_file(server_file, normalized_url)
+        with _CONFIG_LOCK:
+            _CONFIGURED_SERVER_URLS[str(owner_env.get(_STATE_FOLDER_ENV) or "")] = normalized_url
+        return result
+    env_mapping[BITWARDEN_SERVER_URL_ENV] = normalized_url
+    with _CONFIG_LOCK:
+        _CONFIGURED_SERVER_URLS[str(env_mapping.get(_STATE_FOLDER_ENV) or "")] = normalized_url
     return result

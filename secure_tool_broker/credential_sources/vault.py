@@ -17,6 +17,9 @@ from secure_tool_broker.credential_sources.base import (
     CredentialSecretRequest,
     GITHUB_AUTH_AUTOMATION,
     SecretFieldMetadata,
+    refuse_option_like,
+    refuse_option_like_ref,
+    refuse_option_like_search,
 )
 from ua_kernel.redaction import redact_text
 from secure_tools.providers import ToolResult
@@ -225,11 +228,18 @@ class VaultCredentialSource:
         )
 
     def search(self, request: CredentialSearchRequest) -> ToolResult:
+        refused = refuse_option_like_search("vault", request)
+        if refused is not None:
+            return refused
         executable_path = shutil.which("vault")
         if not executable_path:
             return ToolResult(status="error", error="Required CLI is not installed or not on PATH: vault")
         mount = request.vault or _default_mount()
         folder = _normalize_folder(request.folder)
+        # Checked again as built: dropping the slashes can leave a leading dash.
+        refused = refuse_option_like("vault", folder=folder)
+        if refused is not None:
+            return refused
         command = [executable_path, "kv", "list", "-format", "json", f"-mount={mount}"]
         if folder:
             command.append(folder)
@@ -295,6 +305,9 @@ class VaultCredentialSource:
         )
 
     def get_secret(self, request: CredentialSecretRequest) -> str | ToolResult:
+        refused = refuse_option_like_ref("vault", request.ref, field_ref=request.field_ref)
+        if refused is not None:
+            return refused
         executable_path = shutil.which("vault")
         if not executable_path:
             return ToolResult(status="error", error="Required CLI is not installed or not on PATH: vault")
@@ -302,6 +315,9 @@ class VaultCredentialSource:
         path = _entry_path(request.ref)
         if not path:
             return ToolResult(status="error", error="Vault item_id or item_name is required.")
+        refused = refuse_option_like("vault", item_id=path)
+        if refused is not None:
+            return refused
         field_ref = _string(request.field_ref or "password")
         command = [executable_path, "kv", "get", f"-mount={mount}", f"-field={field_ref}", path]
         completed = _run_command(command, timeout_seconds=30)
@@ -321,6 +337,9 @@ class VaultCredentialSource:
         return secret
 
     def _get_secret_json(self, ref: CredentialRef) -> Mapping[str, Any] | ToolResult:
+        refused = refuse_option_like_ref("vault", ref)
+        if refused is not None:
+            return refused
         executable_path = shutil.which("vault")
         if not executable_path:
             return ToolResult(status="error", error="Required CLI is not installed or not on PATH: vault")
@@ -328,6 +347,9 @@ class VaultCredentialSource:
         path = _entry_path(ref)
         if not path:
             return ToolResult(status="error", error="Vault item_id or item_name is required.")
+        refused = refuse_option_like("vault", item_id=path)
+        if refused is not None:
+            return refused
         command = [executable_path, "kv", "get", "-format", "json", f"-mount={mount}", path]
         completed = _run_command(command, timeout_seconds=30)
         if isinstance(completed, ToolResult):

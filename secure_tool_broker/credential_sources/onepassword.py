@@ -18,6 +18,8 @@ from secure_tool_broker.credential_sources.base import (
     CredentialSecretRequest,
     GITHUB_AUTH_AUTOMATION,
     SecretFieldMetadata,
+    refuse_option_like_ref,
+    refuse_option_like_search,
 )
 from ua_kernel.redaction import redact_text
 from secure_tools.providers import ToolResult
@@ -333,6 +335,9 @@ class OnePasswordCredentialSource:
         )
 
     def search(self, request: CredentialSearchRequest) -> ToolResult:
+        refused = refuse_option_like_search("onepassword", request)
+        if refused is not None:
+            return refused
         executable_path = shutil.which("op")
         if not executable_path:
             return ToolResult(status="error", error="Required CLI is not installed or not on PATH: op")
@@ -388,6 +393,9 @@ class OnePasswordCredentialSource:
         return ToolResult(status="success", content=content)
 
     def get_metadata(self, ref: CredentialRef) -> ToolResult:
+        refused = refuse_option_like_ref("onepassword", ref)
+        if refused is not None:
+            return refused
         item = self._get_item_json(ref)
         if isinstance(item, ToolResult):
             return item
@@ -401,6 +409,9 @@ class OnePasswordCredentialSource:
         )
 
     def get_secret(self, request: CredentialSecretRequest) -> str | ToolResult:
+        refused = refuse_option_like_ref("onepassword", request.ref, field_ref=request.field_ref)
+        if refused is not None:
+            return refused
         reference = _item_reference(request.ref)
         field_ref = _string(request.field_ref or "password")
         if reference.startswith("op://"):
