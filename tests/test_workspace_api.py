@@ -7954,6 +7954,7 @@ async def test_workspace_chat_recipient_lead_validation_and_wrong_values(
             body = await resp.json()
             assert body["status"] == "error"
             assert body["code"] == "bad_request"
+            assert body["message"] == "recipient must be 'lead' when provided."
             assert (
                 website.application.transcripts.get_exchange(  # type: ignore[attr-defined]
                     owner_canonical_user_id="user_alpha",
@@ -7963,22 +7964,26 @@ async def test_workspace_chat_recipient_lead_validation_and_wrong_values(
                 is None
             )
 
-        # Multipart file part named "recipient" (e.g. FormData Blob) -> 400 before storage (C01).
-        form_blob = FormData()
+        # Multipart file part named "recipient" (text/plain so attachment validation would accept it)
+        # -> 400 before storage.
+        form_blob = FormData(default_to_multipart=True)
         form_blob.add_field("session_key", session_key)
         form_blob.add_field("client_request_id", "req-bad-mp-blob")
         form_blob.add_field("message", "For proposal p1, choose opt_a")
         form_blob.add_field(
             "recipient",
             b"lead",
-            filename="blob",
-            content_type="application/octet-stream",
+            filename="recipient.txt",
+            content_type="text/plain",
         )
         resp_blob = await client.post(
             "/api/workspace/chat", headers=headers_a, data=form_blob
         )
         assert resp_blob.status == 400
-        assert (await resp_blob.json())["code"] == "bad_request"
+        body_blob = await resp_blob.json()
+        assert body_blob["status"] == "error"
+        assert body_blob["code"] == "bad_request"
+        assert body_blob["message"] == "recipient must be a text field with value 'lead'."
         assert (
             website.application.transcripts.get_exchange(  # type: ignore[attr-defined]
                 owner_canonical_user_id="user_alpha",
@@ -7993,7 +7998,7 @@ async def test_workspace_chat_recipient_lead_validation_and_wrong_values(
             ("req-bad-mp-dup-mixed", ("worker", "lead")),
             ("req-bad-mp-dup-same", ("lead", "lead")),
         ):
-            form_dup = FormData()
+            form_dup = FormData(default_to_multipart=True)
             form_dup.add_field("session_key", session_key)
             form_dup.add_field("client_request_id", req_id)
             form_dup.add_field("message", "Choice")
@@ -8003,7 +8008,10 @@ async def test_workspace_chat_recipient_lead_validation_and_wrong_values(
                 "/api/workspace/chat", headers=headers_a, data=form_dup
             )
             assert resp_dup.status == 400
-            assert (await resp_dup.json())["code"] == "bad_request"
+            body_dup = await resp_dup.json()
+            assert body_dup["status"] == "error"
+            assert body_dup["code"] == "bad_request"
+            assert body_dup["message"] == "recipient must be specified at most once."
             assert (
                 website.application.transcripts.get_exchange(  # type: ignore[attr-defined]
                     owner_canonical_user_id="user_alpha",
@@ -8018,7 +8026,7 @@ async def test_workspace_chat_recipient_lead_validation_and_wrong_values(
         files_before = (
             sorted(instance_root.rglob("*")) if instance_root.exists() else []
         )
-        form_file = FormData()
+        form_file = FormData(default_to_multipart=True)
         form_file.add_field("session_key", session_key)
         form_file.add_field("client_request_id", "req-bad-mp-with-file")
         form_file.add_field("message", "Choice with file")
@@ -8033,7 +8041,10 @@ async def test_workspace_chat_recipient_lead_validation_and_wrong_values(
             "/api/workspace/chat", headers=headers_a, data=form_file
         )
         assert resp_file.status == 400
-        assert (await resp_file.json())["code"] == "bad_request"
+        body_file = await resp_file.json()
+        assert body_file["status"] == "error"
+        assert body_file["code"] == "bad_request"
+        assert body_file["message"] == "recipient must be 'lead' when provided."
         assert (
             website.application.transcripts.get_exchange(  # type: ignore[attr-defined]
                 owner_canonical_user_id="user_alpha",
