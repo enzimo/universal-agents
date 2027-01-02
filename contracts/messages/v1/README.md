@@ -9,7 +9,7 @@ These files describe every message that Universal Agents processes exchange over
 They are the source of truth. The Python code follows them, and a remote host, another
 installation or an outside agent can implement them without reading UA's Python code.
 
-The protocol is released as `1.8` (additive over `1.0`, `1.1`, `1.2`, `1.3`, `1.4`, `1.5`, `1.6`, and `1.7`). Hosts accept peers on protocol `1.x` according to the
+The protocol is released as `1.9` (additive over `1.0`, `1.1`, `1.2`, `1.3`, `1.4`, `1.5`, `1.6`, `1.7`, and `1.8`). Hosts accept peers on protocol `1.x` according to the
 minor-version rules in "Versions" (strict on the same or an older minor, ignoring unknown
 optional fields from a newer minor), refuse pre-release labels (`1.0-pre`) and other majors,
 and treat the contract digest as informational while the label has no `-pre` suffix. While
@@ -2298,6 +2298,24 @@ Five rules govern `referenced_conversations`:
   only when it is non-empty (preserving the exact pre-1.7 digest when omitted or empty; entry
   order is significant).
 
+## Who reads the chat (`work.private_chat`, protocol 1.9)
+
+An answer in a group chat is read by people it was not written for. The gateway says so:
+- `work.private_chat` is `true` on a person's `task.request` when the channel reports that
+  only this person reads the chat. Otherwise the field is left out, and the receiver counts
+  the chat as a group. It counts only when `work.origin` is `person_request`, which only a
+  gateway may send; on any other request the receiver ignores it.
+- It is not part of the authority token's request digest. The gateway's frame signature
+  covers it, and a wrong value changes only what the agent is told about the chat.
+- Scheduled runs carry no value: the gateway picks a scheduled result's chat when it
+  delivers it.
+
+A person's own facts (`usermem`) can be marked for such chats. `sensitivity` on
+`memory.create` and `memory.replace` is `sensitive` (never mention it where others read the
+reply) or `ordinary`; `invalid_request` for team facts (`coremem`). Replies carry a fact's
+`sensitivity` and `marked_by`, and leave out both while nobody has reviewed the fact, which
+then counts as sensitive. An agent never changes a mark a person set.
+
 ## Versions
 
 | Version | Additive changes |
@@ -2310,6 +2328,8 @@ Five rules govern `referenced_conversations`:
 | `1.5` | Gateway-only `knowledge.save_ask_conversation` request/reply, optional `ask_conversation` summary on `knowledge.list` page summaries, and optional `saved_ask_pages_deleted` on `people.set_standing.reply`. |
 | `1.6` | Optional `topic_path` on knowledge page summaries, page details, contributions, `knowledge.write`, and `knowledge.publish_contribution`. |
 | `1.7` | Optional `referenced_conversations` (up to 5 unique thread references) on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
+| `1.8` | Optional `worker_handoff_packet` on delegated `task.request`. |
+| `1.9` | Optional `work.private_chat`; optional `sensitivity` on `memory.create` and `memory.replace`, and `sensitivity` and `marked_by` on facts in `memory.*` replies. |
 
 Within one protocol label:
 - a sender at the same or an older minor is read strictly: an unknown field is a defect;

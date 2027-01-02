@@ -782,6 +782,7 @@ class TelegramInteractiveApp(BaseInteractiveApp):
             attachments=attachments,
             reply_to_message_id=reply_to_message_id,
             replied_message=replied_message,
+            private_chat=_is_private_chat(update),
         )
         logger.info(
             "Telegram inbound to manager: user_id=%s chat_id=%s thread_id=%s message_id=%s session=%s attachment_count=%d attachment_summary=%s preview=%r",
@@ -916,6 +917,7 @@ class TelegramInteractiveApp(BaseInteractiveApp):
             message_id=str(message.message_id),
             reply_to_message_id=reply_to_message_id,
             replied_message=replied_message,
+            private_chat=_is_private_chat(update),
         )
         active_session = self.application.get_active_session(
             channel_name=self.channel_name,

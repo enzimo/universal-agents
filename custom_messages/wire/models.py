@@ -769,6 +769,9 @@ class ReplyTargetEdge(WireModel):
 ReplyTarget = Annotated[Union[ReplyTargetAgent, ReplyTargetEdge], Field(discriminator='target')]
 
 
+MemorySensitivity = Literal['sensitive', 'ordinary']
+
+
 class WorkContextIntent(WireModel):
     version: Count
     text: NoteText
@@ -831,6 +834,7 @@ class WorkContext(WireModel):
     delivery_mode: Union[Literal['interactive', 'cron', 'deferred', 'heartbeat', 'memory_review', 'internal_improvement', 'knowledge_curation'], MISSING] = Field(default=MISSING)
     started_on_purpose: Union[bool, MISSING] = Field(default=MISSING)
     parallel_thread: Union[bool, MISSING] = Field(default=MISSING)
+    private_chat: Union[Annotated[Literal[True], BeforeValidator(exact_type(bool))], MISSING] = Field(default=MISSING)
     topology: Literal['hub_and_spoke', 'same_type_peers', 'all_peers', 'nested']
     intent: Union[WorkContextIntent, MISSING] = Field(default=MISSING)
     root_request: Union[BlobRef, MISSING] = Field(default=MISSING)
@@ -3528,6 +3532,7 @@ class MemoryCreateBody(WireModel):
     valid_from: Union[Timestamp, MISSING] = Field(default=MISSING)
     expires: Union[Timestamp, MISSING] = Field(default=MISSING)
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
 
 
 class MemoryCreateReplyOkFact(WireModel):
@@ -3541,6 +3546,8 @@ class MemoryCreateReplyOkFact(WireModel):
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
     summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
+    marked_by: Union[Literal['person', 'agent'], MISSING] = Field(default=MISSING)
 
 
 class MemoryCreateReplyOk(WireModel):
@@ -3590,6 +3597,8 @@ class MemoryListReplyOkFactsItem(WireModel):
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
     summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
+    marked_by: Union[Literal['person', 'agent'], MISSING] = Field(default=MISSING)
 
 
 class MemoryListReplyOk(WireModel):
@@ -3612,6 +3621,7 @@ class MemoryReplaceBody(WireModel):
     expires: Union[Timestamp, MISSING] = Field(default=MISSING)
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
     clear_expiry: Union[Annotated[Literal[True], BeforeValidator(exact_type(bool))], MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
 
 
 class MemoryReplaceReplyOkFact(WireModel):
@@ -3625,6 +3635,8 @@ class MemoryReplaceReplyOkFact(WireModel):
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
     summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
+    marked_by: Union[Literal['person', 'agent'], MISSING] = Field(default=MISSING)
 
 
 class MemoryReplaceReplyOk(WireModel):
@@ -3652,6 +3664,8 @@ class MemoryShowReplyOkFact(WireModel):
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
     summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
+    marked_by: Union[Literal['person', 'agent'], MISSING] = Field(default=MISSING)
 
 
 class MemoryShowReplyOk(WireModel):
@@ -3678,6 +3692,8 @@ class MemoryUndoReplyOkFact(WireModel):
     seen_version: RecordVersion
     metadata_json: Union[Annotated[str, StringConstraints(min_length=2, max_length=16384)], MISSING] = Field(default=MISSING)
     summary_text: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
+    marked_by: Union[Literal['person', 'agent'], MISSING] = Field(default=MISSING)
 
 
 class MemoryUndoReplyOk(WireModel):

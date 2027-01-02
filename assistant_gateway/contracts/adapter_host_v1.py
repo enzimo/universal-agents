@@ -250,6 +250,8 @@ class ChannelInboundMessageV1(_AdapterHostModel, _TimestampMixin):
     replied_message: AdapterRepliedMessageV1 | None = None
     text: Annotated[str, Field(max_length=200_000)]
     attachments: tuple[AdapterAttachmentV1, ...] = ()
+    # Whether only this person reads the chat. Missing counts as a group.
+    private_chat: bool = False
     received_at_utc: AwareDatetime
 
     @field_validator("received_at_utc")

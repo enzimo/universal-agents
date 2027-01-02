@@ -835,6 +835,7 @@ class GatewayInteractiveSubmissionService:
                     follows_task_id=followup_to_task_id,
                     time_zone=request_timezone,
                     parallel_thread=parallel_thread,
+                    private_chat=bool(getattr(gateway_context, "private_chat", False)),
                     replied_message=task.replied_message,
                     knowledge_view=task.knowledge_view,
                     referenced_conversations=tuple(task.referenced_conversations),
@@ -945,4 +946,8 @@ class GatewayInteractiveSubmissionService:
             thread_id=route.thread_id or session.thread_id,
             original_message_id=route.original_message_id,
             canonical_user_id=canonical_user_id,
+            # A session of another chat (opened here with its key) may also be read there.
+            private_chat=route.private_chat
+            and session.channel_name in (None, "", route.channel_name)
+            and session.chat_id in (None, "", route.chat_id),
         )

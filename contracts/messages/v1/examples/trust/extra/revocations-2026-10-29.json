@@ -1,6 +1,6 @@
 {
   "record": "revocations",
-  "protocol": "1.8",
+  "protocol": "1.9",
   "key": "revocations.install_example",
   "writer": {
     "type": "authority",
@@ -27,5 +27,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "_6Udnc5yt6cd9-6HdMEtym2LPo7zxhzwR5Aidhbu1x8",
-  "signature": "oaY2ri8kNbx02RnzJX4WgGMfw6am39aEXX6R1aBCWDMZ14shHPXdzDX_nbj123xF5rSu9-0Gu-BfZ8J2LYeKCw"
+  "signature": "ro9N_w2_rKSQ16ZADD-OmQVDQ3I4agLPvzE5ssfupYDwikK5ovSZyD-A--11DTdrwun4YHBfupHbdxARpWvJAg"
 }

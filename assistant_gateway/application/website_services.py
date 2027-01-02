@@ -2133,6 +2133,7 @@ class WebsiteOperationsApplication:
                     if request.invalid_after_utc is not None
                     else "never"
                 ),
+                sensitivity=request.sensitivity,
             ),
         )
         fact = operation.result.fact
@@ -2156,6 +2157,8 @@ class WebsiteOperationsApplication:
     ) -> WebMemoryMutationResultV1:
         if request.action == "edit" and request.fact_text is None:
             raise ValueError("fact_text is required when editing a memory.")
+        if request.action == "mark" and request.sensitivity is None:
+            raise ValueError("sensitivity is required when marking a memory.")
         bank = self._memory_bank(request.scope)
         expiration = None
         if request.action == "edit":
@@ -2166,11 +2169,12 @@ class WebsiteOperationsApplication:
             )
         command = PinnedMemoryCommandPayload(
             bank=bank,
-            action="replace" if request.action == "edit" else "delete",
+            action="delete" if request.action == "delete" else "replace",
             memory_id=request.memory_id,
             fact_text=request.fact_text,
             tags=list(request.tags) if request.tags is not None else None,
             invalid_after_utc=expiration,
+            sensitivity=request.sensitivity,
             expected_record_digest=request.expected_record_digest,
         )
         operation = await self._memory_operation(request.context, command)
@@ -2237,6 +2241,8 @@ class WebsiteOperationsApplication:
             updated_at_utc=fact.updated_at_utc,
             record_digest=fact.record_digest,
             available_actions=available_actions,
+            sensitivity=fact.sensitivity,
+            marked_by=fact.marked_by,
         )
 
     def list_web_chat_mcp_connections(

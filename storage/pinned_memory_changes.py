@@ -4,7 +4,8 @@ A memory fact (coremem or usermem) is one ledger record of kind
 ``memory_fact``, keyed by its internal id (``fact_uuid``), never by its number:
 a deleted fact's number names the next new fact. Its fields are what a change
 can set, named as the agent ``memory`` tool names them: ``fact_text``,
-``tags``, ``metadata``, ``valid_from_utc`` and ``invalid_after_utc``. A
+``tags``, ``metadata``, ``valid_from_utc``, ``invalid_after_utc`` and
+``sensitivity`` (``ua_kernel.memory_sensitivity``). A
 request that was shown another writer's change may still change the fields
 that change did not set (coordination plan 7.10, revision 4).
 
@@ -42,6 +43,7 @@ FACT_FIELD_COLUMNS = {
     "metadata": "metadata_json",
     "valid_from_utc": "valid_from_utc",
     "invalid_after_utc": "invalid_after_utc",
+    "sensitivity": "sensitivity",
 }
 # How a brief shows a fact that never expires.
 _NEVER_EXPIRES = "never"

@@ -51,6 +51,10 @@
     "clear_expiry": {
       "const": true,
       "description": "Clear the expiry, as invalid_after_utc=never does today. Do not also send expires."
+    },
+    "sensitivity": {
+      "$ref": "../common.schema.json#/$defs/memory_sensitivity",
+      "description": "A person's own fact only (usermem): their choice, which agents never change."
     }
   },
   "required": [

@@ -21,7 +21,7 @@ _BASE_SESSION_COMMAND_LINES = (
     "/send <file> to <person|team/folder> [--move] - deliver a copy (or move it) to a person, who approves it, or to a team folder",
     "/user help|status|list [active|disabled|removed]|<external_user_id> [display_name]|enable <user>|disable <user>|remove <user>|restore <user>|role <user> <owner|admin|member>|token [label]|invite <user>|invite --new <name>|code|link <code> - add, remove and manage people, their roles and identities",
     "/coremem [list|add|replace|delete] - manage team-scoped pinned memory",
-    "/usermem [list|add|replace|delete] - manage your registered user memory",
+    "/usermem [list|add|replace|mark|delete] - manage your registered user memory",
     "/topics [tag] - list topic tags or tagged threads",
     "/tag_thread <tag[,tag]> [--private] - tag the active conversation",
     "/new - start a new session",

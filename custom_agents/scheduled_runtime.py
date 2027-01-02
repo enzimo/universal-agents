@@ -31,6 +31,7 @@ from access_control.schedule_ownership import is_heartbeat_launcher
 from custom_agents.internal_improvement_runtime import (
     enqueue_internal_improvement_job,
 )
+from custom_agents.memory_marks import review_marks_instruction, tell_person_about_marks
 from custom_agents.memory_review_runtime import (
     CONVERSATION_WINDOW_REVIEW_KIND,
     COREMEM_AUDIT_REVIEW_KIND,
@@ -1204,6 +1205,11 @@ def prepare_memory_review_schedule(
         mem_review_agent_type=MEM_REVIEW_AGENT_TYPE,
         initial_ids={job.job_id for job in jobs},
     )
+    marks_instruction = ""
+    if review_kind != COREMEM_AUDIT_REVIEW_KIND:
+        # Also picks up a notice an earlier run could not store.
+        tell_person_about_marks(agent, owner)
+        marks_instruction = review_marks_instruction(agent, owner)
     prepared = scheduled_message.model_copy(deep=True)
     if prepared.payload_meta is None:
         prepared.payload_meta = MessageMeta(
@@ -1222,9 +1228,10 @@ def prepare_memory_review_schedule(
         "resolve_memory_review_job. Preserve jobs already claimed by another worker. "
         "Use the existing memory tools and your current access. Do not delegate "
         "the timer back to TeamArchitect or create another schedule. "
-        "If there are no review jobs, finish quietly without changing memory.\n"
+        "If there are no review jobs and nothing below asks for more, finish quietly without changing memory.\n"
         f"{memory_review_notification_instruction(agent.memory_config)}\n"
         f"Review kind: {review_kind}\nSaved review job IDs: {sorted(known_ids)}\n"
+        f"{marks_instruction}"
     )
     agent.logger.info(
         "[%s] Memory review schedule %s enqueued %d MemReview job(s).",

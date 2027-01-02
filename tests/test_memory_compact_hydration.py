@@ -25,6 +25,7 @@ from custom_agents.pinned_memory_runtime import (
     PinnedMemorySource,
 )
 from storage.change_ledger import ChangeWriter, ChangeWriterKind
+from ua_kernel.memory_sensitivity import SENSITIVE_MEMORY_RULE
 from storage.pinned_memory_repository import (
     COREMEM_BANK,
     USERMEM_BANK,
@@ -62,6 +63,7 @@ def _row(
     metadata: dict[str, Any] | None = None,
     summary_text: str | None = None,
     summary_source_sha256: str | None = None,
+    sensitivity: str | None = "ordinary",
 ) -> PinnedMemoryFactRow:
     return PinnedMemoryFactRow(
         bank=bank,
@@ -88,6 +90,7 @@ def _row(
         updated_at_utc=valid_from_utc,
         summary_text=summary_text,
         summary_source_sha256=summary_source_sha256,
+        sensitivity=sensitivity if bank == USERMEM_BANK else None,
     )
 
 
@@ -132,9 +135,27 @@ def _hydrate(
     open_tag = f'<recalled_memory bank="{bank}" read_only="true">\n'
     close_tag = "\n</recalled_memory>"
     assert text.startswith(open_tag) and text.endswith(close_tag)
+    # Personal facts carry the rule for [sensitive] marks; these tests are about the fact lines.
+    rule_line = f"{SENSITIVE_MEMORY_RULE}\n"
+    assert text.count(rule_line) == (1 if bank == USERMEM_BANK else 0)
+    text = text.replace(rule_line, "")
     if unwrap:
         return text[len(open_tag) : -len(close_tag)]
     return text
+
+
+def test_personal_facts_show_who_may_not_hear_them() -> None:
+    rows = [
+        _row(bank=USERMEM_BANK, memory_id=1, fact_text="Has diabetes.", sensitivity="sensitive"),
+        _row(bank=USERMEM_BANK, memory_id=2, fact_text="Likes jazz.", sensitivity="ordinary"),
+        _row(bank=USERMEM_BANK, memory_id=3, fact_text="Nobody reviewed this.", sensitivity=None),
+        _row(bank=COREMEM_BANK, memory_id=1, fact_text="Team fact.", sensitivity=None),
+    ]
+    personal = _hydrate(USERMEM_BANK, _StaticRepo(rows), timezone_name="UTC").splitlines()
+    assert personal[2].startswith("[1] [sensitive] Has diabetes.")
+    assert personal[3].startswith("[2] Likes jazz.")
+    assert personal[4].startswith("[3] [sensitive] Nobody reviewed this.")
+    assert "[sensitive]" not in _hydrate(COREMEM_BANK, _StaticRepo(rows), timezone_name="UTC")
 
 
 def _legacy_render(bank: str, rows: list[PinnedMemoryFactRow]) -> str:
@@ -316,6 +337,7 @@ def test_compact_hydration_lifecycle_with_store_summarize_replace_and_undo(tmp_p
         fact_text=LONG_FACT,
         valid_from_utc="2026-11-03T12:00:00+00:00",
         tags=["release"],
+        sensitivity="ordinary" if bank == USERMEM_BANK else None,
     )
     digest = created["fact"]["record_digest"]
 
@@ -356,7 +378,9 @@ def test_compact_hydration_lifecycle_with_store_summarize_replace_and_undo(tmp_p
         expected_record_digest=tag_replace["fact"]["record_digest"],
     )
     after_text_replace = _hydrate(bank, repo, timezone_name="UTC")
-    assert f"[1] {updated_text} (since Nov 3, 2026)" in after_text_replace
+    # New words need a new review, so a personal fact counts as sensitive again until then.
+    mark = "[sensitive] " if bank == USERMEM_BANK else ""
+    assert f"[1] {mark}{updated_text} (since Nov 3, 2026)" in after_text_replace
     assert FACT_SUMMARY_MARKER not in after_text_replace.splitlines()[2]
 
     # Undo of text replace restores the earlier text WITHOUT a summary.

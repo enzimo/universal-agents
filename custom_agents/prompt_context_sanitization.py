@@ -11,8 +11,10 @@ from custom_agents.verified_sender import (
 )
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskQuery
+from custom_messages.system_schedules import internal_delivery_modes
+from ua_kernel.memory_sensitivity import GROUP_CHAT_LINE, PRIVATE_CHAT_LINE, UNKNOWN_SCHEDULE_CHAT_LINE
 
 # The most files "Current Request Attachments" lists; the context engine's
 # list of earlier files leaves out exactly those it shows.
@@ -65,6 +67,9 @@ def render_current_request_context(
         lines.append("Gateway Delivery Context:")
         lines.append(f"- Delivery mode: {sanitize_single_line_metadata(delivery_mode, max_chars=80)}")
         lines.append("- Delivery timing is handled by the gateway, not by the agent.")
+        audience = chat_audience_line(task, gateway_context)
+        if audience:
+            lines.append(audience)
 
     if lines:
         lines.append("")
@@ -105,6 +110,22 @@ def render_current_request_context(
         lines.append("")
         lines.extend(attachment_lines)
     return "\n".join(lines).strip()
+
+
+def chat_audience_line(task: Task, gateway_context: Any) -> Optional[str]:
+    """Who reads the answer, which decides what may be said from sensitive memories (``ua_kernel.memory_sensitivity``).
+
+    None for work whose answer goes to no chat: delegated tasks (the team lead
+    reads it) and the runtime's internal schedules.
+    """
+
+    delivery_mode = getattr(gateway_context, "delivery_mode", None)
+    if not delivery_mode or task.parent_task_id or delivery_mode in internal_delivery_modes():
+        return None
+    if delivery_mode != DELIVERY_MODE_INTERACTIVE:
+        # The gateway picks a scheduled result's chat when it delivers it.
+        return UNKNOWN_SCHEDULE_CHAT_LINE
+    return PRIVATE_CHAT_LINE if getattr(gateway_context, "private_chat", False) is True else GROUP_CHAT_LINE
 
 
 # Who wrote a replied message and how the agent treats it (replied_message_v1).

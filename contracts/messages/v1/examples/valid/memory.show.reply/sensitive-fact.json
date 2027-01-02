@@ -1,0 +1,49 @@
+{
+  "protocol": "1.9",
+  "kind": "memory.show.reply",
+  "message_id": "01928f3a-7b2c-744d-8000-0000000004a1",
+  "idempotency_key": "memory.show.reply:kPN0rhYhZYBlXBDNaMFTzTgmKAuHX1tTxz7XoWgg6Eo",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "host",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-744c-8000-00000000044c",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "fact": {
+      "memory_id": 3,
+      "fact_text": {
+        "type": "inline",
+        "text": "Use UTC when recording deployment times."
+      },
+      "valid_from": "2026-10-21T04:30:00.000Z",
+      "tags": [
+        "operations",
+        "deployment"
+      ],
+      "metadata_json": "{\"resume_section\":\"deployment\"}",
+      "created_at": "2026-10-21T04:30:00.000Z",
+      "updated_at": "2026-10-22T04:30:00.000Z",
+      "seen_version": "2362cd12f9375d435c9f1568c042e2de180039efc42b7c76bb1fc1bdbd26439e",
+      "sensitivity": "sensitive",
+      "marked_by": "agent"
+    }
+  },
+  "causation_id": "01928f3a-7b2c-744c-8000-00000000044c",
+  "body_digest": "I7jteXBpd-0YAvne-PR5bBJuha7WbInHgK7Jog3OiAE",
+  "signature": "9O7YEZTpjBxHU5ZbyWEAZjaUkcRB7t_zf6G6Q_kW5oiZHF0pO6dTfymZI9gJyeGBh9dcUPu67WrKsyVuK_v1DQ"
+}

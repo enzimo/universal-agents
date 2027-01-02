@@ -40,6 +40,19 @@ from typing import Any, Literal, Optional
 import unicodedata
 
 from id_generation import new_id
+from ua_kernel.memory_sensitivity import (
+    ORDINARY,
+    SENSITIVE,
+    SET_BY_AGENT,
+    SET_BY_PERSON,
+    UNREVIEWED,
+    PersonChoseMarkError,
+    SensitivityMark,
+    checked_mark,
+    merged_mark,
+    next_mark,
+    person_chose,
+)
 from storage.config import StorageSettings
 from storage.conversation_repository import (
     clear_dream_consolidation_marks_for_turns_in_tx,
@@ -189,6 +202,15 @@ class DreamTopicRecord:
     card_embedding_dim: Optional[int]
     created_at_utc: str
     updated_at_utc: str
+    # Whether others in a group chat may hear about the topic, who said so, and when the
+    # person was told an agent marked it (ua_kernel.memory_sensitivity). Empty until reviewed.
+    sensitivity: Optional[str] = None
+    sensitivity_set_by: Optional[str] = None
+    sensitivity_told_at_utc: Optional[str] = None
+
+    @property
+    def sensitivity_mark(self) -> SensitivityMark:
+        return SensitivityMark(self.sensitivity, self.sensitivity_set_by)
 
 
 @dataclass(frozen=True)
@@ -725,6 +747,9 @@ def _row_to_topic(row: Any) -> DreamTopicRecord:
         ),
         created_at_utc=str(row["created_at_utc"]),
         updated_at_utc=str(row["updated_at_utc"]),
+        sensitivity=row["sensitivity"] or None,
+        sensitivity_set_by=row["sensitivity_set_by"] or None,
+        sensitivity_told_at_utc=row["sensitivity_told_at_utc"] or None,
     )
 
 
@@ -1902,10 +1927,15 @@ class DreamTopicRepository(DualBackendStore):
                     card_embedding_scale REAL,
                     card_embedding_dim INTEGER,
                     created_at_utc TEXT NOT NULL,
-                    updated_at_utc TEXT NOT NULL
+                    updated_at_utc TEXT NOT NULL,
+                    sensitivity TEXT,
+                    sensitivity_set_by TEXT,
+                    sensitivity_told_at_utc TEXT
                 )
                 """
             )
+            for column_name in ("sensitivity", "sensitivity_set_by", "sensitivity_told_at_utc"):
+                ensure_column(conn, "dream_topic_threads", column_name, "TEXT", logger=self._logger)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dream_topic_threads_owner "
                 "ON dream_topic_threads(team_id, scope_kind, owner_scope_key, status, epoch_inserted_seq)"
@@ -2734,6 +2764,98 @@ class DreamTopicRepository(DualBackendStore):
             conn.commit()
         return _row_to_topic(updated) if updated is not None else None
 
+    def set_topic_sensitivity(
+        self,
+        *,
+        team_id: str,
+        owner_scope_key: str,
+        topic_id: str,
+        sensitivity: str,
+        set_by: str,
+        now_utc: Optional[str] = None,
+    ) -> Optional[DreamTopicRecord]:
+        """Mark a person's topic ``sensitive`` or ``ordinary``; None when they have no such topic.
+
+        Raises ``PersonChoseMarkError`` when an agent would change a mark the
+        person set, or would call a topic built from outside content ordinary:
+        such content could ask for exactly that, so only the person may.
+        """
+
+        clean_team, clean_scope, clean_owner = require_personal_scope(team_id, owner_scope_key)
+        requested = checked_mark(sensitivity)
+        if requested is None:
+            raise ValueError("A mark is required.")
+        ts = now_utc or utc_now_iso()
+        b = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
+            resolved_id, _ = _resolve_topic_id_in_tx(
+                conn,
+                self.dialect,
+                team_id=clean_team,
+                scope_kind=clean_scope,
+                owner_scope_key=clean_owner,
+                topic_id=topic_id,
+            )
+            row = (
+                conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (resolved_id,)).fetchone()
+                if resolved_id
+                else None
+            )
+            if row is None:
+                conn.commit()
+                return None
+            topic = _row_to_topic(row)
+            if person_chose(topic.sensitivity_mark, requested, set_by=set_by):
+                conn.rollback()
+                raise PersonChoseMarkError(f"The person marked this topic {topic.sensitivity}. Only they can change that.")
+            if requested == ORDINARY and set_by != SET_BY_PERSON and topic.external_content_tainted:
+                conn.rollback()
+                raise PersonChoseMarkError(
+                    "This topic contains content from outside, so only the person can say it is fine to mention."
+                )
+            mark = next_mark(topic.sensitivity_mark, requested, set_by=set_by)
+            told = topic.sensitivity_told_at_utc if topic.sensitivity == SENSITIVE else None
+            conn.execute(
+                f"""
+                UPDATE dream_topic_threads
+                SET sensitivity = {b}, sensitivity_set_by = {b}, sensitivity_told_at_utc = {b}, updated_at_utc = {b}
+                WHERE topic_id = {b}
+                """,
+                (mark.value, mark.set_by, told, ts, resolved_id),
+            )
+            # The recall ranker caches topics by index version; a new version makes it read the mark.
+            _bump_index_version_in_tx(
+                conn, self.dialect, team_id=clean_team, scope_kind=clean_scope, owner_scope_key=clean_owner, now_ts=ts
+            )
+            updated = conn.execute(f"SELECT * FROM dream_topic_threads WHERE topic_id = {b}", (resolved_id,)).fetchone()
+            conn.commit()
+        return _row_to_topic(updated)
+
+    def mark_topic_sensitivity_told(self, *, team_id: str, owner_scope_key: str, topic_ids: Sequence[str]) -> int:
+        """Record that the person was told an agent marked these topics sensitive."""
+
+        clean_team, clean_scope, clean_owner = require_personal_scope(team_id, owner_scope_key)
+        wanted = sorted({str(topic_id) for topic_id in topic_ids if topic_id})
+        if not wanted:
+            return 0
+        b = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            acquire_dream_topic_write_lock_in_tx(conn, self.dialect)
+            cursor = conn.execute(
+                f"""
+                UPDATE dream_topic_threads
+                SET sensitivity_told_at_utc = {b}
+                WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
+                  AND sensitivity_told_at_utc IS NULL AND topic_id IN ({', '.join(b for _ in wanted)})
+                """,
+                (utc_now_iso(), clean_team, clean_scope, clean_owner, *wanted),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0)
+
     def _merge_topics_in_tx(
         self,
         conn: Any,
@@ -2915,6 +3037,11 @@ class DreamTopicRepository(DualBackendStore):
         merged_tags = list(_clean_str_tuple([*dst.tags, *src.tags], max_items=32))
         merged_loops = list(_clean_str_tuple([*dst.open_loops, *src.open_loops], max_items=24))
         merged_linked = _merge_linked_records(dst.linked_records, src.linked_records)
+        merged_sensitivity = merged_mark(dst.sensitivity_mark, src.sensitivity_mark)
+        # Told already only when the topic whose mark stays was told about.
+        merged_told = next(
+            (t.sensitivity_told_at_utc for t in (dst, src) if t.sensitivity_mark == merged_sensitivity), None
+        )
         first_seen = min(dst.first_seen_at_utc, src.first_seen_at_utc)
         last_active = max(dst.last_active_at_utc, src.last_active_at_utc)
 
@@ -2935,6 +3062,9 @@ class DreamTopicRepository(DualBackendStore):
                 card_embedding = NULL,
                 card_embedding_scale = NULL,
                 card_embedding_dim = NULL,
+                sensitivity = NULL,
+                sensitivity_set_by = NULL,
+                sensitivity_told_at_utc = NULL,
                 updated_at_utc = {b}
             WHERE topic_id = {b}
             """,
@@ -2950,6 +3080,9 @@ class DreamTopicRepository(DualBackendStore):
                 taint_sources_json = {b},
                 touch_count = {b},
                 needs_resynthesis = 1,
+                sensitivity = {b},
+                sensitivity_set_by = {b},
+                sensitivity_told_at_utc = {b},
                 first_seen_at_utc = {b},
                 last_active_at_utc = {b},
                 updated_at_utc = {b}
@@ -2962,6 +3095,9 @@ class DreamTopicRepository(DualBackendStore):
                 1 if merged_tainted else 0,
                 _json_dumps(merged_sources),
                 dst.touch_count + src.touch_count,
+                merged_sensitivity.value,
+                merged_sensitivity.set_by,
+                merged_told,
                 first_seen,
                 last_active,
                 now_ts,
@@ -3758,6 +3894,11 @@ class DreamTopicRepository(DualBackendStore):
                 if rebuilt_summary_text is not None:
                     next_touches = 0
                     next_needs_resynth = False
+                # An agent's "ordinary" was about the topic without this decision or open loop: review it
+                # again. The person's own choice is about the topic, so it stands.
+                kept_mark = existing_topic.sensitivity_mark
+                if kept_mark == SensitivityMark(ORDINARY, SET_BY_AGENT) and (decision_changed or open_loops_changed):
+                    kept_mark = UNREVIEWED
                 new_emb = existing_topic.card_embedding if card_embedding is ... else card_embedding
                 new_scale = existing_topic.card_embedding_scale if card_embedding_scale is ... else card_embedding_scale
                 new_dim = existing_topic.card_embedding_dim if card_embedding_dim is ... else card_embedding_dim
@@ -3780,6 +3921,8 @@ class DreamTopicRepository(DualBackendStore):
                         card_embedding = {b},
                         card_embedding_scale = {b},
                         card_embedding_dim = {b},
+                        sensitivity = {b},
+                        sensitivity_set_by = {b},
                         updated_at_utc = {b}
                     WHERE topic_id = {b}
                     """,
@@ -3799,6 +3942,8 @@ class DreamTopicRepository(DualBackendStore):
                         new_emb,
                         float(new_scale) if new_scale is not None else None,
                         int(new_dim) if new_dim is not None else None,
+                        kept_mark.value,
+                        kept_mark.set_by,
                         ts,
                         resolved_topic_id,
                     ),
@@ -5314,7 +5459,8 @@ def restore_held_person_dream_topics_in_tx(
                     summary_rebuilt_at_utc, first_seen_at_utc, last_active_at_utc,
                     epoch_inserted_seq, pretokenized_text,
                     card_embedding, card_embedding_scale, card_embedding_dim,
-                    created_at_utc, updated_at_utc
+                    created_at_utc, updated_at_utc,
+                    sensitivity, sensitivity_set_by, sensitivity_told_at_utc
                 ) VALUES (
                     {b}, {b}, {b}, {b}, {b}, {b}, {b},
                     {b}, {b}, {b}, {b},
@@ -5323,7 +5469,8 @@ def restore_held_person_dream_topics_in_tx(
                     {b}, {b}, {b},
                     {b}, {b},
                     {b}, {b}, {b},
-                    {b}, {b}
+                    {b}, {b},
+                    {b}, {b}, {b}
                 ) ON CONFLICT DO NOTHING
                 """,
                 (
@@ -5338,6 +5485,7 @@ def restore_held_person_dream_topics_in_tx(
                     data.get("epoch_inserted_seq", 0), data.get("pretokenized_text", ""),
                     data.get("card_embedding"), data.get("card_embedding_scale"), data.get("card_embedding_dim"),
                     data.get("created_at_utc"), data.get("updated_at_utc"),
+                    data.get("sensitivity"), data.get("sensitivity_set_by"), data.get("sensitivity_told_at_utc"),
                 ),
             )
             restored += max(0, int(cur.rowcount or 0))

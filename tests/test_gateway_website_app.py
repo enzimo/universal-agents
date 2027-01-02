@@ -1203,6 +1203,7 @@ async def test_web_chat_memory_api_is_scoped_csrf_protected_and_digest_bound(
             "fact_text": "Prefer focused release notes.",
             "tags": ("writing", "release"),
             "invalid_after_utc": datetime(2026, 12, 31, 23, 59, tzinfo=timezone.utc),
+            "sensitivity": None,
         },
     )
 

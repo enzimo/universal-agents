@@ -673,6 +673,8 @@ def decode_task_request_envelope(
     raw_tz = wire_optional(work.time_zone)
     time_zone = str(raw_tz) if isinstance(raw_tz, str) and raw_tz else None
     parallel_thread = bool(wire_optional(work.parallel_thread, False))
+    # Only the gateway knows the chat (checked above for a person's request); anything else counts as a group.
+    private_chat = origin == "person_request" and wire_optional(work.private_chat, False) is True
     task_context, person_ref, canonical_user_id = _resolve_task_authority(
         verified,
         task_id=task_id,
@@ -770,6 +772,7 @@ def decode_task_request_envelope(
         delivery_ref=delivery_ref,
         delivery_mode=delivery_mode,
         parallel_thread=parallel_thread,
+        private_chat=True if private_chat else None,
         task_context=task_context,
         canonical_user_id=canonical_user_id,
         scheduled_job_id=scheduled_job_id,
