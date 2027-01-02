@@ -84,6 +84,7 @@ from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from ua_kernel.yaml_loading import load_yaml
 from storage.config import StorageSettings
 from storage.pinned_memory_changes import MemoryWriter
+from ua_kernel.memory_sensitivity import SET_BY_AGENT
 from storage.pinned_memory_repository import (
     COREMEM_BANK,
     USERMEM_BANK,
@@ -124,6 +125,10 @@ class ExportedFactV1(BaseModel):
     created_by_display_name: Optional[str] = None
     created_at_utc: str
     updated_at_utc: str
+    # Whether others in a group chat may hear a personal fact, and who said so
+    # (ua_kernel.memory_sensitivity). Left out while nobody reviewed the fact.
+    sensitivity: Optional[Literal["sensitive", "ordinary"]] = Field(default=None, exclude_if=lambda value: value is None)
+    marked_by: Optional[Literal["person", "agent"]] = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("bank")
     @classmethod
@@ -277,6 +282,8 @@ def _exported_fact(row: PinnedMemoryFactRow) -> ExportedFactV1:
         created_by_display_name=row.created_by_display_name,
         created_at_utc=row.created_at_utc,
         updated_at_utc=row.updated_at_utc,
+        sensitivity=row.sensitivity,
+        marked_by=row.sensitivity_set_by,
     )
 
 
@@ -581,7 +588,12 @@ def _create(repository: PinnedMemoryRepository, planned: PlannedFact, capacity: 
     if fact.bank == COREMEM_BANK:
         repository.create_coremem(team_id=planned.owner, **common)
     else:
-        repository.create_usermem(canonical_user_id=planned.owner, **common)
+        repository.create_usermem(
+            canonical_user_id=planned.owner,
+            sensitivity=fact.sensitivity,
+            sensitivity_set_by=fact.marked_by or SET_BY_AGENT,
+            **common,
+        )
 
 
 def apply_import(

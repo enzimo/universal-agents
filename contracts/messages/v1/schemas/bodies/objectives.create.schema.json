@@ -155,6 +155,9 @@
       },
       "minItems": 0,
       "maxItems": 1000
+    },
+    "target_date": {
+      "$ref": "../common.schema.json#/$defs/calendar_date"
     }
   },
   "required": [

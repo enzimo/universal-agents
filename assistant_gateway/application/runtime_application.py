@@ -564,6 +564,7 @@ class GatewayRuntimeApplication:
         replied_message: RepliedMessage | None = None,
         knowledge_view: KnowledgeView | None = None,
         referenced_conversations: Sequence[ConversationReferenceV1] | None = None,
+        private_chat: bool = False,
     ) -> GatewayApplicationResponse:
         response = await self._submission.submit(
             GatewayInteractiveSubmissionRequest(
@@ -577,6 +578,7 @@ class GatewayRuntimeApplication:
                     thread_id=thread_id,
                     original_message_id=original_message_id,
                     canonical_user_id=canonical_user_id,
+                    private_chat=private_chat,
                 ),
                 query_handler=query_handler,
                 attachments=tuple(attachments or ()),

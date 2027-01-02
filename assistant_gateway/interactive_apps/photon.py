@@ -519,6 +519,8 @@ class PhotonInteractiveApp(BaseInteractiveApp):
         activity_context = ActivityContext(
             chat_id=chat_id, message_id=message_id or None
         )
+        # Only a space the sidecar names a direct chat; missing is not private.
+        private_chat = _normalized_string(space.get("type")).lower() == PHOTON_DM_SPACE_TYPE
         handled = await self._maybe_handle_gateway_command(
             text=text,
             user_id=user_id,
@@ -526,8 +528,7 @@ class PhotonInteractiveApp(BaseInteractiveApp):
             message_id=message_id or None,
             activity_context=activity_context,
             attachments=attachments,
-            # Only a space the sidecar names a direct chat; missing is not private.
-            private_chat=_normalized_string(space.get("type")).lower() == PHOTON_DM_SPACE_TYPE,
+            private_chat=private_chat,
         )
         if handled:
             return
@@ -541,6 +542,7 @@ class PhotonInteractiveApp(BaseInteractiveApp):
             message_id=message_id or None,
             session_key=session.session_key,
             attachments=attachments,
+            private_chat=private_chat,
         )
         logger.info(
             "Photon inbound to manager: user_id=%s chat_id=%s group=%s message_id=%s session=%s attachment_count=%d preview=%r",

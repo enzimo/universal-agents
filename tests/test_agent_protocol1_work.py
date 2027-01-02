@@ -240,6 +240,7 @@ def _sign_gateway_task_request(
     person_ref: str = PERSON_REF_ALICE,
     instructions: str = "Summarize today's notes",
     parallel_thread: bool = False,
+    private_chat: bool = False,
     follows_task_id: Optional[str] = None,
     time_zone: Optional[str] = "UTC",
     replied_message: Optional[RepliedMessage] = None,
@@ -255,6 +256,7 @@ def _sign_gateway_task_request(
         follows_task_id=follows_task_id,
         time_zone=time_zone,
         parallel_thread=parallel_thread,
+        private_chat=private_chat,
         replied_message=replied_message,
     )
     authority = root_task_token(
@@ -452,6 +454,7 @@ def test_decode_task_request_carries_parallel_thread_authority_and_zero_chat_fie
         reply_edge="web",
         conversation_id="conv_p1_1",
         parallel_thread=True,
+        private_chat=True,
         follows_task_id="task_prev_1",
         time_zone="America/New_York",
         replied_message=replied,
@@ -536,6 +539,7 @@ def test_decode_task_request_carries_parallel_thread_authority_and_zero_chat_fie
     assert gw_ctx.delivery_ref == dref
     assert gw_ctx.delivery_mode == "interactive"
     assert gw_ctx.parallel_thread is True
+    assert gw_ctx.private_chat is True
     assert gw_ctx.canonical_user_id == "alice"
     assert gw_ctx.task_context is not None
     # Zero chat fields on GatewayContext or agent side (A2).

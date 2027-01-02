@@ -1079,8 +1079,9 @@ def test_c03_objective_checkpoint_only_pass_allows_record_checkpoint_through_cal
                     event.selected_tool = record_objective_work_checkpoint
 
     class _ChunkedCheckpointModel(Model):
-        def __init__(self, target_name: str) -> None:
+        def __init__(self, target_name: str, final_stop: str) -> None:
             self.target_name = target_name
+            self.final_stop = final_stop
             self.calls = 0
 
         def update_config(self, **config: Any) -> None:
@@ -1106,13 +1107,13 @@ def test_c03_objective_checkpoint_only_pass_allows_record_checkpoint_through_cal
                 return
             yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "done"}}}
             yield {"contentBlockStop": {"contentBlockIndex": 0}}
-            yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"messageStop": {"stopReason": self.final_stop}}
 
     class _FakeRuntime:
         async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
             return fn(*args, **kwargs)
 
-    def _run_finalize(target_name: str) -> tuple[Any, list[str]]:
+    def _run_finalize(target_name: str, final_stop: str = "end_turn") -> tuple[Any, list[str]]:
         saved_checkpoints.clear()
         degraded_calls: list[str] = []
         session = SimpleNamespace(
@@ -1142,7 +1143,7 @@ def test_c03_objective_checkpoint_only_pass_allows_record_checkpoint_through_cal
             ),
         )
         inner = Agent(
-            model=_ChunkedCheckpointModel(target_name),
+            model=_ChunkedCheckpointModel(target_name, final_stop),
             tools=[call_tool],
             callback_handler=None,
             hooks=[_PassThroughCallTool()],
@@ -1168,6 +1169,10 @@ def test_c03_objective_checkpoint_only_pass_allows_record_checkpoint_through_cal
     ok_response, ok_degraded = _run_finalize("record_objective_work_checkpoint")
     assert ok_response is not None and "cp-1" in str(ok_response.answer)
     assert ok_degraded == [], "checkpoint through call_tool must succeed without degrading"
+
+    # The pass uses the saved checkpoint, not the closing text, so a filtered closing text costs nothing.
+    filtered_response, filtered_degraded = _run_finalize("record_objective_work_checkpoint", "content_filtered")
+    assert "cp-1" in str(filtered_response.answer) and filtered_degraded == []
 
     bad_response, bad_degraded = _run_finalize("knowledge_search")
     assert bad_response is not None and "cp-degraded" in str(bad_response.answer)
@@ -1749,7 +1754,7 @@ def test_f3_narrowed_group_id_through_call_tool_runs_changes_first_and_stops_sib
         agent_type="TeamArchitect",
         lead=True,
         mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
-        tool_filter={"tool_blocklist": ["resolve_memory_review_job", "topic_tags"]},
+        tool_filter={"tool_blocklist": ["memory_marks", "resolve_memory_review_job", "topic_tags"]},
     )
     sibling_ran: list[str] = []
 
@@ -1811,7 +1816,7 @@ def test_f4_readers_record_real_function_name_for_single_function_and_narrowed_g
         tools=(),
         tool_filter={
             "tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
-            "tool_blocklist": ["resolve_memory_review_job", "topic_tags"],
+            "tool_blocklist": ["memory_marks", "resolve_memory_review_job", "topic_tags"],
         },
     )
     resolve_name = group_target_resolver(narrowed_agent, catalog=CATALOG)

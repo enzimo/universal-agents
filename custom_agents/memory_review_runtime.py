@@ -171,22 +171,31 @@ def memory_review_task_problem_statement(
         f"Memory review job:\n{serialized}"
     )
 
+# The chat a notice goes to may be a group, and the person reads what was marked in their Inbox.
+_NO_SENSITIVE_NOTICES = (
+    " Never notify about a memory marked sensitive, and never name one in a notice: the person is told "
+    "about those in their own Inbox."
+)
+
+
 def memory_review_notification_instruction(
     memory_config: dict[str, Any] | None,
 ) -> str:
     target = memory_notification_delivery_target(memory_config)
     if target == "current_thread":
-        return (
+        instruction = (
             "If you create or change memory or topic metadata for the active source conversation, "
             'notify the user with notify_user(target="current_thread"); otherwise use '
             'notify_user(target="default").'
         )
-    return (
-        "If you create or change memory or topic metadata that should be user-visible, "
-        'notify the user with notify_user(target="default") so the notice goes to the '
-        "configured default notification channel, even when the job includes source-conversation "
-        "gateway context."
-    )
+    else:
+        instruction = (
+            "If you create or change memory or topic metadata that should be user-visible, "
+            'notify the user with notify_user(target="default") so the notice goes to the '
+            "configured default notification channel, even when the job includes source-conversation "
+            "gateway context."
+        )
+    return instruction + _NO_SENSITIVE_NOTICES
 
 
 def memory_review_settings(memory_config: dict[str, Any] | None) -> dict[str, Any]:

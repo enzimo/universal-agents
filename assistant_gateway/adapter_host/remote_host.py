@@ -206,6 +206,7 @@ class RemoteChannelBridge:
                 replied_message=replied_message_to_wire(inbound.replied_message),
                 text=inbound.text,
                 attachments=tuple(attachments),
+                private_chat=inbound.private_chat,
                 received_at_utc=datetime.now(timezone.utc),
             )
         )

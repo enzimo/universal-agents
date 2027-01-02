@@ -48,6 +48,13 @@ Rules, all checked inside one write transaction:
   Summaries are cleared whenever a replace or undo changes ``fact_text`` (or
   deletes the fact), and preserved when a tag, metadata, or validity-only edit
   or undo leaves ``fact_text`` unchanged.
+- **A personal fact can be marked sensitive** (``ua_kernel.memory_sensitivity``).
+  The mark is one of the fact's fields: changing it is a replace, with an event
+  and a new version. An agent never replaces a mark the person set, in a replace
+  or an undo, and never turns sensitive into ordinary. New fact text needs a new
+  review unless the fact is sensitive or the person wrote it and chose the mark.
+  The columns stay empty until somebody reviews the fact, which is also how
+  facts from releases before the mark read.
 """
 
 from __future__ import annotations
@@ -67,6 +74,18 @@ from datetime import datetime
 from typing import Any, Collection, Iterator, Mapping, Optional, Protocol, Sequence
 
 from id_generation import new_id
+from ua_kernel.memory_sensitivity import (
+    SENSITIVE,
+    SET_BY_AGENT,
+    SET_BY_PERSON,
+    UNREVIEWED,
+    PersonChoseMarkError,
+    SensitivityMark,
+    checked_mark,
+    mark_refusal,
+    next_mark,
+    only_the_person_may,
+)
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST
 from custom_messages.enums import ChangeRefusal
 
@@ -76,7 +95,7 @@ from .artifact_repository import (
     release_artifact_references_for_targets_in_tx,
     sync_artifact_references_for_target_in_tx,
 )
-from .change_ledger import ChangeRefused, PlannedChange, check_change, ensure_ledger_tables, record_change, save_review
+from .change_ledger import ChangeRefused, ChangeWriterKind, PlannedChange, check_change, ensure_ledger_tables, record_change, save_review
 from .config import StorageSettings
 from .operation_outcomes import (
     CommandOutcome,
@@ -181,6 +200,28 @@ _SUMMARY_COLUMNS_DDL: tuple[tuple[str, str], ...] = (
 _SUMMARY_COLUMN_NAMES: frozenset[str] = frozenset(name for name, _ in _SUMMARY_COLUMNS_DDL)
 
 
+# The fact's mark, who set it, and when the person was told an agent marked it
+# sensitive. Empty until somebody reviews the fact.
+_SENSITIVITY_COLUMNS: tuple[str, ...] = ("sensitivity", "sensitivity_set_by", "sensitivity_told_at_utc")
+
+
+def _stored_mark(row: Mapping[str, Any]) -> SensitivityMark:
+    data = dict(row)  # events saved before the mark existed have no such keys
+    return SensitivityMark(data.get("sensitivity"), data.get("sensitivity_set_by"))
+
+
+def _mark_columns(mark: SensitivityMark, *, previous: Mapping[str, Any]) -> dict[str, Any]:
+    """The columns that store ``mark``; the person is told once per newly marked fact."""
+
+    before = dict(previous)
+    newly_sensitive = mark.value == SENSITIVE and before.get("sensitivity") != SENSITIVE
+    return {
+        "sensitivity": mark.value,
+        "sensitivity_set_by": mark.set_by,
+        "sensitivity_told_at_utc": None if newly_sensitive else before.get("sensitivity_told_at_utc"),
+    }
+
+
 def _strip_summary_columns(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Omit derived summary and tracking columns from event archive snapshots."""
     return {key: value for key, value in snapshot.items() if key not in _SUMMARY_COLUMN_NAMES}
@@ -228,6 +269,9 @@ class PinnedMemoryFactRow:
     summary_attempt_count: int = 0
     summary_attempt_job_id: Optional[str] = None
     summary_declined_sha256: Optional[str] = None
+    sensitivity: Optional[str] = None
+    sensitivity_set_by: Optional[str] = None
+    sensitivity_told_at_utc: Optional[str] = None
 
     @property
     def tags(self) -> list[str]:
@@ -391,6 +435,8 @@ class PinnedMemoryRepository(Protocol):
         max_attempts: int,
         count_as_failure: bool = True,
     ) -> tuple[list[int], list[int]]: ...
+
+    def mark_sensitivity_told(self, *, canonical_user_id: str, fact_uuids: Collection[str]) -> int: ...
 
     def prune_expired(self, *, now_utc: Optional[str] = None) -> int: ...
 
@@ -564,6 +610,9 @@ class _RelationalPinnedMemoryRepository:
                     summary_attempt_count INTEGER NOT NULL DEFAULT 0,
                     summary_attempt_job_id TEXT,
                     summary_declined_sha256 TEXT,
+                    sensitivity TEXT,
+                    sensitivity_set_by TEXT,
+                    sensitivity_told_at_utc TEXT,
                     PRIMARY KEY (bank, team_id, canonical_user_id, memory_id)
                 )
                 """
@@ -571,6 +620,8 @@ class _RelationalPinnedMemoryRepository:
             ensure_column(conn, "pinned_memory_facts_active", "source_key", "TEXT", logger=self._logger)
             for column_name, column_type in _SUMMARY_COLUMNS_DDL:
                 ensure_column(conn, "pinned_memory_facts_active", column_name, column_type, logger=self._logger)
+            for column_name in _SENSITIVITY_COLUMNS:
+                ensure_column(conn, "pinned_memory_facts_active", column_name, "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_pinned_memory_active_scope
@@ -1292,9 +1343,10 @@ class _RelationalPinnedMemoryRepository:
         current = self._require_event_result_current(undo)
         restored = dict(json.loads(undo.event.before_json or "{}"))
         restored["updated_at_utc"] = undo.now
+        text_changed = str(current["fact_text"]) != str(restored.get("fact_text") or "")
+        restored.update(self._mark_after_undo(undo, dict(current), text_changed=text_changed))
         planned = planned_update(dict(current), restored)
         self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
-        text_changed = str(current["fact_text"]) != str(restored.get("fact_text") or "")
         # Canonical lock order: conversation_threads locked before _prune_scope,
         # invalidate Layer-2 snapshots before any artifact reference lock.
         self._update_active(undo.conn, restored, clear_summary=text_changed, sync_artifacts=False)
@@ -1314,6 +1366,25 @@ class _RelationalPinnedMemoryRepository:
             undo.conn, undo.writer, planned, version=pinned_memory_record_digest_values(outcome["fact"]), now=undo.now
         )
         return outcome
+
+    def _mark_after_undo(self, undo: "_Undo", current: dict[str, Any], *, text_changed: bool) -> dict[str, Any]:
+        """The mark columns an undone replace leaves.
+
+        The mark goes back only when this event changed it, it is still what the
+        event left, and the undo may change it: an agent's undo never touches a
+        mark the person set. Otherwise the fact keeps its mark.
+        """
+
+        before, after = (dict(json.loads(saved or "{}")) for saved in (undo.event.before_json, undo.event.after_json))
+        now_mark, saved_mark = _stored_mark(current), _stored_mark(after)
+        changed_here = _stored_mark(before) != saved_mark
+        by_person = undo.writer.writer.kind is ChangeWriterKind.PERSON
+        if changed_here and now_mark == saved_mark and (by_person or now_mark.set_by != SET_BY_PERSON):
+            return {column: before.get(column) for column in _SENSITIVITY_COLUMNS}
+        kept = next_mark(
+            now_mark, None, set_by=SET_BY_PERSON if by_person else SET_BY_AGENT, content_changed=text_changed
+        )
+        return _mark_columns(kept, previous=current)
 
     def _undo_removal(self, undo: "_Undo") -> dict[str, Any]:
         restored = self._require_removal_current(undo)
@@ -1518,11 +1589,16 @@ class _RelationalPinnedMemoryRepository:
         source: Optional[dict[str, Any]] = None,
         actor: Optional[dict[str, Any]] = None,
         writer: MemoryWriter,
+        sensitivity: Optional[str] = None,
+        sensitivity_set_by: str = SET_BY_AGENT,
         command_outcome: Optional[CommandOutcome] = None,
     ) -> PinnedMemoryWriteResult:
         fact = str(fact_text or "").strip()
         if not fact:
             raise PinnedMemoryInputError("fact_text must be non-empty.")
+        mark = next_mark(
+            UNREVIEWED, self._requested_mark(bank, sensitivity), set_by=sensitivity_set_by
+        )
         normalized_source_key = str(source_key or "").strip() or None
         if normalized_source_key is not None and len(normalized_source_key) > 240:
             raise PinnedMemoryInputError("source_key must contain at most 240 characters.")
@@ -1597,6 +1673,7 @@ class _RelationalPinnedMemoryRepository:
                 "created_at_utc": now,
                 "updated_at_utc": now,
                 "source_key": normalized_source_key,
+                **_mark_columns(mark, previous={}),
             }
             planned = planned_creation(row_payload)
             self._check_ledger(conn, writer, planned, now=now)
@@ -1637,10 +1714,16 @@ class _RelationalPinnedMemoryRepository:
         actor: Optional[dict[str, Any]] = None,
         expected_record_digest: Optional[str] = None,
         writer: MemoryWriter,
+        sensitivity: Optional[str] = None,
+        sensitivity_set_by: str = SET_BY_AGENT,
         command_outcome: Optional[CommandOutcome] = None,
     ) -> Optional[PinnedMemoryWriteResult]:
         """Change fact ``memory_id``; with ``expected_record_digest``, only while it is that version."""
 
+        requested_mark = self._requested_mark(bank, sensitivity)
+        only_marks = requested_mark is not None and not clear_invalid_after_utc and all(
+            value is None for value in (fact_text, valid_from_utc, invalid_after_utc, tags, metadata)
+        )
         with self._checked_write(command_outcome) as conn:
             now = utc_now_iso()
             deferred_artifacts: list[str] = []
@@ -1671,9 +1754,21 @@ class _RelationalPinnedMemoryRepository:
                 if clear_invalid_after_utc
                 else invalid_after_utc if invalid_after_utc is not None else row["invalid_after_utc"]
             )
+            if only_marks and only_the_person_may(_stored_mark(before), requested_mark, set_by=sensitivity_set_by):
+                raise PersonChoseMarkError(f"{bank} #{memory_id}: {mark_refusal(_stored_mark(before))}")
+            mark_columns = _mark_columns(
+                next_mark(
+                    _stored_mark(before),
+                    requested_mark,
+                    set_by=sensitivity_set_by,
+                    content_changed=next_fact != row["fact_text"],
+                ),
+                previous=before,
+            )
             planned = planned_update(
                 before,
                 {
+                    **mark_columns,
                     "fact_text": next_fact,
                     "valid_from_utc": valid_from_utc or row["valid_from_utc"],
                     "invalid_after_utc": next_invalid_after_utc,
@@ -1701,6 +1796,9 @@ class _RelationalPinnedMemoryRepository:
                     invalid_after_utc = {self._dialect.bind},
                     tags_json = {self._dialect.bind},
                     metadata_json = {self._dialect.bind},
+                    sensitivity = {self._dialect.bind},
+                    sensitivity_set_by = {self._dialect.bind},
+                    sensitivity_told_at_utc = {self._dialect.bind},
                     updated_at_utc = {self._dialect.bind}{clear_summary_sql}
                 WHERE bank = {self._dialect.bind} AND team_id = {self._dialect.bind} AND canonical_user_id = {self._dialect.bind} AND memory_id = {self._dialect.bind}
                 """,
@@ -1710,6 +1808,7 @@ class _RelationalPinnedMemoryRepository:
                     next_invalid_after_utc,
                     next_tags,
                     next_metadata,
+                    *(mark_columns[column] for column in _SENSITIVITY_COLUMNS),
                     now,
                     bank,
                     team_id,
@@ -1746,6 +1845,35 @@ class _RelationalPinnedMemoryRepository:
             if command_outcome is not None:
                 command_outcome.save(conn, self._dialect, replaced)
         return replaced
+
+    @staticmethod
+    def _requested_mark(bank: str, sensitivity: Optional[str]) -> Optional[str]:
+        try:
+            mark = checked_mark(sensitivity)
+        except ValueError as exc:
+            raise PinnedMemoryInputError(str(exc)) from exc
+        if mark is not None and bank != USERMEM_BANK:
+            raise PinnedMemoryInputError("Only a person's own facts (usermem) can be marked sensitive or ordinary.")
+        return mark
+
+    def mark_sensitivity_told(self, *, canonical_user_id: str, fact_uuids: Collection[str]) -> int:
+        """Record that the person was told an agent marked these facts sensitive; not a change to the facts."""
+
+        wanted = sorted({str(fact_uuid) for fact_uuid in fact_uuids if fact_uuid})
+        if not wanted:
+            return 0
+        b = self._dialect.bind
+        with self._write() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE pinned_memory_facts_active
+                SET sensitivity_told_at_utc = {b}
+                WHERE bank = {b} AND canonical_user_id = {b} AND sensitivity_told_at_utc IS NULL
+                  AND fact_uuid IN ({', '.join(b for _ in wanted)})
+                """,
+                (utc_now_iso(), USERMEM_BANK, canonical_user_id, *wanted),
+            )
+            return int(cursor.rowcount or 0)
 
     def _delete(
         self,
@@ -2139,6 +2267,7 @@ class _RelationalPinnedMemoryRepository:
             "created_at_utc",
             "updated_at_utc",
             "source_key",
+            *_SENSITIVITY_COLUMNS,
         ]
         placeholders = ", ".join(f"{self._dialect.bind}" for _ in keys)
         conn.execute(
@@ -2219,7 +2348,10 @@ class _RelationalPinnedMemoryRepository:
                 created_by_display_name = {self._dialect.bind},
                 created_at_utc = {self._dialect.bind},
                 updated_at_utc = {self._dialect.bind},
-                source_key = {self._dialect.bind}{summary_reset}
+                source_key = {self._dialect.bind},
+                sensitivity = {self._dialect.bind},
+                sensitivity_set_by = {self._dialect.bind},
+                sensitivity_told_at_utc = {self._dialect.bind}{summary_reset}
             WHERE bank = {self._dialect.bind} AND team_id = {self._dialect.bind} AND canonical_user_id = {self._dialect.bind} AND memory_id = {self._dialect.bind}
             """,
             (
@@ -2242,6 +2374,7 @@ class _RelationalPinnedMemoryRepository:
                 row.get("created_at_utc"),
                 row.get("updated_at_utc"),
                 row.get("source_key"),
+                *(row.get(column) for column in _SENSITIVITY_COLUMNS),
                 row.get("bank"),
                 row.get("team_id", ""),
                 row.get("canonical_user_id", ""),

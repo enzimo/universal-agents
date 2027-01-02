@@ -29,21 +29,26 @@ and mandatory runner cleanup. Checks that do not depend on the database
 `scripts/verify_skillspector_smoke.py` printing full findings on failure, the
 GitHub skill-installation canary and its evidence, runner tests) run only in
 the normal profile's job. Every CI job that builds `ua-cedar-authorizer`
-(`fast`, `nats-live`, `postgres-live`, and `security-quality`) sets
+(`fast`, `nats-live`, `postgres-live`, and `security-rust`) sets
 `UA_REQUIRE_CEDAR=1` so Cedar-backed tests fail rather than silently skip if
 the binary is missing. A successful suite took 50 minutes on the shared
 runner; setup and cleanup brought the job to 63 minutes and exceeded the
-previous one-hour deadline. It stops at the first failure so its traceback is
-reported before a later deadline can hide it, and reports the slowest tests
-after completion.
+previous one-hour deadline. It stops after ten failures (`--maxfail=10`), so one
+run shows more than one problem without running on when everything is broken. In CI
+`tests/conftest.py` prints each failure as it happens, so a later deadline cannot
+hide it. The slowest tests are reported after completion.
 
 Both profiles share their test files between four pytest processes
 (`UA_TEST_PROCESSES`, pytest-xdist). In one process the suite used about one of
 the host's 12 threads and had outgrown the 75 minutes. Whole files stay in one
 process, so module fixtures and tests that depend on their file's order behave
 as before. Memory sets the number of processes: each needs about 1.5 GB. The
-live NATS and PostgreSQL profiles still use one process, because their tests
-share one server.
+live NATS and PostgreSQL profiles run with three pytest processes (`--dist
+loadfile`): every live NATS test isolates streams via `OwnedStreams` or its own
+server, and each PostgreSQL worker receives its own database
+(`tests/postgres_worker_isolation.py`) against a throwaway in-memory server with
+crash-durability flushes disabled (`fsync=off`, `synchronous_commit=off`,
+`full_page_writes=off`, `autovacuum=off`, `max_connections=300`).
 
 The tests' temporary files are in memory (`.github/runner/with_memory_tmp.sh`, at
 most 2 GB), because the runners' disk is a hard drive. Measured on 2026-12-30 with
@@ -61,14 +66,23 @@ the three PostgreSQL test steps (`ua-telemetry` Rust tests,
 `tests/live_postgres_storage_validation.py`, and `pytest -m postgres`) run
 independently so an earlier failure does not hide later results, and a final
 gate step prints all three outcomes and fails the job if any did not succeed.
-Within the pytest step itself, `-x` stops at the first failure and `--durations=20`
-reports the slowest tests so a later job timeout cannot hide a failure.
+Within the pytest step itself, `--maxfail=10` and the immediate failure output work
+as in the fast job, and `--durations=20` reports the slowest tests.
 
 Jobs that need the development environment install it with
 `scripts/install_ci_python.py`, which uses uv with the same lock files and
-required hashes as pip. uv's cache is deleted after each install: it contains
-links, which the runner's cache rules reject. Only the runtime-install jobs still
-use pip, to check that an ordinary pip install of the runtime lock works.
+required hashes as pip. uv's cache is kept on the same filesystem as the target
+environment with `--link-mode hardlink` (avoiding ~600 MiB of duplicate disk
+copies) and removed right after install because uv's cache contains symlinks
+that the runner's cache rules reject. Bytecode precompilation is omitted during
+CI installs so jobs do not write 18,000+ unused `.pyc` files to the hard drive.
+Python-only quality checks (`security-python` in `security-quality.yml`) run on
+`ua-light` and install only `ruff`, `complexipy`, and `vulture` via `--only`,
+while `security-rust` runs on `ua-test` without Python setup. CI Rust debug/test
+builds use `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (and `ld.lld` when
+installed on the runner), and `nats-live` / `postgres-live` compile only the
+Rust crate(s) their tests use. Only the runtime-install jobs still use pip, to
+check that an ordinary pip install of the runtime lock works.
 
 Pytest gives each RTK subprocess an in-memory usage-statistics database through
 `RTK_DB_PATH=:memory:`. This keeps SQLite commits and unrelated usage-history
@@ -103,9 +117,15 @@ on candidates that are published.
 
 A manual **Test Profiles** run leaves out the two parts that mostly repeat others:
 the upgrade profile (the fast tests again, on the previous minor version's
-databases) and the image stages (26 minutes without a cache). Release candidates
-always run both. Tick **release_checks** when starting a run by hand to include
-them, for example after changing a store's tables or a Dockerfile.
+databases) and the standalone image-stage check (`docs-image-build`). Release
+candidates always run the upgrade profile in `tests.yml`, while
+`publish-container.yml` builds the full `Dockerfile.bundle` (including
+`user-docs-builder`, `rust-tools-builder`, and `external-rust-tools-builder`) on
+`ua-heavy` and `ua-macos` so those stages are not built twice on `ua-heavy`. Tick
+**release_checks** when starting a manual run to include both the upgrade profile
+and standalone `docs-image-build`, for example after changing a store's tables or
+a Dockerfile. `user-docs-builder` installs the slim `requirements.docs.lock.txt`
+lock file (MkDocs and Material only) instead of the full development lock.
 
 `nightly-checks.yml` runs **Test Profiles** (without those two parts) and
 **Security Quality** on `main` at 01:00 Chicago time, so that a broken test on

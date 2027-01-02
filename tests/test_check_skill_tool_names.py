@@ -32,8 +32,9 @@ from scripts.check_skill_tool_names import (
 from scripts.measure_tool_context import _tokens, definition_text
 
 TEMPLATES = Path(__file__).resolve().parents[1] / "custom_agents" / "skill_templates"
-# The most full-definition tokens (o200k) one bundled skill's declaration may load (largest on 2026-11-26: 2,789).
-MAX_DECLARED_TOKENS = 3_000
+# The most full-definition tokens (o200k) one bundled skill's declaration may load
+# (2,789 on 2026-11-26; raised to 3,500 after adding objective_tracking and target_date to fn:objectives).
+MAX_DECLARED_TOKENS = 3_500
 
 
 def write_skill(root: Path, name: str, frontmatter_extra: str, body: str, reference: str = "") -> Path:

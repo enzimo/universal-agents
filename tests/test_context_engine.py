@@ -1565,6 +1565,8 @@ def test_non_snapshot_question_and_focused_turns_never_receive_owner_personal_de
         incoming_meta=meta,
         incoming_message_json="{}",
     )
+    # A first personal fact rebuilds the frozen prompt (it brings the rule for marked facts); a later one is a delta.
+    mem_repo.create_usermem(canonical_user_id="usr_1", fact_text="Likes tea.", capacity=50, writer=writer)
     a1 = lead_engine.assemble(lead_req)
     assert a1.layer2_snapshot_sha256
 
@@ -2152,7 +2154,8 @@ def test_deleted_coremem_and_usermem_never_persist_in_working_brief_or_reappear_
         incoming_message_json="{}",
     )
 
-    # 1. Initial assemble freezes Layer 2.
+    # 1. Initial assemble freezes Layer 2, with a personal fact: the first one would rebuild it.
+    mem_repo.create_usermem(canonical_user_id="usr_1", fact_text="Likes tea.", capacity=50, writer=writer)
     a1 = engine.assemble(req)
     assert a1.layer2_snapshot_sha256
 

@@ -1,23 +1,11 @@
-"""Run the JavaScript tests of the broker card view and its Web Chat frame.
+"""Check that the broker card script and Python policy share the same iframe sandbox tokens.
 
-They also run in CI's browser page lifecycle step (.github/workflows/tests.yml);
-this keeps them in the Python suite too.
+The JavaScript unit tests (``broker_card_bridge.test.mjs`` and
+``broker_card.test.mjs``) run directly under ``node --test`` in the
+``photon-sidecar`` CI job (.github/workflows/tests.yml).
 """
 
-import subprocess
 from pathlib import Path
-
-CARD_SCRIPT_TESTS = ("broker_card_bridge.test.mjs", "broker_card.test.mjs")
-
-
-def test_broker_card_scripts():
-    result = subprocess.run(
-        ["rtk", "proxy", "node", "--test", *(str(Path(__file__).with_name(name)) for name in CARD_SCRIPT_TESTS)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_the_chat_frame_uses_the_brokers_sandbox_tokens():

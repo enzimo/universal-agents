@@ -204,6 +204,18 @@ def test_times_paging_undo_and_clearing_an_expiry(memory: MemoryOperations) -> N
     assert latest["fact"]["expires"] == "2999-06-01T00:00:00.000Z"
 
 
+def test_a_person_marks_their_own_fact_and_the_reply_says_who_did(memory: MemoryOperations) -> None:
+    create(memory, "Has diabetes.")
+    assert "sensitivity" not in listed(memory)["facts"][0]
+    marked = ask(memory, "memory.replace", {"bank": "usermem", "memory_id": 1, "sensitivity": "sensitive"}, request_id="cmd-mark")
+    assert marked["outcome"] == "ok", marked
+    [fact] = listed(memory)["facts"]
+    assert (fact["sensitivity"], fact["marked_by"], fact["fact_text"]["text"]) == ("sensitive", "person", "Has diabetes.")
+    create(memory, "Team fact.", bank="coremem", request_id="cmd-core")
+    refused = ask(memory, "memory.replace", {"bank": "coremem", "memory_id": 1, "sensitivity": "sensitive"}, request_id="cmd-core-mark")
+    assert refused["outcome"] == "invalid_request"
+
+
 def test_the_outcome_table_is_created_on_an_older_database(tmp_path: Path) -> None:
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     create_pinned_memory_repository(settings)

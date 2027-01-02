@@ -26,6 +26,7 @@ from custom_agents.context_engine.thread_references import (
 from custom_agents.dream_cue_learning import redact_dream_text
 from custom_agents.turn_provenance import neutralize_fence_tags
 from custom_agents.verified_sender import sanitize_single_line_metadata
+from ua_kernel.memory_sensitivity import shown_as_sensitive
 from storage.dream_topic_repository import (
     DreamDecisionRecord,
     DreamEpisodeRecord,
@@ -506,6 +507,7 @@ def _render_topic_history_entry(
         "slug": topic.slug,
         "title": _clean_text(topic.title, max_chars=120),
         "status": topic.status,
+        "sensitive": shown_as_sensitive(topic.sensitivity),
         "summary_text": _clean_multiline(topic.summary_text, max_chars=800),
         "open_loops": [_clean_text(loop, max_chars=160) for loop in topic.open_loops[:10]],
         "tags": [_clean_text(tag, max_chars=48) for tag in topic.tags[:12]],
@@ -815,6 +817,7 @@ def enrich_search_past_threads_with_dream_topics(
                     "slug": topic.slug,
                     "title": _clean_text(topic.title, max_chars=120),
                     "status": topic.status,
+                    "sensitive": shown_as_sensitive(topic.sensitivity),
                     "last_active_at_utc": topic.last_active_at_utc,
                     "active_decisions": (
                         []

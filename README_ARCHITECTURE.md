@@ -1656,33 +1656,39 @@ deleted Objective finds no row and stays undone.
 
 Two kinds of Objective change differ in what they check:
 
-- **Agent edits** (`objectives(action="update_progress")` and
-  `objectives(action="update_status")`) name the version the agent read
-  (`expected_version`). The version (`objective_version` in
-  `custom_messages/records/objectives.py`) is a digest of the fields an agent
+- **Agent edits** (`objectives(action="update_progress")`,
+  `objectives(action="update_status")`, and `objective_tracking`) name the
+  version the agent read (`expected_version`). The version (`objective_version`
+  in `custom_messages/records/objectives.py`) is a digest of the fields an agent
   decides on: title, desired outcome, why, horizon, priority, completion
-  policy, success criteria (without their timestamps), constraints, non-goals
-  and whether the person must confirm. The store checks it in the write
-  transaction and refuses a change from an older read with
-  `changed_since_read`; the tool returns that as a failed result and the
-  agent reads the Objective again. `get`, `list`, `create_objective` and
-  every change return the current version.
-  Progress text, focus and lifecycle status are outside the version: it does
-  not reject two changes to the same such field. Each change updates only its
-  supplied fields on the stored row, under current lifecycle rules. Agent
-  status changes check a person's deletion inside that write transaction;
-  a deletion that began after the tool read the record cannot be reopened.
+  policy, success criteria (without their timestamps), constraints, non-goals,
+  whether the person must confirm, `target_date` (omitted when `None` so
+  pre-upgrade digests stay identical), and `needs` (omitted when empty, without
+  their `updated_at` timestamps). The store checks it in the write transaction
+  and refuses a change from an older read with `changed_since_read`; the tool
+  returns that as a failed result and the agent reads the Objective again.
+  `get`, `list`, `create_objective` and every change return the current
+  version.
+  Progress text, focus, lifecycle status, `measurements`, and `proposals` are
+  outside the version: `measurements` and `proposals` evolve incrementally as
+  scheduled runs report data points or as chat replies arrive and merge by
+  entry id/date in the store while still being tracked per entry in
+  `storage/objective_changes.py` (which detects same-entry concurrent
+  conflicts). Each change updates only its supplied fields on the stored row,
+  under current lifecycle rules. Agent status changes check a person's deletion
+  inside that write transaction; a deletion that began after the tool read the
+  record cannot be reopened.
 - **Trusted bookkeeping** (a task linked when it arrives or as a subtask, the
   review when a linked task ends, a continuation task, plans following their
   tasks, recovery tasks, work-session events, linked schedules and heartbeat
   items, the link flags a lifecycle change records) merges its fields into
   the stored row and names no version, so it is never refused and never
-  erases an edit. The version leaves out exactly these fields, the status and
-  what is recorded with it (satisfaction, confirmation, deletion), owners and
-  timestamps; otherwise every linked task change would refuse the team
-  lead's next edit. Every record field is in one of the two lists
-  (`OBJECTIVE_VERSION_FIELDS`, `OBJECTIVE_BOOKKEEPING_FIELDS`), which a test
-  checks.
+  erases an edit. The version leaves out exactly these fields, `measurements`
+  and `proposals`, the status and what is recorded with it (satisfaction,
+  confirmation, deletion), owners and timestamps; otherwise every linked task
+  change would refuse the team lead's next edit. Every record field is in one
+  of the two lists (`OBJECTIVE_VERSION_FIELDS`, `OBJECTIVE_BOOKKEEPING_FIELDS`),
+  which a test checks.
 
 The version is computed, not stored, so the saved record and the team
 transfer's Objective section are unchanged; it stays the same across restarts
@@ -1815,6 +1821,45 @@ plus task history:
     verified person (`custom_tools.providers._user_scope`) and refuses system or
     unverified tasks, and calls are refused when the requested bank is disabled
     or not hydrated for the calling agent (`enabled` / `hydrate_into_context`).
+  - **Sensitive memories and who reads the chat.** A personal fact and a Dream
+    topic are each `sensitive`, `ordinary` or not reviewed
+    (`ua_kernel/memory_sensitivity.py` holds the vocabulary, the rules for
+    changing a mark and the prompt wording). Prompts show `[sensitive]` beside
+    everything that is not `ordinary`, with one rule under `## User Memory`, and
+    `render_current_request_context` adds who reads the reply. Why a mark and a
+    rule rather than leaving sensitive facts out: in tests an agent that could
+    not see a limit broke it, and one that saw the mark, the chat line and the
+    rule kept to it without giving the reason (`ua-architecture`,
+    `research/2027-01-01-memory-use`). It is a rule for the model, not an access
+    control.
+    - *Chat:* each channel adapter sets `ChannelInboundMessage.private_chat`; it
+      travels as `work.private_chat` (protocol 1.10, only when true) into
+      `GatewayContext.private_chat`. Missing counts as a group, and so does a
+      page opened on another chat's session. Scheduled runs are told the chat is
+      unknown, because the gateway may redirect a result to the person's default
+      chat when it delivers it.
+    - *Marks:* agents propose them with `memory(action="create", sensitivity=...)`
+      and `memory_marks` (`custom_agents/memory_marks.py`), people set them in
+      Settings, with `/usermem mark`, or by telling the team lead
+      (`person_said`, refused outside the person's own message). A task that read
+      outside content marks nothing `ordinary`. The stores enforce that an agent
+      never changes the person's mark and never turns `sensitive` into
+      `ordinary`. A mark is a field of the fact, so changing it is an ordinary
+      replace with an event and a new version. `ordinary` was decided about the
+      words a memory had: an agent's new text for a fact, or a new episode in a
+      topic an agent called `ordinary`, sends the memory back to review.
+    - *Review:* Dream sorts topics without a model, so it cannot judge them.
+      Each of a person's memory review runs counts what has no mark and asks
+      MemReviewAgent to mark it.
+    - *Telling the person:* `tell_person_about_marks` sends one
+      `memories_marked_sensitive` Inbox notice for what agents marked since the
+      last one, and stores `sensitivity_told_at_utc` with each memory, so a
+      notice that failed is sent by a later run.
+    - *Prompt cache:* a memory that becomes sensitive rebuilds the frozen
+      Layer 2 snapshot, so no older unmarked line stays beside the marked one;
+      the other direction is an ordinary delta.
+    - *Not covered:* earlier-thread hints, running work, and personal knowledge
+      pages carry no mark.
   - **Version-bound derived summaries and background summarizing.**
     `pinned_memory_facts_active` stores derived summary and attempt columns
     (`summary_text`, `summary_source_sha256`, `summary_attempt_sha256`,
@@ -2111,7 +2156,14 @@ the newer change nor the request's older instruction wins on its own (coordinati
   or `expired`) lifts escalation for earlier conflicts. Repeated conflicts in a single
   request count too.
 - **Creates and notes.** Creating a record and adding a note overwrite
-  nothing, so they are recorded and never refused by this rule.
+  nothing, so they are recorded and never refused by this rule. Objective
+  measurement appends (adding a point or creating a new series) still check
+  for an overlapping change made since the request started—such as removing
+  the series or changing its name, unit, or target—so a concurrent point
+  cannot resurrect a deleted series or apply under changed semantics; plan
+  step date updates are recorded per step (`plan_steps:<plan_id>:<step_id>`)
+  so concurrent edits to different steps do not collide while two requests
+  moving the same step go to a person decision.
 - **Closed requests.** A request that was stopped or has ended changes
   nothing (`request_closed`). This covers a worker still running after its
   request ended.
@@ -2279,6 +2331,18 @@ for `llm.stream_idle_timeout_seconds` or runs past
 `llm.model_call_timeout_seconds`. The HTTP client timeout alone is not enough,
 since proxy keep-alive pings keep an idle stream's bytes flowing. A stopped call
 is a provider timeout: failover, or a failed task with a plain timeout message.
+A reply the provider reports as ended early is never a finished one. The model
+adapter reports why it ended (`custom_agents.openai_reasoning_responses_model`
+puts an incomplete reply ahead of any tool call in it, and reports a stream that
+closes without a final event as the connection error the SDK raises for a
+dropped connection), and Strands runs no tool call of such a reply. The turn
+fails with `ua_kernel.turn_errors.ModelReplyUnfinished`, raised by `turn_tool_stop`: `invoke_with_tool_stop` for the output limit, and
+`refuse_unfinished_reply` for a safety filter or a full context window, which
+Strands returns like a finished answer. Before the turn fails, it reads a
+correction the person sent in the meantime and calls the model again with it.
+The Strands messages of a failed turn are cleared, so the error itself, which
+the conversation keeps, names the tool calls that did not run; that is how the
+model's next turn knows. UA does not ask the model to continue by itself.
 A main-lane task claims the task manager's main slot
 (`current_in_progress_task_id`) by moving to IN_PROGRESS before its turn; a
 parallel request moves to IN_PROGRESS in its own lane without taking that
@@ -6486,6 +6550,18 @@ tracking) so forged markers cannot shield sibling or oversized blocks, and
 `artifact_manifest_path` only when it resolves to a `manifest.json` file under
 `storage.artifact_root` whose `tool_use_id` matches the block (saving the
 block's raw text to a new artifact otherwise).
+The preview of an oversized result keeps its start and its end, because errors
+and totals are often in the last lines, and images and documents stay in the
+result, except in a failed one, where Anthropic accepts only text. When saving
+fails (`event=tool_result_save_failed`), the per-call limit still holds: the
+model gets a longer preview and is told that the rest cannot be read back.
+Blocks the ingestion step had already saved stay when they fit beside that
+preview; otherwise the model gets only their paths (`saved_parts`). The loss is
+in the task's history like any other replaced result, and a later context
+reduction says that only the shortened form was saved.
+Model providers are sent only a result's `content`, so an MCP answer that holds
+only `structuredContent` gets that data added as text where the agent receives
+it (`custom_agents.sdk.strands.mcp.BrokeredMCPClient`).
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
 (`custom_agents/saved_output_retention.py`). Their readers never retry or make up a
@@ -10583,6 +10659,67 @@ direct database connections or widening trust boundaries:
   `tests/test_history_cleanup.py`, `tests/test_history_cleanup_gateway.py`,
   `tests/test_step8_people_set_standing.py`, `knowledge_ui/tests/*.test.mjs`,
   and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+
+### Protocol 1.9 Objective Tracking and External Workspace Thread Controls
+
+- **Objective and Plan tracking records (`custom_messages/records/objectives.py`, `custom_messages/records/plans.py`, `custom_messages/contracts/task_v1.py`, `storage/objective_changes.py`, `team_transfer/objectives.py`, `team_transfer/schedules.py`):**
+  `ObjectiveRecord` adds optional bounded fields: `target_date` (`YYYY-MM-DD`),
+  `needs` (up to 25 same-owner cross-objective needs with cycle detection
+  serialized under an owner-scoped lifecycle lock), `measurements` (up to 12
+  series of up to 60 dated finite points; newer points thin the oldest, while
+  dates older than the 60-point window are refused), and `proposals` (up to 12
+  conversational choices with 2–4 options each; pruning oldest closed when full
+  and refusing if all 12 are open). `PlanStepRecord` and `ExecutionPlanItem`
+  add optional `expected_start`, `expected_end` (`YYYY-MM-DD`, never guessed),
+  `started_at` (first real start), and `ended_at` (real terminal time). Team
+  transfer bumps `objectives` to schema version `2` and `schedules` to `15`
+  with identity upgrades from prior versions.
+- **Lead tooling (`custom_tools/providers/objectives.py`, `custom_agents/task_manager_objectives.py`, `custom_agents/task_manager_plans.py`, `ua_definitions/access/tools/functions.yaml`):**
+  Adds `objective_tracking` under `fn:objectives` (`write` level) with actions
+  `set_target_date`, `upsert_need`, `remove_need`, `record_measurement`,
+  `remove_measurement` (whole series or one `point_date`), `upsert_proposal`
+  (deduplicating identical repeated open questions, refusing mismatched edits
+  without `proposal_id`, and allowing withdrawing or answering
+  open proposals on closed Objectives), and `set_step_dates`, plus optional
+  `target_date` on `create_objective` and `expected_start`/`expected_end` on
+  `activate_plan_execution` and `update_execution_plan_step`. `objectives` tool
+  replies return compact measurement summaries by default (and full points for
+  one named series via `objectives(action="get", measurement=...)`), and
+  tracking activity events carry only the changed fields. For plans that are
+  not activated, steps stay in the task's `execution_digest.plan_items` and
+  `set_step_dates` updates them through `upsert_execution_plan_item` (saving
+  the task's runtime state and syncing it to the plan) after running the
+  request and change-ledger checks in the objective coordinator. For activated
+  plans, steps live in `PlanRecord.plan_steps` in the plan store and
+  `set_step_dates` updates the target step inside the existing Objective
+  lifecycle lock without touching any task. Existing task and plan paths take
+  no new locks. Tracking mutations never alter
+  `ObjectiveStatus`, never decide access, and never start or stop work.
+- **Additive Protocol `1.9` wire contract and Gateway hydration (`contracts/messages/v1/`, `team_services/objectives.py`, `assistant_gateway/application/operational_control.py`, `assistant_gateway/application/website_services.py`):**
+  Bumps Protocol 1 to `1.9` with optional fields only (keeping `1.8` and `1.9`
+  mutually compatible; decimal measurement values/targets travel as canonical
+  `decimal_string`). `objectives.list.reply` carries `created_at`,
+  `satisfied_at`, `target_date`, `next_scheduled_run` (derived from enabled
+  linked schedules and active work policy), `needs` (annotated with
+  `target_missing`), `measurements`, `proposals`, and enriched `subgoals[]`
+  (`order_index`, `depends_on_step_ids`, `expected_start`, `expected_end`,
+  `started_at`, `ended_at`, `created_at`, `updated_at`). The gateway resolves
+  `root_session_key` and `root_session_status` from `root_conversation_id` (and
+  `created_by_task_id` for `spawn_task` Objectives) strictly within the same
+  owner and Web Chat channel, failing closed on ownership errors.
+- **External Workspace API thread controls and SSE journal (`assistant_gateway/interactive_apps/website_handlers/workspace_api.py`, `workspace_auth.py`, `workspace_events.py`, `conversation.py`, `docs/workspace-api.md`):**
+  Adds informational `capabilities` to `/api/workspace/auth` and
+  `/api/workspace/session`; `GET /api/workspace/sessions?view=archived`
+  (newest-first keyset-paginated ordinary archived Web Chat threads) with
+  `truncated` always returned (`true` or `false`) on both active and archived
+  session lists; thread
+  `PATCH /api/workspace/sessions/{session_id}`, `POST .../archive`,
+  `POST .../restore`, `GET .../live-progress`, and Web-Chat-scoped
+  `GET /api/workspace/attachments/{attachment_id}`; `default_session_key`
+  skipping empty pinned delivery threads and falling back to the newest
+  ordinary archived Web Chat thread when no active thread exists; and a 1 MiB
+  per-user byte cap (`MAX_STATE_EVENT_BYTES_PER_USER`) alongside the 1000-event
+  cap on the SSE state journal.
 
 ### Protocol 1.8 Dual-Topology Context Profiles, Fresh Seeded Worker Handoff Packets, Peer Exchange Ledger, and Research Sources Brief
 

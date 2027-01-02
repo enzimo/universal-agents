@@ -58,6 +58,17 @@
                 "minLength": 1,
                 "maxLength": 4000,
                 "description": "Read-only summary shown in compact prompt hydration when bound to the current fact text."
+              },
+              "sensitivity": {
+                "$ref": "../common.schema.json#/$defs/memory_sensitivity"
+              },
+              "marked_by": {
+                "type": "string",
+                "enum": [
+                  "person",
+                  "agent"
+                ],
+                "description": "Who set sensitivity: the person, or an agent whose suggestion the person can change."
               }
             },
             "required": [

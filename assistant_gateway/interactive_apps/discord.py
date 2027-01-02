@@ -547,6 +547,7 @@ class DiscordInteractiveApp(BaseInteractiveApp):
             message_id=str(getattr(message, "id", "")),
             session_key=session.session_key,
             attachments=attachments,
+            private_chat=_is_direct_message(message),
         )
         logger.info(
             "Discord inbound to manager: user_id=%s chat_id=%s thread_id=%s message_id=%s session=%s attachment_count=%d preview=%r",
@@ -687,6 +688,7 @@ class DiscordInteractiveApp(BaseInteractiveApp):
             thread_id=thread_id,
             text=normalized_text,
             message_id=str(getattr(message, "id", "")),
+            private_chat=_is_direct_message(message),
         )
         active_session = self.application.get_active_session(
             channel_name=self.channel_name,

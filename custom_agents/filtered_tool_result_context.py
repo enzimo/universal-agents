@@ -26,10 +26,12 @@ from custom_agents.tool_result_hygiene import (
     DEFAULT_FILTER_CONFIG,
     DEFAULT_PRESERVE_HEAD_TOKENS,
     DEFAULT_PRESERVE_TAIL_TOKENS,
+    SAVED_SHORTENED_RESULT_MESSAGE,
     build_hygiene_replacement_payload,
     parse_managed_replacement,
     positive_int,
 )
+from custom_agents.turn_provenance import UNSAVED_RESULT_STATUS
 from ua_kernel.ports.agent_tools_runtime import WorkspaceArtifactStorageHandle
 from access_catalog.tool_use_unwrap import unwrap_tool_use
 
@@ -80,6 +82,18 @@ def merge_inner_loop_context_config(config: Optional[Dict[str, Any]]) -> Dict[st
         return result
 
     return merge(DEFAULT_INNER_LOOP_CONTEXT_CONFIG, dict(config or {}))
+
+
+def _is_shortened_without_saving(text: str) -> bool:
+    """Whether ``text`` stands for a result whose full content was lost, or already replaced such a text."""
+
+    try:
+        payload = json.loads(text) if text.lstrip().startswith("{") else None
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(payload, dict) and (
+        payload.get("status") == UNSAVED_RESULT_STATUS or payload.get("message") == SAVED_SHORTENED_RESULT_MESSAGE
+    )
 
 
 @dataclass
@@ -947,6 +961,8 @@ class FilteredToolResultConversationManager(ConversationManager):
             original_chars=original_chars,
             original_tokens=original_tokens,
         )
+        if _is_shortened_without_saving(text):
+            payload["message"] = SAVED_SHORTENED_RESULT_MESSAGE
         return json.dumps(payload, indent=2, sort_keys=True)
 
     def _verified_replacement_metadata(

@@ -17,12 +17,28 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+import math
+import re
+from datetime import date, datetime, timezone
+from decimal import Decimal, DecimalException
 from enum import StrEnum
 from typing import Any, Mapping, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import TypeAliasType
+
+CALENDAR_DATE_PATTERN = re.compile(
+    r"^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+)
+DECIMAL_STRING_PATTERN = re.compile(
+    r"^-?(?:0|[1-9][0-9]{0,15})(?:\.[0-9]{1,8})?$"
+)
+RECORD_ID_MAX_LENGTH = 128
+RECORD_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z")
+MAX_FINITE_NUMBER = 1e15
+MAX_FINITE_NUMBER_DECIMAL = Decimal("1000000000000000")
+MAX_DECIMAL_PLACES = 8
+_MAX_NUMERIC_TEXT_LENGTH = 64
 
 # JSON a contract attribute may hold. Floats are left out on purpose: their
 # text form differs between languages, which would change digests.
@@ -78,6 +94,199 @@ def contract_sha256(value: BaseModel | Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_contract_json(value).encode("utf-8")).hexdigest()
 
 
+def validate_calendar_date(
+    value: Optional[str], *, field_name: str = "date"
+) -> Optional[str]:
+    """Validate an optional ISO calendar date (``YYYY-MM-DD``, years 1970-9999)."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be an ISO calendar date string (YYYY-MM-DD)")
+    text = value.strip()
+    if not text:
+        return None
+    if not CALENDAR_DATE_PATTERN.match(text):
+        raise ValueError(
+            f"{field_name} must be a valid ISO calendar date (YYYY-MM-DD, years 1970-9999), got {text!r}"
+        )
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name} is not a real calendar date: {text!r}"
+        ) from exc
+    if parsed.year < 1970 or parsed.year > 9999:
+        raise ValueError(
+            f"{field_name} year must be between 1970 and 9999, got {parsed.year}"
+        )
+    return text
+
+
+def require_calendar_date(value: Any, *, field_name: str = "date") -> str:
+    """Validate a required ISO calendar date (``YYYY-MM-DD``, years 1970-9999)."""
+
+    validated = validate_calendar_date(value, field_name=field_name)
+    if validated is None:
+        raise ValueError(f"{field_name} is required and must be an ISO calendar date (YYYY-MM-DD)")
+    return validated
+
+
+def validate_date_range(
+    start: Optional[str],
+    end: Optional[str],
+    *,
+    start_name: str = "expected_start",
+    end_name: str = "expected_end",
+) -> None:
+    """Require ``start <= end`` when both ISO calendar dates are set."""
+
+    if start is not None and end is not None and start > end:
+        raise ValueError(f"{start_name} ({start}) cannot be after {end_name} ({end})")
+
+
+def validate_record_id(
+    value: Any, *, field_name: str = "id"
+) -> Optional[str]:
+    """Validate an optional Protocol 1 ``record_id`` (1-128 chars, ``[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}``)."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    text = value.strip()
+    if not text:
+        return None
+    if not RECORD_ID_PATTERN.match(text):
+        raise ValueError(
+            f"{field_name} must be a valid record id (1-{RECORD_ID_MAX_LENGTH} characters matching "
+            f"[A-Za-z0-9][A-Za-z0-9._:@-]*, no spaces), got {text!r}"
+        )
+    return text
+
+
+def require_record_id(value: Any, *, field_name: str = "id") -> str:
+    """Validate a required Protocol 1 ``record_id``."""
+
+    validated = validate_record_id(value, field_name=field_name)
+    if validated is None:
+        raise ValueError(f"{field_name} must not be empty")
+    return validated
+
+
+def _decimal_places(dec: Decimal) -> int:
+    """Count exact significant fractional digits without depending on Decimal context limits."""
+
+    tup = dec.as_tuple()
+    if not isinstance(tup.exponent, int):
+        raise ValueError("non-finite decimal")
+    if tup.exponent >= 0 or all(digit == 0 for digit in tup.digits):
+        return 0
+    trailing_zeros = 0
+    for digit in reversed(tup.digits):
+        if digit == 0:
+            trailing_zeros += 1
+        else:
+            break
+    return max(0, -tup.exponent - trailing_zeros)
+
+
+def validate_finite_number(
+    value: Any, *, field_name: str = "value", allow_none: bool = False
+) -> Optional[float]:
+    """Validate a finite numeric value representable exactly as a Protocol 1.9 ``decimal_string``.
+
+    Refuses booleans, NaN, infinities, underscores, magnitudes above ``1e15``, and values with
+    more than 8 significant decimal places (so stored values match wire ``decimal_string``
+    values without silently collapsing tiny numbers like ``3e-9`` to ``0``).
+    """
+
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{field_name} must be a finite number")
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite number, not a boolean")
+    if isinstance(value, int):
+        dec = Decimal(value)
+        if dec.copy_abs() > MAX_FINITE_NUMBER_DECIMAL:
+            raise ValueError(
+                f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
+            )
+        num = float(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value) or abs(value) > MAX_FINITE_NUMBER:
+            raise ValueError(
+                f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
+            )
+        dec = Decimal(str(value))
+        num = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            if allow_none:
+                return None
+            raise ValueError(f"{field_name} must be a finite number")
+        if "_" in text:
+            raise ValueError(f"{field_name} must be a finite number without underscores, got {value!r}")
+        if len(text) > _MAX_NUMERIC_TEXT_LENGTH:
+            raise ValueError(f"{field_name} text is too long to be a valid finite number")
+        try:
+            dec = Decimal(text)
+            is_finite = dec.is_finite()
+            too_large = is_finite and dec.copy_abs() > MAX_FINITE_NUMBER_DECIMAL
+        except (DecimalException, ArithmeticError) as exc:
+            raise ValueError(f"{field_name} must be a finite number, got {value!r}") from exc
+        if not is_finite or too_large:
+            raise ValueError(
+                f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
+            )
+        if _decimal_places(dec) > MAX_DECIMAL_PLACES:
+            raise ValueError(
+                f"{field_name} can have at most {MAX_DECIMAL_PLACES} decimal places, got {value!r}; "
+                "round the value or choose a smaller unit"
+            )
+        try:
+            num = float(text)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"{field_name} must be a finite number, got {value!r}") from exc
+    else:
+        raise ValueError(f"{field_name} must be a finite number, got {type(value).__name__}")
+    if not math.isfinite(num) or abs(num) > MAX_FINITE_NUMBER:
+        raise ValueError(
+            f"{field_name} must be finite and within +/-{MAX_FINITE_NUMBER:g}, got {value!r}"
+        )
+    if _decimal_places(dec) > MAX_DECIMAL_PLACES:
+        raise ValueError(
+            f"{field_name} can have at most {MAX_DECIMAL_PLACES} decimal places, got {value!r}; "
+            "round the value or choose a smaller unit"
+        )
+    # Also ensure the float representation itself does not exceed 8 decimals.
+    num_dec = Decimal(str(num))
+    if _decimal_places(num_dec) > MAX_DECIMAL_PLACES:
+        raise ValueError(
+            f"{field_name} can have at most {MAX_DECIMAL_PLACES} decimal places, got {value!r}; "
+            "round the value or choose a smaller unit"
+        )
+    return 0.0 if num == 0.0 else num
+
+
+def format_decimal_string(value: Any, *, field_name: str = "value") -> str:
+    """Format a finite numeric value as a canonical Protocol 1.9 ``decimal_string`` (up to 8 decimals)."""
+
+    num = validate_finite_number(value, field_name=field_name, allow_none=False)
+    assert num is not None
+    dec = Decimal(str(num))
+    text = format(dec, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in {"-0", ""}:
+        text = "0"
+    if not DECIMAL_STRING_PATTERN.match(text):
+        raise ValueError(f"{field_name} formatted value {text!r} does not match decimal_string")
+    return text
+
+
 def _normalize_json_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
     """Return deterministic JSON data; floats are refused (see ``ContractJsonValue``)."""
 
@@ -129,12 +338,25 @@ class PrincipalDescriptorV1(ContractModel):
 
 
 __all__ = [
+    "CALENDAR_DATE_PATTERN",
     "ContractJsonValue",
     "ContractModel",
+    "DECIMAL_STRING_PATTERN",
+    "MAX_DECIMAL_PLACES",
+    "MAX_FINITE_NUMBER",
     "PermissionRisk",
     "PrincipalDescriptorV1",
     "PrincipalType",
+    "RECORD_ID_MAX_LENGTH",
+    "RECORD_ID_PATTERN",
     "canonical_contract_json",
     "contract_sha256",
+    "format_decimal_string",
+    "require_calendar_date",
+    "require_record_id",
     "utc_now",
+    "validate_calendar_date",
+    "validate_date_range",
+    "validate_finite_number",
+    "validate_record_id",
 ]

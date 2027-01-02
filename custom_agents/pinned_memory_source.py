@@ -93,6 +93,8 @@ DEFAULT_DATABASE_PATH = STORAGE_DEFAULTS.task_history_db_path.value
 # The lead agent type whose per-type overrides a config.yaml applied to the
 # manager store in earlier versions.
 OLD_LEAD_AGENT_TYPE = TEAM_ARCHITECT_AGENT_TYPE
+# Who may hear a fact, and who said so (ua_kernel.memory_sensitivity); read when the instance has them.
+_MARK_COLUMNS = ("sensitivity", "sensitivity_set_by")
 # The 23 base columns present in pinned_memory_facts_active since 0.1.0.
 # Derived summary columns added later are omitted so read-only exports
 # against earlier databases without those columns keep working.
@@ -454,17 +456,34 @@ def _has_table(conn: Any, source: ExportSource, table: str) -> bool:
     return conn.execute(query, (table,)).fetchone() is not None
 
 
+def _has_marks(conn: Any, source: ExportSource) -> bool:
+    """Whether the instance already stores who may hear a fact (``_MARK_COLUMNS``)."""
+
+    if source.backend == STORAGE_BACKEND_SQLITE:
+        names = {row[1] for row in conn.execute(f"PRAGMA table_info({FACTS_TABLE})").fetchall()}
+    else:
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT attname FROM pg_attribute WHERE attrelid = to_regclass(%s) AND attnum > 0 AND NOT attisdropped",
+                (FACTS_TABLE,),
+            ).fetchall()
+        }
+    return names.issuperset(_MARK_COLUMNS)
+
+
 def _unexpired_facts(conn: Any, source: ExportSource) -> list[PinnedMemoryFactRow]:
     """The same facts as ``PinnedMemoryRepository.list_unexpired_facts``, by explicit columns."""
 
+    columns = (*_FACT_COLUMNS, *(_MARK_COLUMNS if _has_marks(conn, source) else ()))
     rows = conn.execute(
-        f"SELECT {', '.join(_FACT_COLUMNS)} FROM {FACTS_TABLE} "
+        f"SELECT {', '.join(columns)} FROM {FACTS_TABLE} "
         f"WHERE invalid_after_utc IS NULL OR invalid_after_utc > {_bind(source)} "
         "ORDER BY bank ASC, team_id ASC, canonical_user_id ASC, memory_id ASC",
         (utc_now_iso(),),
     ).fetchall()
     # SQLite rows are tuples and PostgreSQL rows index by position too.
-    return [PinnedMemoryFactRow(**{name: row[index] for index, name in enumerate(_FACT_COLUMNS)}) for row in rows]
+    return [PinnedMemoryFactRow(**{name: row[index] for index, name in enumerate(columns)}) for row in rows]
 
 
 @dataclass(frozen=True)

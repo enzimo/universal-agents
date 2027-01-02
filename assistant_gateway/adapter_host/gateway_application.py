@@ -197,6 +197,7 @@ class GatewayAdapterRequestHandler(AdapterHostRequestHandler):
             reply_to_message_id=message.reply_to_external_message_id,
             replied_message=replied_message_from_wire(message.replied_message),
             session_key=session.session_key,
+            private_chat=message.private_chat,
         )
         try:
             attachments = self._save_uploads(message, session=session)
