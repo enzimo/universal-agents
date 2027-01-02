@@ -61,7 +61,7 @@ from typing import Any
 from strands.types.exceptions import MaxTokensReachedException
 
 from custom_agents._ports import TOOL_STOP_PORT
-from custom_agents.runtime_guardrails import CUT_OFF_TOOLS_STATE_KEY
+from custom_agents.runtime_guardrails import CUT_OFF_TOOLS_STATE_KEY, tool_names_in_reply
 from ua_kernel.ports.tool_stop import (
     BACKGROUND_KILL_GRACE_SECONDS,
     BACKGROUND_TERM_GRACE_SECONDS,
@@ -167,7 +167,7 @@ def refuse_unfinished_reply(result: Any, tool_stop: ToolStopHandle, logger: logg
 
     stop_reason = str(getattr(result, "stop_reason", None) or "")
     if stop_reason in UNFINISHED_REPLY_MESSAGES:
-        raise _unfinished_reply(stop_reason, tool_stop, logger)
+        raise _unfinished_reply(stop_reason, tool_stop, logger, tool_names_in_reply(getattr(result, "message", None)))
 
 
 def _unfinished_reply(

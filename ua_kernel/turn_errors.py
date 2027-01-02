@@ -54,6 +54,9 @@ _REPLY_OUTPUT_LIMIT_MESSAGE = (
     "The model reached its output limit before completing this request. "
     "Please retry with a smaller request or split it into steps."
 )
+_REPLY_MALFORMED_MESSAGE = (
+    "The model's reply was broken, so the reply was not used. Send the request again."
+)
 OUTPUT_LIMIT_STOP_REASON = "max_tokens"
 # The Strands stop reasons of a reply the provider ended early.
 UNFINISHED_REPLY_MESSAGES = MappingProxyType({
@@ -62,6 +65,9 @@ UNFINISHED_REPLY_MESSAGES = MappingProxyType({
     "guardrail_intervened": _REPLY_FILTERED_MESSAGE,
     "refusal": _REPLY_FILTERED_MESSAGE,
     "model_context_window_exceeded": _REPLY_OUT_OF_ROOM_MESSAGE,
+    # Bedrock's own reasons, which Strands passes on as they are.
+    "malformed_model_output": _REPLY_MALFORMED_MESSAGE,
+    "malformed_tool_use": _REPLY_MALFORMED_MESSAGE,
 })
 
 
@@ -77,7 +83,7 @@ class ModelReplyUnfinished(RuntimeError):
     def __init__(self, stop_reason: str, cut_off_tools: Sequence[str] = ()) -> None:
         message = UNFINISHED_REPLY_MESSAGES[stop_reason]
         if cut_off_tools:
-            message += f" These tool calls were cut off and did not run: {', '.join(cut_off_tools)}."
+            message += f" These tool calls did not run: {', '.join(cut_off_tools)}."
         super().__init__(message)
         self.stop_reason = stop_reason
 
