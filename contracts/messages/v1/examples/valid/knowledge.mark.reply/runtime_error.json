@@ -2,7 +2,7 @@
   "protocol": "1.11",
   "kind": "knowledge.mark.reply",
   "message_id": "01928f3a-7b2c-7000-8000-000000011109",
-  "idempotency_key": "knowledge.mark.reply:izz14vkcv35ZxTH3GBtWeREPGumjr1uBNhqGgQTnrcw",
+  "idempotency_key": "knowledge.mark.reply:uZ7yJpGCxmb0d8ZNqcpT8ROvuMPjtK3DzwZTmozM7Aw",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -26,7 +26,7 @@
     "outcome": "runtime_error",
     "message": "The knowledge store could not complete this operation."
   },
-  "causation_id": "01928f3a-7b2c-7473-8000-000000000473",
+  "causation_id": "01928f3a-7b2c-7000-8000-000000011101",
   "body_digest": "Gne6ATwmHWE__FaZcmugz9MnEDIbqrhD6Fid5rw7QkE",
-  "signature": "ITK3pGdKzju0AvRpzzb9vKBUnqMf1dly6jtyNBTfP8kI7-mnl6euMQFbjYOoyipAMK9Fzo_6D_klebunGryDCQ"
+  "signature": "8kJ7hpCZek3Nb7DGWc2_Z3kqYrGBDdVaJlZUjR3MloksyetChGsqBriJXjY7X-yTEs83Eu23zKKLUJHGOH5ECg"
 }

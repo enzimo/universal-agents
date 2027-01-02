@@ -2,7 +2,7 @@
   "protocol": "1.11",
   "kind": "knowledge.mark.reply",
   "message_id": "01928f3a-7b2c-7000-8000-000000011103",
-  "idempotency_key": "knowledge.mark.reply:izz14vkcv35ZxTH3GBtWeREPGumjr1uBNhqGgQTnrcw",
+  "idempotency_key": "knowledge.mark.reply:uZ7yJpGCxmb0d8ZNqcpT8ROvuMPjtK3DzwZTmozM7Aw",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -26,7 +26,7 @@
     "outcome": "not_found",
     "message": "The requested page, revision, note or contribution was not found."
   },
-  "causation_id": "01928f3a-7b2c-7473-8000-000000000473",
+  "causation_id": "01928f3a-7b2c-7000-8000-000000011101",
   "body_digest": "D32h1Y8tDHiciQc7Rob3bs-oWzKJVXDTwPLTf0pz4c0",
-  "signature": "nBYI2pyUGRhA1Mk8ja65APx4WzcaMqe7RF-soozdTsXxihJCm6_zO62rdrQyOcJkXNuvwp98N7eii1YxakUXCg"
+  "signature": "gBFLULVZAOFgdDiL_9XijtE_6_Lz73CCwVFpfH4XeBZHYN4EQ5fKRyVwa9Drhah23nU3E3VO8fu6Ah8-PURADA"
 }

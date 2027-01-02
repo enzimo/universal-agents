@@ -2,7 +2,7 @@
   "protocol": "1.11",
   "kind": "knowledge.mark.reply",
   "message_id": "01928f3a-7b2c-7000-8000-000000011107",
-  "idempotency_key": "knowledge.mark.reply:izz14vkcv35ZxTH3GBtWeREPGumjr1uBNhqGgQTnrcw",
+  "idempotency_key": "knowledge.mark.reply:uZ7yJpGCxmb0d8ZNqcpT8ROvuMPjtK3DzwZTmozM7Aw",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -26,7 +26,7 @@
     "outcome": "invalid_request",
     "message": "A new page needs a title and body."
   },
-  "causation_id": "01928f3a-7b2c-7473-8000-000000000473",
+  "causation_id": "01928f3a-7b2c-7000-8000-000000011101",
   "body_digest": "r2N0iqG4445IwxCujxflMtu6KL7i6x4ZSKXJUygw0PM",
-  "signature": "PsdTwbctSM9TzsDYwG9xKPOe11DrYPzeaChBBbpHrEOOBUoDtoQSKKNrFx2M3d6PlutWWihQSk_2GDH8yz7-Aw"
+  "signature": "bd7BnfocgfPLfcRkIzQoWNPV6O6uRmEpf5rTzltlNbOXAY2oQQdMrXmkcigfelelCTKO4JI2RYttNUy6P3B-Cg"
 }

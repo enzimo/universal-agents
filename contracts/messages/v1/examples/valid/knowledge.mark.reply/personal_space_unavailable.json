@@ -2,7 +2,7 @@
   "protocol": "1.11",
   "kind": "knowledge.mark.reply",
   "message_id": "01928f3a-7b2c-7000-8000-000000011106",
-  "idempotency_key": "knowledge.mark.reply:izz14vkcv35ZxTH3GBtWeREPGumjr1uBNhqGgQTnrcw",
+  "idempotency_key": "knowledge.mark.reply:uZ7yJpGCxmb0d8ZNqcpT8ROvuMPjtK3DzwZTmozM7Aw",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -26,7 +26,7 @@
     "outcome": "personal_space_unavailable",
     "message": "Personal pages require work for a person."
   },
-  "causation_id": "01928f3a-7b2c-7473-8000-000000000473",
+  "causation_id": "01928f3a-7b2c-7000-8000-000000011101",
   "body_digest": "NwxsK5dNebv3ykvN0abexjOBm7iXMmOfIL2y1zsyhxo",
-  "signature": "VekOO7YBBzjaLIO5ixkAPL2tAKLToFSAsPVjyEFYF80IiMATlBPejZtTUBbYcTb2dbn7cVRy2sn2Jq3EUer4DQ"
+  "signature": "QXQT-ttrYiBGOptPJQhCN_PoY8xHL2I1EZ9nP0rpcPD_cKwgLNCW1Np72qzADDlTEywF2E4-MyUQ1gbjgq2mDA"
 }

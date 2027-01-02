@@ -2,7 +2,7 @@
   "protocol": "1.11",
   "kind": "knowledge.mark.reply",
   "message_id": "01928f3a-7b2c-7000-8000-000000011102",
-  "idempotency_key": "knowledge.mark.reply:izz14vkcv35ZxTH3GBtWeREPGumjr1uBNhqGgQTnrcw",
+  "idempotency_key": "knowledge.mark.reply:uZ7yJpGCxmb0d8ZNqcpT8ROvuMPjtK3DzwZTmozM7Aw",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -126,7 +126,7 @@
       "record_digest": "0f1e2d3c4b5a6978"
     }
   },
-  "causation_id": "01928f3a-7b2c-7473-8000-000000000473",
+  "causation_id": "01928f3a-7b2c-7000-8000-000000011101",
   "body_digest": "sj9LWSRVAnjKDf4Sx1GQteXbfY0qk8rUwBDteiU3Ow8",
-  "signature": "Sq03wJW_FGhJK8TnDbYwChEOGQq8h3vgGtZWTnLaKcZyGq1IboDBM5IC-rZhMZ7KKzONgA0IHntHBx3mcujEAw"
+  "signature": "c_75Zk7se1E95KQl8b1KO5dHHcTOX7yRPBDXm1p--_Ac9Cr9H8Agzb_r1o8iwISHcyJB4r8bfsrk7i_iJqM5Dg"
 }

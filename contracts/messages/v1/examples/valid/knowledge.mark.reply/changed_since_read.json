@@ -2,7 +2,7 @@
   "protocol": "1.11",
   "kind": "knowledge.mark.reply",
   "message_id": "01928f3a-7b2c-7000-8000-000000011108",
-  "idempotency_key": "knowledge.mark.reply:izz14vkcv35ZxTH3GBtWeREPGumjr1uBNhqGgQTnrcw",
+  "idempotency_key": "knowledge.mark.reply:uZ7yJpGCxmb0d8ZNqcpT8ROvuMPjtK3DzwZTmozM7Aw",
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
@@ -27,7 +27,7 @@
     "message": "This page changed after it was read. Read revision 4 before trying again.",
     "current_version": "4"
   },
-  "causation_id": "01928f3a-7b2c-7473-8000-000000000473",
+  "causation_id": "01928f3a-7b2c-7000-8000-000000011101",
   "body_digest": "jiJZgmeL3qBcc4-D5bBVyRmQZTnqvZDjvyIli3siUxo",
-  "signature": "1JY-ptO7h8fbUJjHcTr8D-fq1Jsb7kRebULvtmEnFAzt7R6D8e7WByVv7ekwoTutfDfuNdyqoMCmwibTPtNNCw"
+  "signature": "5UQF-amTTssuX0DOIuP5XTJmMMmT7i8k1OFA1BngkSBR9-NAKjwMiEA6Zwzt1wimBBYu-sEhdjxftXp67MYkBQ"
 }
