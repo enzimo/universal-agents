@@ -25,7 +25,7 @@ Every template file belongs to one of three tiers in `.template-version.json`:
 |---|---|---|
 | `managed` | `scripts/*`, `tests/*`, `.githooks/*`, `.github/workflows/personal-details.yml`, `docs/*`, `TEMPLATE_CHANGELOG.md` | Updated cleanly when unmodified, or 3-way merged via `git merge-file` if edited locally. |
 | `hybrid` | `AGENTS.md`, `CONTRIBUTING.md`, `.gitignore`, `.personal-details-allowlist`, `ui/DESIGN.md` | 3-way merged when a base version is available; conflicts or 2-way differences are flagged for agent and user review rather than overwritten. |
-| `starter` | `README.md`, `QUICKSTART.md`, `TODO.md`, `GOTCHAS.md` | Skipped by default once a project starts; listed in the update summary only for awareness unless `--include-starter` is passed. |
+| `starter` | `README.md`, `QUICKSTART.md`, `TODO.md`, `GOTCHAS.md`, `LICENSE` | Skipped by default once a project starts; listed in the update summary only for awareness unless `--include-starter` is passed. |
 
 ### Protecting project removals and customizations
 
