@@ -97,6 +97,62 @@ test("sidecar refuses a distrusted gRPC bundle before loading Spectrum", () => {
   assert.doesNotMatch(result.stderr, /test-secret|test-token/);
 });
 
+test("sidecar refuses non-loopback bind host and invalid port before loading Spectrum", () => {
+  const badBind = spawnSync(process.execPath, [new URL("./index.mjs", import.meta.url).pathname], {
+    env: {
+      ...process.env,
+      PHOTON_PROJECT_ID: "test-project",
+      PHOTON_PROJECT_SECRET: "test-secret",
+      PHOTON_SIDECAR_TOKEN: "test-token",
+      PHOTON_SIDECAR_BIND: "0.0.0.0",
+    },
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  assert.equal(badBind.status, 2, badBind.stderr);
+  assert.match(badBind.stderr, /PHOTON_SIDECAR_BIND must be a loopback address/);
+  assert.doesNotMatch(badBind.stderr, /test-secret|test-token/);
+
+  const badPort = spawnSync(process.execPath, [new URL("./index.mjs", import.meta.url).pathname], {
+    env: {
+      ...process.env,
+      PHOTON_PROJECT_ID: "test-project",
+      PHOTON_PROJECT_SECRET: "test-secret",
+      PHOTON_SIDECAR_TOKEN: "test-token",
+      PHOTON_SIDECAR_PORT: "not-a-port",
+    },
+    encoding: "utf8",
+    timeout: 10000,
+  });
+  assert.equal(badPort.status, 2, badPort.stderr);
+  assert.match(badPort.stderr, /PHOTON_SIDECAR_PORT must be an integer/);
+  assert.doesNotMatch(badPort.stderr, /test-secret|test-token/);
+});
+
+test("loadBlockedRoots fails closed on corrupt or malformed distrusted root manifests and directory gRPC paths", () => {
+  const corrupt = join(directory, "corrupt.json");
+  writeFileSync(corrupt, "{not json");
+  const empty = join(directory, "empty.json");
+  writeFileSync(empty, "[]");
+  const badHash = join(directory, "bad-hash.json");
+  writeFileSync(badHash, JSON.stringify([{ name: "bad", sha256: "not-hex" }]));
+  const missingHash = join(directory, "missing-hash.json");
+  writeFileSync(missingHash, JSON.stringify([{ name: "missing" }]));
+  for (const manifest of [corrupt, empty, badHash, missingHash]) {
+    const result = run(`
+      import { loadBlockedRoots } from ${JSON.stringify(moduleUrl)};
+      loadBlockedRoots(${JSON.stringify(manifest)});
+    `);
+    assert.notEqual(result.status, 0, `expected ${manifest} to fail`);
+    assert.match(result.stderr, /distrusted_roots\.json|JSON/);
+  }
+
+  const dirResult = run("configureTrustStore();", {
+    GRPC_DEFAULT_SSL_ROOTS_FILE_PATH: directory,
+  });
+  assert.notEqual(dirResult.status, 0, dirResult.stderr);
+});
+
 test("opaque OpenSSL defaults are refused before replacing their private CA trust", () => {
   const result = run(`
     import assert from "node:assert/strict";

@@ -2,6 +2,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import stat
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,7 +24,10 @@ from custom_messages.contracts.runtime_v1 import (
     RUNTIME_RESTART_REQUEST_SCHEMA_VERSION,
 )
 from id_generation import new_id
-from assistant_gateway.interactive_apps.website_support import LOGGER
+from assistant_gateway.interactive_apps.website_support import (
+    LOGGER,
+    enforce_same_origin_if_present,
+)
 from .operations import WebsiteConfigurationHandlersOperations
 
 
@@ -38,6 +44,14 @@ class WebsiteConfigurationHandlers:
         self._logger = logger or LOGGER
         self.environment = environment
 
+    @staticmethod
+    def _no_store_json_response(payload: dict[str, Any], *, status: int = 200) -> web.Response:
+        response = web.json_response(payload, status=status)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
     async def _handle_config_editor_get_config(
         self, request: web.Request
     ) -> web.Response:
@@ -45,12 +59,16 @@ class WebsiteConfigurationHandlers:
         config_path = self._instance_config_path()
         if not config_path.is_file():
             raise web.HTTPNotFound(text="instance_config.yaml is unavailable.")
-        content = config_path.read_bytes()
-        return web.json_response(
+        try:
+            content = config_path.read_bytes()
+            decoded = content.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise web.HTTPBadRequest(text="instance_config.yaml could not be read as UTF-8 text.") from exc
+        return self._no_store_json_response(
             {
                 "status": "ok",
                 "path": str(config_path),
-                "content": content.decode("utf-8"),
+                "content": decoded,
                 "revision": config_revision(content),
                 "backups": self._list_instance_config_backups(),
             }
@@ -59,9 +77,17 @@ class WebsiteConfigurationHandlers:
     async def _handle_config_editor_save_config(
         self, request: web.Request
     ) -> web.Response:
+        enforce_same_origin_if_present(
+            request,
+            self.environment,
+            error_text="Cross-origin configuration changes are not allowed.",
+        )
         self.operations._require_bootstrap_web_chat_session(request)
         payload = await self.operations._json_payload(request)
-        content = str(payload.get("content") or "")
+        raw_content = payload.get("content")
+        if raw_content is not None and not isinstance(raw_content, str):
+            raise web.HTTPBadRequest(text="instance_config.yaml content must be a string.")
+        content = str(raw_content or "")
         self._validate_instance_config_text(content)
         config_path = self._instance_config_path()
         if not config_path.is_file():
@@ -75,7 +101,7 @@ class WebsiteConfigurationHandlers:
             event_logger=self._logger,
             preserve_paths=(backup_path,),
         )
-        return web.json_response(
+        return self._no_store_json_response(
             {
                 "status": "ok",
                 "path": str(config_path),
@@ -95,13 +121,21 @@ class WebsiteConfigurationHandlers:
         return web.FileResponse(
             config_path,
             headers={
-                "Content-Disposition": 'attachment; filename="instance_config.yaml"'
+                "Content-Disposition": 'attachment; filename="instance_config.yaml"',
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
     async def _handle_config_editor_restore_backup(
         self, request: web.Request
     ) -> web.Response:
+        enforce_same_origin_if_present(
+            request,
+            self.environment,
+            error_text="Cross-origin configuration changes are not allowed.",
+        )
         self.operations._require_bootstrap_web_chat_session(request)
         payload = await self.operations._json_payload(request)
         expected_revision = self._expected_revision(payload)
@@ -109,9 +143,27 @@ class WebsiteConfigurationHandlers:
         backup_path = self._resolve_instance_config_backup(
             request.match_info.get("backup_name")
         )
-        if not backup_path.is_file():
-            raise web.HTTPNotFound(text="Backup not found.")
-        backup_content = backup_path.read_text(encoding="utf-8")
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(backup_path, open_flags)
+        except FileNotFoundError as exc:
+            raise web.HTTPNotFound(text="Backup not found.") from exc
+        except OSError as exc:
+            raise web.HTTPBadRequest(text="Invalid backup path.") from exc
+        try:
+            backup_stat = os.fstat(fd)
+            if not stat.S_ISREG(backup_stat.st_mode):
+                raise web.HTTPBadRequest(text="Invalid backup path.")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                backup_content = handle.read().decode("utf-8")
+        except web.HTTPException:
+            raise
+        except (OSError, UnicodeDecodeError) as exc:
+            raise web.HTTPBadRequest(text="Backup file could not be read as UTF-8 text.") from exc
+        finally:
+            if fd >= 0:
+                os.close(fd)
         self._validate_instance_config_text(backup_content)
         current_backup_path = self._instance_config_backup_path(config_path)
         revision = await self._replace_config(
@@ -122,7 +174,7 @@ class WebsiteConfigurationHandlers:
             event_logger=self._logger,
             preserve_paths=(current_backup_path,),
         )
-        return web.json_response(
+        return self._no_store_json_response(
             {
                 "status": "ok",
                 "restored_from": backup_path.name,
@@ -133,11 +185,16 @@ class WebsiteConfigurationHandlers:
         )
 
     async def _handle_config_editor_restart(self, request: web.Request) -> web.Response:
+        enforce_same_origin_if_present(
+            request,
+            self.environment,
+            error_text="Cross-origin restart requests are not allowed.",
+        )
         session = self.operations._require_bootstrap_web_chat_session(request)
         restart_path = self._write_config_editor_restart_request(
             canonical_user_id=session.canonical_user_id,
         )
-        return web.json_response(
+        return self._no_store_json_response(
             {
                 "status": "ok",
                 "scope": RESTART_SCOPE_ALL,
@@ -206,24 +263,29 @@ class WebsiteConfigurationHandlers:
         backup_prefix = f"{config_path.name}.bak."
         backups: list[dict[str, Any]] = []
         for backup_path in config_path.parent.glob(f"{backup_prefix}*"):
-            if backup_path.is_file():
-                try:
-                    backups.append(self._config_backup_payload(backup_path))
-                except OSError:
-                    self._logger.warning(
-                        "Could not inspect config backup %s", backup_path, exc_info=True
-                    )
+            try:
+                backup_stat = backup_path.lstat()
+            except OSError:
+                self._logger.warning(
+                    "Could not inspect config backup %s", backup_path, exc_info=True
+                )
+                continue
+            if not stat.S_ISREG(backup_stat.st_mode):
+                continue
+            backups.append(self._config_backup_payload(backup_path, backup_stat=backup_stat))
         return sorted(backups, key=lambda item: str(item["created_at"]), reverse=True)
 
-    def _config_backup_payload(self, backup_path: Path) -> dict[str, Any]:
-        stat = backup_path.stat()
+    def _config_backup_payload(
+        self, backup_path: Path, *, backup_stat: os.stat_result | None = None
+    ) -> dict[str, Any]:
+        entry_stat = backup_stat if backup_stat is not None else backup_path.lstat()
         return {
             "name": backup_path.name,
             "path": str(backup_path),
             "created_at": datetime.fromtimestamp(
-                stat.st_mtime, timezone.utc
+                entry_stat.st_mtime, timezone.utc
             ).isoformat(),
-            "size_bytes": stat.st_size,
+            "size_bytes": entry_stat.st_size,
         }
 
     def _resolve_instance_config_backup(self, backup_name: Any) -> Path:
@@ -232,17 +294,31 @@ class WebsiteConfigurationHandlers:
         backup_prefix = f"{config_path.name}.bak."
         if (
             not rendered
+            or "\\" in rendered
+            or "/" in rendered
+            or "\x00" in rendered
             or Path(rendered).name != rendered
             or not rendered.startswith(backup_prefix)
         ):
             raise web.HTTPBadRequest(text="Invalid backup name.")
-        backup_path = (config_path.parent / rendered).resolve()
+        candidate = config_path.parent / rendered
+        try:
+            candidate_stat = candidate.lstat()
+        except FileNotFoundError:
+            candidate_stat = None
+        except OSError as exc:
+            raise web.HTTPBadRequest(text="Invalid backup path.") from exc
+        if candidate_stat is not None and (
+            stat.S_ISLNK(candidate_stat.st_mode) or not stat.S_ISREG(candidate_stat.st_mode)
+        ):
+            raise web.HTTPBadRequest(text="Invalid backup path.")
+        backup_path = candidate.resolve()
         config_dir = config_path.parent.resolve()
         try:
             backup_path.relative_to(config_dir)
         except ValueError as exc:
             raise web.HTTPBadRequest(text="Invalid backup path.") from exc
-        return backup_path
+        return candidate
 
     def _write_config_editor_restart_request(
         self,
@@ -252,7 +328,7 @@ class WebsiteConfigurationHandlers:
         request_dir = (
             self.environment.instance_root_path / "runtime" / "restart_requests"
         )
-        request_dir.mkdir(parents=True, exist_ok=True)
+        request_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         payload = {
             "schema_version": RUNTIME_RESTART_REQUEST_SCHEMA_VERSION,
             "request_id": new_id("restart"),
@@ -267,9 +343,20 @@ class WebsiteConfigurationHandlers:
             },
         }
         path = request_dir / f"{payload['request_id']}.json"
-        tmp_path = path.with_suffix(".json.tmp")
-        tmp_path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
-        )
-        tmp_path.replace(path)
+        tmp_path = request_dir / f".{payload['request_id']}.{uuid.uuid4().hex[:12]}.tmp"
+        encoded = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(tmp_path, open_flags, 0o600)
+            try:
+                view = memoryview(encoded)
+                while view:
+                    written = os.write(fd, view)
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_path, path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
         return path

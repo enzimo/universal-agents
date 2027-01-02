@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import math
 from abc import ABC, abstractmethod
 from contextlib import suppress
 from dataclasses import dataclass
@@ -162,6 +164,16 @@ class BaseInteractiveApp(ABC):
     ) -> None:
         """Emit a textual activity update to the user."""
 
+    @staticmethod
+    def _validated_activity_interval(value: float) -> float:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return DEFAULT_ACTIVITY_MESSAGE_INTERVAL_SECONDS
+        if not math.isfinite(parsed) or parsed <= 0:
+            return DEFAULT_ACTIVITY_MESSAGE_INTERVAL_SECONDS
+        return parsed
+
     async def run_with_activity_indicator(
         self,
         *,
@@ -169,7 +181,19 @@ class BaseInteractiveApp(ABC):
         awaitable: Awaitable[_ResultT],
     ) -> _ResultT:
         if self.uses_native_activity_indicator(context):
-            await self.emit_native_activity_indicator(context)
+            try:
+                await self.emit_native_activity_indicator(context)
+            except Exception:
+                LOGGER.warning(
+                    "Initial native activity indicator failed; continuing request. "
+                    "event=interactive_app_activity_indicator_failed channel=%s",
+                    self.channel_name,
+                    exc_info=True,
+                )
+            except BaseException:
+                if inspect.iscoroutine(awaitable):
+                    awaitable.close()
+                raise
         loop_task = asyncio.create_task(
             self._activity_loop(context=context),
             name=f"{self.channel_name}_activity_indicator",
@@ -192,11 +216,37 @@ class BaseInteractiveApp(ABC):
     async def _activity_loop(self, *, context: ActivityContext) -> None:
         if self.uses_native_activity_indicator(context):
             while True:
-                await asyncio.sleep(self.native_activity_refresh_interval_seconds())
-                await self.emit_native_activity_indicator(context)
+                await asyncio.sleep(
+                    self._validated_activity_interval(
+                        self.native_activity_refresh_interval_seconds()
+                    )
+                )
+                try:
+                    await self.emit_native_activity_indicator(context)
+                except Exception:
+                    LOGGER.warning(
+                        "Native activity indicator refresh failed. "
+                        "event=interactive_app_activity_indicator_failed channel=%s",
+                        self.channel_name,
+                        exc_info=True,
+                    )
         while True:
-            await asyncio.sleep(self.progress_notice_interval_seconds())
-            await self.emit_text_activity_update(context, self.progress_notice_text())
+            await asyncio.sleep(
+                self._validated_activity_interval(
+                    self.progress_notice_interval_seconds()
+                )
+            )
+            try:
+                await self.emit_text_activity_update(
+                    context, self.progress_notice_text()
+                )
+            except Exception:
+                LOGGER.warning(
+                    "Text activity progress notice failed. "
+                    "event=interactive_app_activity_indicator_failed channel=%s",
+                    self.channel_name,
+                    exc_info=True,
+                )
 
     def pauses_inbound_when_manager_unavailable(self) -> bool:
         """Return whether inbound delivery should pause while the manager is offline."""

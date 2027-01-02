@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Optional, Sequence
+from typing import Awaitable, Callable, Iterable, Optional, Sequence
 
 from assistant_gateway.application.gateway_application import (
     GatewayApplication,
@@ -160,6 +161,7 @@ class InteractiveAppManager:
         self.apps: dict[str, BaseInteractiveApp] = {}
         self._plugin_records: dict[str, _PluginRuntimeRecord] = {}
         self._running_app_names: set[str] = set()
+        self._lifecycle_lock = asyncio.Lock()
         self._build_apps()
 
     def _resolve_included_channels(self, selectors: Sequence[str]) -> set[str]:
@@ -340,57 +342,87 @@ class InteractiveAppManager:
     def has_running_apps(self) -> bool:
         return bool(self.running_app_names)
 
-    async def start(self) -> None:
-        for name in self.enabled_app_names:
-            record = self._plugin_records.get(name)
-            plugin_id = (
-                record.descriptor.plugin_id if record is not None else "compatibility"
-            )
-            if record is not None and not isinstance(
-                self.apps[name], _UnavailableInteractiveApp
-            ):
-                record.state = InteractiveAppLifecycleState.STARTING
-                record.error = None
-            logger.info(
-                "Starting interactive app. event=interactive_app_starting "
-                "plugin_id=%s channel_name=%s",
-                plugin_id,
-                name,
-            )
-            try:
-                await self.apps[name].start()
-            except Exception as exc:
-                if record is not None:
-                    record.state = InteractiveAppLifecycleState.FAILED
-                    record.error = str(exc)
-                logger.warning(
-                    "Failed to start interactive app %s. event=interactive_app_start_failed "
-                    "plugin_id=%s channel_name=%s app_name=%s strict_startup=%s",
-                    name,
-                    plugin_id,
-                    name,
-                    name,
-                    self.strict_startup,
-                    exc_info=True,
-                )
-                try:
-                    await self.apps[name].stop()
-                except Exception:
-                    logger.warning(
-                        "Failed to clean up interactive app %s after startup failure.",
-                        name,
-                        exc_info=True,
-                    )
-                if self.strict_startup:
-                    raise
-                continue
-            self._running_app_names.add(name)
-            if record is not None:
-                record.state = InteractiveAppLifecycleState.RUNNING
-                record.error = None
+    async def _start_single_app(self, name: str) -> bool:
+        record = self._plugin_records.get(name)
+        plugin_id = (
+            record.descriptor.plugin_id if record is not None else "compatibility"
+        )
+        app = self.apps[name]
+        if record is not None and not isinstance(app, _UnavailableInteractiveApp):
+            record.state = InteractiveAppLifecycleState.STARTING
+            record.error = None
+        logger.info(
+            "Starting interactive app. event=interactive_app_starting "
+            "plugin_id=%s channel_name=%s",
+            plugin_id,
+            name,
+        )
+        try:
+            await app.start()
+        except Exception as exc:
+            self._record_start_failure(name, plugin_id, record, exc)
+            await self._cleanup_failed_start(name, app)
+            if self.strict_startup:
+                raise
+            return False
+        self._running_app_names.add(name)
+        if record is not None:
+            record.state = InteractiveAppLifecycleState.RUNNING
+            record.error = None
+        return True
 
-    async def stop(self) -> None:
-        for name in reversed(self.running_app_names):
+    def _record_start_failure(
+        self,
+        name: str,
+        plugin_id: str,
+        record: _PluginRuntimeRecord | None,
+        exc: Exception,
+    ) -> None:
+        if record is not None:
+            if record.state != InteractiveAppLifecycleState.DEPENDENCY_UNAVAILABLE:
+                record.state = InteractiveAppLifecycleState.FAILED
+            record.error = str(exc)
+        logger.warning(
+            "Failed to start interactive app %s. event=interactive_app_start_failed "
+            "plugin_id=%s channel_name=%s app_name=%s strict_startup=%s",
+            name,
+            plugin_id,
+            name,
+            name,
+            self.strict_startup,
+            exc_info=True,
+        )
+
+    async def _cleanup_failed_start(self, name: str, app: BaseInteractiveApp) -> None:
+        try:
+            await app.stop()
+        except Exception:
+            logger.warning(
+                "Failed to clean up interactive app %s after startup failure.",
+                name,
+                exc_info=True,
+            )
+
+    async def start(self) -> None:
+        async with self._lifecycle_lock:
+            started_in_call: list[str] = []
+            for name in self.enabled_app_names:
+                if name in self._running_app_names:
+                    continue
+                try:
+                    started = await self._start_single_app(name)
+                except Exception:
+                    if started_in_call:
+                        await self._stop_app_names(reversed(started_in_call))
+                    raise
+                if started:
+                    started_in_call.append(name)
+
+    async def _stop_app_names(self, names: Iterable[str]) -> None:
+        for name in names:
+            if name not in self._running_app_names:
+                continue
+            self._running_app_names.discard(name)
             record = self._plugin_records.get(name)
             if record is not None:
                 record.state = InteractiveAppLifecycleState.STOPPING
@@ -402,32 +434,53 @@ class InteractiveAppManager:
                     record.error = str(exc)
                 logger.warning("Failed to stop interactive app %s: %s", name, exc)
             finally:
-                self._running_app_names.discard(name)
                 if (
                     record is not None
                     and record.state != InteractiveAppLifecycleState.FAILED
                 ):
                     record.state = InteractiveAppLifecycleState.STOPPED
 
+    async def stop(self) -> None:
+        async with self._lifecycle_lock:
+            await self._stop_app_names(reversed(self.running_app_names))
+
     async def handle_manager_unavailable(self) -> None:
-        for name in self.running_app_names:
+        for name in list(self.running_app_names):
             app = self.apps[name]
             if app.pauses_inbound_when_manager_unavailable():
                 logger.info(
                     "Pausing inbound delivery for interactive app %s while manager is unavailable.",
                     name,
                 )
-                await app.pause_inbound()
+                try:
+                    await app.pause_inbound()
+                except Exception:
+                    logger.warning(
+                        "Failed to pause inbound delivery for interactive app %s; "
+                        "continuing for remaining apps. event=interactive_app_pause_failed channel_name=%s",
+                        name,
+                        name,
+                        exc_info=True,
+                    )
 
     async def handle_manager_available(self) -> None:
-        for name in self.running_app_names:
+        for name in list(self.running_app_names):
             app = self.apps[name]
             if app.pauses_inbound_when_manager_unavailable():
                 logger.info(
                     "Resuming inbound delivery for interactive app %s after manager recovery.",
                     name,
                 )
-                await app.resume_inbound()
+                try:
+                    await app.resume_inbound()
+                except Exception:
+                    logger.warning(
+                        "Failed to resume inbound delivery for interactive app %s; "
+                        "continuing for remaining apps. event=interactive_app_resume_failed channel_name=%s",
+                        name,
+                        name,
+                        exc_info=True,
+                    )
 
     async def handle_gateway_event(self, event: GatewayDeliveryEvent) -> None:
         channel_name = event.channel_name

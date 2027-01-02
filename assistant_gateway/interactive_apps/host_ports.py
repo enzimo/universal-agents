@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 from typing import Protocol
 
@@ -20,6 +21,9 @@ from custom_messages.contracts.authorization_presentation_mode import (
     AuthorizationPresentationMode,
 )
 from custom_messages.contracts.attachments_v1 import AttachmentOrigin
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class InteractiveAppAttachmentStore(Protocol):
@@ -124,9 +128,13 @@ class LocalInteractiveAppAttachmentStore:
             origin=origin,
             caption=caption,
         )
-        self.register_staged(
-            stored, session_key=session_key, conversation_id=conversation_id
-        )
+        try:
+            self.register_staged(
+                stored, session_key=session_key, conversation_id=conversation_id
+            )
+        except BaseException:
+            self.discard_staged(stored)
+            raise
         return stored
 
     def stage_bytes(
@@ -172,7 +180,28 @@ class LocalInteractiveAppAttachmentStore:
     def discard_staged(self, stored: StoredInboundAttachment) -> None:
         if self._staged_local_paths is not None:
             self._staged_local_paths.pop(stored.attachment.attachment_id, None)
-        stored.local_path.unlink(missing_ok=True)
+        cache_dir = self._policy.cache_dir.expanduser().resolve()
+        candidate = stored.local_path
+        if candidate.is_symlink():
+            LOGGER.warning(
+                "Refusing to discard symlink attachment path. "
+                "event=interactive_app_discard_staged_refused path=%s",
+                candidate,
+            )
+            return
+        resolved = candidate.expanduser().resolve()
+        try:
+            resolved.relative_to(cache_dir)
+        except ValueError:
+            LOGGER.warning(
+                "Refusing to discard attachment path outside upload cache. "
+                "event=interactive_app_discard_staged_refused path=%s",
+                candidate,
+            )
+            return
+        if resolved == cache_dir:
+            return
+        resolved.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)

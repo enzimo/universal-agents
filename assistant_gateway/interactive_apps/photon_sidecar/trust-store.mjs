@@ -1,11 +1,31 @@
 import { X509Certificate } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import tls from "node:tls";
 
 const rootsFile = new URL("../../../data/security/distrusted_roots.json", import.meta.url);
-const blockedRoots = new Set(
-  JSON.parse(readFileSync(rootsFile, "utf8")).map((root) => root.sha256)
-);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const MAX_GRPC_ROOTS_FILE_BYTES = 16 * 1024 * 1024;
+
+export function loadBlockedRoots(filePath = rootsFile) {
+  const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error("distrusted_roots.json must be a non-empty JSON array");
+  }
+  const blocked = new Set();
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object" || typeof entry.sha256 !== "string") {
+      throw new Error("distrusted_roots.json contains an entry without a valid sha256 string");
+    }
+    const normalized = entry.sha256.replaceAll(":", "").trim().toLowerCase();
+    if (!SHA256_HEX_RE.test(normalized)) {
+      throw new Error("distrusted_roots.json contains a malformed sha256 digest");
+    }
+    blocked.add(normalized);
+  }
+  return blocked;
+}
+
+const blockedRoots = loadBlockedRoots();
 
 function isDistrusted(pem) {
   const certificate = new X509Certificate(pem);
@@ -17,6 +37,10 @@ export function configureTrustStore() {
   // loading the SDK, which otherwise bypasses Node's filtered default roots.
   const grpcRoots = process.env.GRPC_DEFAULT_SSL_ROOTS_FILE_PATH;
   if (grpcRoots) {
+    const info = statSync(grpcRoots);
+    if (!info.isFile() || info.size > MAX_GRPC_ROOTS_FILE_BYTES) {
+      throw new Error("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH must reference a regular certificate file within size limits");
+    }
     const certificates = readFileSync(grpcRoots, "utf8").match(
       /-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g
     );
@@ -33,15 +57,21 @@ export function configureTrustStore() {
   // Refuse these modes rather than silently dropping or broadening trust.
   const opaqueDefaults = roots.length === extra.length &&
     roots.every((pem, index) => pem === extra[index]);
-  const customOpenSSLStore = process.config.target_defaults.defines.some(
-    (definition) => definition.split("=", 1)[0] === "NODE_OPENSSL_CERT_STORE" ||
+  const defines = process.config?.target_defaults?.defines;
+  const customOpenSSLStore = !Array.isArray(defines) || defines.some(
+    (definition) => typeof definition === "string" && (
+      definition.split("=", 1)[0] === "NODE_OPENSSL_CERT_STORE" ||
       (definition.startsWith("NODE_OPENSSL_SYSTEM_CERT_PATH=") &&
         !definition.endsWith('=""'))
+    )
   );
   if (opaqueDefaults || customOpenSSLStore) {
     throw new Error("Cannot enumerate OpenSSL CA defaults safely; use an official Node build in bundled or system CA mode, with NODE_EXTRA_CA_CERTS for private roots");
   }
   const retained = roots.filter((pem) => !isDistrusted(pem));
+  if (retained.length === 0) {
+    throw new Error("No trusted CA roots remained after filtering distrusted roots");
+  }
   tls.setDefaultCACertificates(retained);
   return roots.length - retained.length;
 }

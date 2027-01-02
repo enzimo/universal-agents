@@ -215,11 +215,23 @@ class InteractiveAppOnboardingMetadata:
     installation_hint: str = ""
 
     def __post_init__(self) -> None:
-        if not self.summary.strip():
+        if not isinstance(self.summary, str) or not self.summary.strip():
             raise ValueError("Interactive app onboarding summary must not be empty.")
+        if isinstance(self.setup_order, bool) or not isinstance(self.setup_order, int):
+            raise TypeError(
+                "Interactive app onboarding setup_order must be an integer."
+            )
         if self.setup_order < 0:
             raise ValueError(
                 "Interactive app onboarding setup_order must be non-negative."
+            )
+        if not isinstance(self.configuration_title, str):
+            raise TypeError(
+                "Interactive app onboarding configuration_title must be a string."
+            )
+        if not isinstance(self.installation_hint, str):
+            raise TypeError(
+                "Interactive app onboarding installation_hint must be a string."
             )
 
 
@@ -264,6 +276,30 @@ class InteractiveAppDescriptor:
     documentation_reference: str = ""
 
     def __post_init__(self) -> None:
+        self._validate_required_strings()
+        if not isinstance(self.onboarding, InteractiveAppOnboardingMetadata):
+            raise TypeError(
+                f"Interactive app descriptor {self.plugin_id!r} onboarding must be "
+                "InteractiveAppOnboardingMetadata."
+            )
+        self._validate_capabilities()
+        self._validate_secret_reference_names()
+        if not isinstance(self.documentation_reference, str):
+            raise TypeError(
+                f"Interactive app descriptor {self.plugin_id!r} documentation_reference "
+                "must be a string."
+            )
+        self._validate_configuration_model()
+        if not callable(self.dependency_probe):
+            raise TypeError(
+                f"Interactive app descriptor {self.plugin_id!r} has no dependency probe."
+            )
+        if not callable(self.factory):
+            raise TypeError(
+                f"Interactive app descriptor {self.plugin_id!r} has no factory."
+            )
+
+    def _validate_required_strings(self) -> None:
         required_strings = {
             "plugin_id": self.plugin_id,
             "channel_name": self.channel_name,
@@ -272,15 +308,21 @@ class InteractiveAppDescriptor:
             "implementation_version": self.implementation_version,
         }
         for field_name, value in required_strings.items():
-            if not str(value or "").strip():
+            if not isinstance(value, str):
+                raise TypeError(
+                    f"Interactive app descriptor {field_name} must be a string."
+                )
+            if not value.strip():
                 raise ValueError(
                     f"Interactive app descriptor {field_name} must not be empty."
                 )
-            if str(value) != str(value).strip():
+            if value != value.strip():
                 raise ValueError(
                     f"Interactive app descriptor {field_name} must not have surrounding whitespace."
                 )
-        if not self.capabilities:
+
+    def _validate_capabilities(self) -> None:
+        if isinstance(self.capabilities, (str, bytes)) or not self.capabilities:
             raise ValueError(
                 f"Interactive app descriptor {self.plugin_id!r} must declare at least one capability."
             )
@@ -292,11 +334,22 @@ class InteractiveAppDescriptor:
                 f"Interactive app descriptor {self.plugin_id!r} contains an invalid capability."
             )
         object.__setattr__(self, "capabilities", frozenset(self.capabilities))
-        object.__setattr__(
-            self,
-            "secret_reference_names",
-            tuple(self.secret_reference_names),
-        )
+
+    def _validate_secret_reference_names(self) -> None:
+        if isinstance(self.secret_reference_names, (str, bytes)):
+            raise TypeError(
+                f"Interactive app descriptor {self.plugin_id!r} secret_reference_names "
+                "must be a sequence of strings, not a bare string."
+            )
+        secret_names = tuple(self.secret_reference_names)
+        if any(not isinstance(name, str) or not name.strip() for name in secret_names):
+            raise TypeError(
+                f"Interactive app descriptor {self.plugin_id!r} secret_reference_names "
+                "must contain non-empty strings."
+            )
+        object.__setattr__(self, "secret_reference_names", secret_names)
+
+    def _validate_configuration_model(self) -> None:
         model_validate = getattr(self.configuration_model, "model_validate", None)
         model_json_schema = getattr(self.configuration_model, "model_json_schema", None)
         if not callable(model_validate) or not callable(model_json_schema):
@@ -305,6 +358,11 @@ class InteractiveAppDescriptor:
                 "must provide model_validate() and model_json_schema()."
             )
         configuration_schema = model_json_schema()
+        if not isinstance(configuration_schema, dict):
+            raise TypeError(
+                f"Interactive app descriptor {self.plugin_id!r} configuration_model "
+                "model_json_schema() must return a JSON object dict."
+            )
         properties = configuration_schema.get("properties", {})
         enabled_schema = (
             properties.get("enabled") if isinstance(properties, dict) else None
@@ -316,14 +374,6 @@ class InteractiveAppDescriptor:
             raise TypeError(
                 f"Interactive app descriptor {self.plugin_id!r} configuration_model "
                 "must declare an enabled boolean field."
-            )
-        if not callable(self.dependency_probe):
-            raise TypeError(
-                f"Interactive app descriptor {self.plugin_id!r} has no dependency probe."
-            )
-        if not callable(self.factory):
-            raise TypeError(
-                f"Interactive app descriptor {self.plugin_id!r} has no factory."
             )
 
     def validate_configuration(self, value: object) -> object:

@@ -28,24 +28,49 @@ from assistant_gateway.interactive_apps.website_handlers.access_inbox import Sig
 # The access service's refusals, and invalid choices in the forms (a refused
 # share, send or data folder is a ValueError subclass with a plain message).
 REFUSALS = (HandDownRefused, DataFolderRefused, ValueError)
+_MAX_OFFSET = 10_000_000
+_MAX_HOURS_DIGITS = 9
 
 
 def _offset(request: web.Request) -> int:
     text = str(request.query.get("offset") or "0").strip()
-    if not text.isascii() or not text.isdigit():
+    if not text.isascii() or not text.isdigit() or len(text) > 9:
         raise web.HTTPBadRequest(text="The page offset must be a whole number.")
-    return int(text)
+    value = int(text)
+    if value > _MAX_OFFSET:
+        raise web.HTTPBadRequest(text="The page offset is too large.")
+    return value
 
 
-def _hours(value: Any) -> int | None:
-    """How long a block lasts, in hours; None until someone removes it."""
+def _hours(value: Any, *, error_text: str = "Choose how long the block lasts.") -> int | None:
+    """How long a block or share lasts, in hours; None until someone removes it."""
 
     if value is None or value == "":
         return None
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(error_text)
     text = str(value).strip()
-    if isinstance(value, bool) or not text.isascii() or not text.isdigit():
-        raise ValueError("Choose how long the block lasts.")
+    if not text.isascii() or not text.isdigit() or len(text) > _MAX_HOURS_DIGITS:
+        raise ValueError(error_text)
     return int(text)
+
+
+def _str_field(payload: dict[str, Any], key: str, *, default: str = "", strip: bool = False) -> str:
+    value = payload.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError(f"Send {key} as text.")
+    return value.strip() if strip else value
+
+
+def _bool_field(payload: dict[str, Any], key: str, *, default: bool = False) -> bool:
+    if key not in payload or payload[key] is None:
+        return default
+    value = payload[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"Send {key} as true or false.")
+    return value
 
 
 class WebsiteAccessMapHandlers(SignedInAccessHandlers):
@@ -82,11 +107,11 @@ class WebsiteAccessMapHandlers(SignedInAccessHandlers):
         payload = await self.operations._json_payload(request)
         try:
             block = AccessBlockInput(
-                subject_kind=str(payload.get("subject_kind") or "").strip(),
-                subject=str(payload.get("subject") or ""),
-                tool_id=str(payload.get("tool_id") or ""),
-                operation=str(payload.get("operation") or ""),
-                reason=str(payload.get("reason") or "")[:2000],
+                subject_kind=_str_field(payload, "subject_kind", strip=True),
+                subject=_str_field(payload, "subject"),
+                tool_id=_str_field(payload, "tool_id"),
+                operation=_str_field(payload, "operation"),
+                reason=_str_field(payload, "reason")[:2000],
                 hours=_hours(payload.get("hours")),
             )
             result = await self._map.block(person_id, block)
@@ -122,7 +147,7 @@ class WebsiteAccessMapHandlers(SignedInAccessHandlers):
         """TeamLead's standing access for the signed-in person's own work."""
 
         async def call(person_id: str, payload: dict) -> dict:
-            return await self._map.set_starter_profile(person_id, str(payload.get("profile") or ""))
+            return await self._map.set_starter_profile(person_id, _str_field(payload, "profile"))
 
         return await self._change(request, "starter_profile", call)
 
@@ -163,9 +188,9 @@ class WebsiteAccessMapHandlers(SignedInAccessHandlers):
         async def call(person_id: str, payload: dict) -> dict:
             return await self._map.add_data_folder(
                 person_id,
-                str(payload.get("name") or "").strip(),
-                str(payload.get("path") or "").strip(),
-                writable=payload.get("writable") is True,
+                _str_field(payload, "name", strip=True),
+                _str_field(payload, "path", strip=True),
+                writable=_bool_field(payload, "writable", default=False),
             )
 
         return await self._change(request, "add_data_folder", call)
@@ -178,21 +203,29 @@ class WebsiteAccessMapHandlers(SignedInAccessHandlers):
         """Team members to share or send to (names only; never their folders)."""
 
         person_id = self._person(request, write=False)
-        people = await asyncio.to_thread(self._sharing.team_people)
+
+        def _load() -> Any:
+            self._sharing.acting(person_id)
+            return self._sharing.team_people()
+
+        try:
+            people = await asyncio.to_thread(_load)
+        except REFUSALS as exc:
+            return self._refused(exc, action="team_people", person_id=person_id)
         return self.operations._permission_json_response(
             {"status": "ok", "people": [{"person_id": pid, "name": name} for pid, name in people if pid != person_id]}
         )
 
     async def share(self, request: web.Request) -> web.Response:
         async def call(person_id: str, payload: dict) -> dict:
-            hours = payload.get("hours")
+            hours = _hours(payload.get("hours"), error_text="Choose how long the share lasts.")
             grant = await asyncio.to_thread(
                 self._sharing.share,
                 person_id,
-                str(payload.get("path") or ""),
-                str(payload.get("person") or ""),
-                str(payload.get("level") or "read"),
-                hours=int(hours) if isinstance(hours, int) and not isinstance(hours, bool) else None,
+                _str_field(payload, "path"),
+                _str_field(payload, "person"),
+                _str_field(payload, "level", default="read") or "read",
+                hours=hours,
             )
             view = share_view(grant, self._sharing.display_name)
             return {"share": view, "message": f"Shared {view['item']} with {view['person']} ({view['level_words']})."}
@@ -204,9 +237,9 @@ class WebsiteAccessMapHandlers(SignedInAccessHandlers):
             message = await asyncio.to_thread(
                 self._sharing.send,
                 person_id,
-                str(payload.get("path") or ""),
-                str(payload.get("to") or ""),
-                move=payload.get("move") is True,
+                _str_field(payload, "path"),
+                _str_field(payload, "to"),
+                move=_bool_field(payload, "move", default=False),
             )
             return {"message": message}
 
