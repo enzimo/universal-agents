@@ -181,3 +181,60 @@ def test_mcp_v1_export_imports_supported_transports_and_refuses_retired_legacy_s
     assert outcomes["connection/mcp_conn_legacy_sse_0001"].outcome is RecordOutcome.REFUSED
     store = MCPConnectionStore(resolve_mcp_connection_paths(target))
     assert [record.connection_id for record in store.list_records()] == [active.connection_id]
+
+
+def test_integrations_refuse_symlinked_exports_and_path_traversal_identifiers(
+    tmp_path: Path,
+) -> None:
+    """MCP levels and installed procedure exports refuse symlinks, and writers refuse traversal identifiers."""
+
+    import pytest
+    from custom_agents.installed_permissions import resolve_installed_permission_paths
+    from mcp_control.operation_levels import operation_levels_dir
+    from mcp_control.registry import reconcile_instance_mcp_connections, resolve_mcp_connection_paths
+    from ua_kernel.transfer.container import TransferFileError
+    from team_transfer.integrations import _safe_json_filename
+
+    for bad_id in ("../escape", "sub/id", "/etc/passwd", "bad\x00id"):
+        with pytest.raises(ValueError):
+            _safe_json_filename(bad_id, label="id")
+
+    # 1. Symlinked MCP levels file is refused during export.
+    path, config = new_instance(tmp_path / "mcp_sym", "alpha", "team_a")
+    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
+    config.agent.external_mcp_servers = [
+        {"name": "docs", "transport": "streamable_http", "server_url": "https://developers.openai.com/mcp"}
+    ]
+    config.save(path)
+    [active] = reconcile_instance_mcp_connections(config)
+    paths = resolve_mcp_connection_paths(config.instance_root_path)
+    levels_dir = operation_levels_dir(paths)
+    levels_dir.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside_levels.json"
+    outside.write_text('{"connection_id": "x"}', encoding="utf-8")
+    (levels_dir / f"{active.connection_id}.json").symlink_to(outside)
+
+    with pytest.raises(TransferFileError, match="is a link"):
+        export_team(
+            export_source(path),
+            tmp_path / "mcp_sym.uatransfer",
+            PASSPHRASE,
+            owner_person_id="usr_owner",
+            sections=(McpSection(),),
+            key_derivation=new_key_derivation(**FAST_KEYS),
+        )
+
+    # 2. Symlinked installed procedure file is refused during export.
+    proc_path, proc_config = new_instance(tmp_path / "proc_sym", "alpha", "team_a")
+    installed_dir = resolve_installed_permission_paths(proc_config.instance_root_path).installed
+    installed_dir.mkdir(parents=True, exist_ok=True)
+    (installed_dir / "proc_1.json").symlink_to(outside)
+    with pytest.raises(TransferFileError, match="is a link"):
+        export_team(
+            export_source(proc_path),
+            tmp_path / "proc_sym.uatransfer",
+            PASSPHRASE,
+            owner_person_id="usr_owner",
+            sections=(ProceduresSection(),),
+            key_derivation=new_key_derivation(**FAST_KEYS),
+        )

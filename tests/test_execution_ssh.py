@@ -6554,3 +6554,240 @@ async def test_ssh_recipe_only_delegation_end_to_end_real_cedar(
         await _invoke_with_access_hook(worker, tools.close_execution_ssh_session, session_id=session_b_id)
 
     set_agent_ref(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(20)
+async def test_critic54_killswitch_during_command_recheck_does_not_deadlock_or_leak_fake_ssh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Critic #54: Command pre-spawn settings_sync seeing enabled=False must not deadlock with fail-closed shutdown."""
+
+    import time
+    from custom_agents.execution_control_service import ExecutionControlService
+    from custom_messages.contracts.execution_v1 import (
+        SSHDelegationBoundsV1,
+        ssh_interaction_resource_digest,
+    )
+
+    use_signed_contexts(monkeypatch)
+    monkeypatch.setattr(
+        "custom_tools.agent_team_port.current_agent_type_map",
+        lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}},
+    )
+    fake_ssh_bin = _write_fake_tool_ssh(
+        tmp_path / "c54_bin",
+        extract_root=tmp_path / "c54_extract",
+        state_dir=tmp_path / "c54_state",
+    )
+    instance = execution_instance(tmp_path, authorization_enabled=False)
+    instance.config.execution_control.ssh.ssh_executable = str(fake_ssh_bin)
+    instance.config.save(instance.config_path)
+
+    lead = execution_lead(instance)
+    set_agent_ref(lead)
+    session = json.loads(tools.create_execution_ssh_session._tool_func(target_id=SSH_TARGET_ID, confirmed=True))
+    session_id = session["session_id"]
+    exec_service = ExecutionControlService(lead)
+    sess_obj = exec_service.repository.get_interactive_session(team_id=lead.team_id, session_id=session_id)
+    assert sess_obj is not None
+    bounds = SSHDelegationBoundsV1(allow_commands=True, allow_typing=True)
+    exec_service.repository.put_ssh_interaction(
+        build_activation(
+            ExecutionActivationKind.SSH_INTERACT,
+            resource_id=session_id,
+            resource_digest=ssh_interaction_resource_digest(target_digest=sess_obj.target_digest, bounds=bounds),
+            owner_scope=sess_obj.owner,
+            function="change:execution_ssh_interaction",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        ),
+        bounds=bounds,
+    )
+
+    def _cfg(rt: Any) -> None:
+        # Keep the periodic monitor idle so cmd.runner_task's _recheck_before_spawn
+        # runs settings_sync first (reproducing the under-load C77 race deterministically).
+        rt.broker.revocation_poll_interval_seconds = 10.0
+
+    live_proc: Any = None
+    async with _running_ssh_broker(
+        instance,
+        lead,
+        monkeypatch,
+        root_token="critic54-broker-root",
+        configure_runtime=_cfg,
+    ) as (broker_service, _server, _root_token):
+        assert broker_service._execution_ssh is not None
+        opened = json.loads(await tools.open_execution_ssh_session._tool_func(session_id=session_id))
+        assert opened["status"] == "open", opened
+        broker = broker_service._execution_ssh._broker
+        assert broker is not None
+        live_proc = broker._sessions[session_id].process
+
+        orig_recheck = broker._recheck_before_spawn
+        flipped = False
+
+        async def _flip_before_command_recheck(*args: Any, **kwargs: Any) -> Any:
+            nonlocal flipped
+            if not flipped and kwargs.get("revoked_event") is not None:
+                flipped = True
+                instance.config.execution_control.ssh.enabled = False
+                instance.config.save(instance.config_path)
+            return await orig_recheck(*args, **kwargs)
+
+        broker._recheck_before_spawn = _flip_before_command_recheck  # type: ignore[method-assign]
+
+        started = json.loads(
+            await tools.run_execution_ssh_command._tool_func(
+                session_id=session_id,
+                command="sleep 30",
+                timeout_seconds=30.0,
+                wait_seconds=0.1,
+            )
+        )
+        cmd_id = started["command_id"]
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            cmd_obj = broker._commands.get(cmd_id)
+            if (
+                not broker.has_live_work_for_session(session_id)
+                and cmd_obj is not None
+                and cmd_obj.status.value == "revoked"
+            ):
+                break
+            await asyncio.sleep(0.05)
+
+        assert not broker.has_live_work_for_session(session_id)
+        cmd_obj = broker._commands.get(cmd_id)
+        assert cmd_obj is not None and cmd_obj.status.value == "revoked"
+        assert live_proc.poll() is not None, "fake-ssh PTY child remained alive after killswitch"
+        assert not broker._background_sync_tasks
+
+    set_agent_ref(None)
+
+
+@pytest.mark.timeout(20)
+def test_critic54_await_shielded_and_process_cleanup_never_hang_teardown(tmp_path: Path) -> None:
+    """Critic #54: _await_shielded exits on loop shutdown, _kill_process_group uses no threads, and detached stdout grandchildren do not hang command revocation."""
+
+    import subprocess
+    import sys
+    import time
+    from runtime_hosting.ssh import _await_shielded, _kill_process_group
+
+    # 1. _await_shielded must not livelock Runner.close() / _cancel_all_tasks when both outer and inner tasks cancel.
+    async def _shielded_cycle() -> None:
+        gate = asyncio.Event()
+
+        async def _inner() -> None:
+            await gate.wait()
+
+        async def _outer() -> None:
+            await _await_shielded(_inner(), reraise_on_caller_cancel=True)
+
+        asyncio.create_task(_outer(), name="critic54-outer")
+        await asyncio.sleep(0.02)
+        raise SystemExit("simulated timeout unwind")
+
+    runner = asyncio.Runner()
+    runner.__enter__()
+    try:
+        with pytest.raises(SystemExit):
+            runner.run(_shielded_cycle())
+    finally:
+        t0 = time.monotonic()
+        runner.__exit__(None, None, None)
+        assert time.monotonic() - t0 < 2.0
+
+    # 2. _kill_process_group terminates a SIGTERM-ignoring process via SIGKILL without using default executor threads.
+    stubborn = tmp_path / "stubborn-ssh"
+    stubborn.write_text(
+        f"#!{sys.executable}\n"
+        "import signal, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    stubborn.chmod(0o755)
+
+    async def _verify_kill_and_detached_stdout() -> None:
+        proc = subprocess.Popen(
+            [str(stubborn)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        t0 = time.monotonic()
+        await _kill_process_group(proc, grace_seconds=0.15)
+        assert proc.poll() is not None
+        assert time.monotonic() - t0 < 3.0
+
+        # 3. A detached grandchild holding stdout open must not hang revoked command cleanup.
+        grandchild_pid_file = tmp_path / "grandchild.pid"
+        leaking_ssh = tmp_path / "leaking-ssh"
+        leaking_ssh.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+            "stdout=sys.stdout, stderr=sys.stderr, start_new_session=True)\n"
+            f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+            "time.sleep(15)\n",
+            encoding="utf-8",
+        )
+        leaking_ssh.chmod(0o755)
+        key_bytes = b"critic54-detached-host-key"
+        repository = SqliteExecutionControlRepository(str(tmp_path / "exec_detached.db"))
+        sess = _session(key_bytes, session_id="ssh_sess_c54_detached")
+        repository.create_interactive_session(sess)
+        from custom_messages.contracts.execution_v1 import (
+            SSHDelegationBoundsV1,
+            ssh_interaction_resource_digest,
+        )
+
+        bounds = SSHDelegationBoundsV1(allow_commands=True)
+        repository.put_ssh_interaction(
+            build_activation(
+                ExecutionActivationKind.SSH_INTERACT,
+                resource_id=sess.session_id,
+                resource_digest=ssh_interaction_resource_digest(target_digest=sess.target_digest, bounds=bounds),
+                owner_scope=sess.owner,
+                function="change:execution_ssh_interaction",
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+            ),
+            bounds=bounds,
+        )
+        identity, known_hosts = write_ssh_material(tmp_path / "keys_detached", key_bytes=key_bytes)
+        broker = SSHSessionBroker(
+            repository=repository,
+            authorization_guard=_AGREEMENT_GUARD,
+            material_provider=_MaterialProvider(SSHCredentialMaterial(identity, known_hosts)),
+            artifact_store=FilesystemArtifactStore(tmp_path / "artifacts_detached"),
+            team_id="team_alpha",
+            broker_id="broker-c54-detached",
+            ssh_executable=str(leaking_ssh),
+        )
+        try:
+            started = await broker.run_command(
+                session_id=sess.session_id,
+                command="echo hi",
+                caller=_DEFAULT_CALLER,
+                timeout_seconds=15.0,
+                wait_seconds=0.3,
+            )
+            assert started.status.value == "running"
+            t1 = time.monotonic()
+            await broker.revoke_session(session_id=sess.session_id)
+            assert time.monotonic() - t1 < 8.0
+            cmd = broker._commands[started.command_id]
+            assert cmd.status.value == "revoked"
+        finally:
+            await broker.shutdown()
+            if grandchild_pid_file.is_file():
+                try:
+                    os.kill(int(grandchild_pid_file.read_text(encoding="utf-8").strip()), 9)
+                except OSError:
+                    pass
+
+    asyncio.run(_verify_kill_and_detached_stdout())

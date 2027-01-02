@@ -23,12 +23,14 @@ import os
 import stat
 import tempfile
 from functools import lru_cache
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, ClassVar, Final, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from ua_kernel.transfer.container import TransferFileError
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
+from ua_kernel.transfer.container import TransferFileError, check_member_name
 from ua_kernel.transfer.format import TransferModel
 from ua_kernel.yaml_loading import load_yaml
 from team_transfer.sections import (
@@ -49,12 +51,27 @@ _PROGRAMS_PREFIX: Final = "programs/"
 _CATALOG_PREFIX: Final = "catalog/"
 
 
+def _validate_binary_path(value: str) -> str:
+    try:
+        check_member_name(value)
+    except TransferFileError as exc:
+        raise ValueError(
+            f"Installed CLI binary_path must be a normalized relative POSIX path: {value!r}."
+        ) from exc
+    return value
+
+
 class ToolProgramV1(TransferModel):
     """An installed CLI's program, at its path under ``workspaces/``."""
 
     binary_path: str = Field(min_length=1, max_length=1024)
     size: int = Field(ge=0)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+    @field_validator("binary_path")
+    @classmethod
+    def _check_binary_path(cls, value: str) -> str:
+        return _validate_binary_path(value)
 
 
 class TeamToolFileV1(TransferModel):
@@ -65,6 +82,17 @@ class TeamToolFileV1(TransferModel):
     size: int = Field(ge=0)
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     programs: tuple[ToolProgramV1, ...] = ()
+
+    @field_validator("file_name")
+    @classmethod
+    def _check_file_name(cls, value: str) -> str:
+        try:
+            check_member_name(value)
+        except TransferFileError as exc:
+            raise ValueError(f"Tool catalog file_name is unsafe: {value!r}.") from exc
+        if "/" in value:
+            raise ValueError(f"Tool catalog file_name must be a single file name: {value!r}.")
+        return value
 
 
 def _tools_dir(layout: Any) -> Path:
@@ -107,9 +135,7 @@ class TeamToolsSection:
 
     def _carry_program(self, entry: dict[str, Any], source: ExportSource, files: SectionFiles) -> Optional[ToolProgramV1]:
         binary_path = str((entry.get("installed_cli") or {}).get("binary_path") or "")
-        program = source.layout.workspaces_dir / PurePosixPath(binary_path)
-        if not binary_path or program.is_symlink() or not program.is_file():
-            # The import refuses the entry; the operator sees it there.
+        if not binary_path:
             logger.warning(
                 "An installed CLI's program is missing at export. event=team_transfer_cli_program_missing "
                 "tool_id=%s binary_path=%s",
@@ -117,9 +143,25 @@ class TeamToolsSection:
                 binary_path,
             )
             return None
-        data = program.read_bytes()
-        files.add(_PROGRAMS_PREFIX + binary_path, data)
-        return ToolProgramV1(binary_path=binary_path, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        try:
+            normalized = check_member_name(binary_path)
+            data = safe_open.read_bytes(source.layout.workspaces_dir, normalized.parts)
+        except (TransferFileError, UnsafePath, OSError) as exc:
+            # The import refuses the entry; the operator sees it there.
+            logger.warning(
+                "An installed CLI's program is missing or unsafe at export. "
+                "event=team_transfer_cli_program_missing tool_id=%s binary_path=%s reason=%s",
+                entry.get("tool_id"),
+                binary_path,
+                exc,
+            )
+            return None
+        files.add(_PROGRAMS_PREFIX + normalized.as_posix(), data)
+        return ToolProgramV1(
+            binary_path=normalized.as_posix(),
+            size=len(data),
+            sha256=hashlib.sha256(data).hexdigest(),
+        )
 
     # -- import ----------------------------------------------------------------
 
@@ -131,16 +173,30 @@ class TeamToolsSection:
         data = self._data(context, _CATALOG_PREFIX + record.file_name, record.size, record.sha256)
         try:
             _check_catalog_file(record.file_name, data)
-            programs = {program.binary_path: program for program in record.programs}
+            programs: dict[str, ToolProgramV1] = {}
+            for program in record.programs:
+                if program.binary_path in programs:
+                    raise ValueError(f"duplicate program entry for {program.binary_path!r}")
+                programs[program.binary_path] = program
+            referenced_paths: set[str] = set()
             for entry in _entries(data):
                 cli = entry.get("installed_cli")
                 if cli is None:
                     continue
-                program = programs.get(str(cli.get("binary_path") or ""))
+                cli_path = _validate_binary_path(str(cli.get("binary_path") or ""))
+                referenced_paths.add(cli_path)
+                program = programs.get(cli_path)
                 if program is None:
                     raise ValueError(f"the program of {entry.get('tool_id')} was missing on the old instance")
                 if program.sha256 != cli.get("sha256"):
                     raise ValueError(f"the program of {entry.get('tool_id')} is not the approved one")
+                # Verify the archived binary matches its recorded size and SHA-256 during planning.
+                self._data(context, _PROGRAMS_PREFIX + program.binary_path, program.size, program.sha256)
+            extra_paths = sorted(set(programs) - referenced_paths)
+            if extra_paths:
+                raise ValueError(
+                    "the record carries unreferenced CLI program(s): " + ", ".join(extra_paths)
+                )
         except Exception as exc:  # the catalog reports in its own way; the message is the reason
             return PlannedRecord(self.name, key, RecordOutcome.REFUSED, f"this version refuses it: {exc}")
         return PlannedRecord(self.name, key, RecordOutcome.IMPORT)
@@ -159,10 +215,12 @@ class TeamToolsSection:
             if (",".join(record.tool_ids) or record.file_name) not in accepted:
                 continue
             for program in record.programs:
+                safe_program_path = check_member_name(program.binary_path)
                 data = self._data(context, _PROGRAMS_PREFIX + program.binary_path, program.size, program.sha256)
-                _write_new(context.layout.workspaces_dir / PurePosixPath(program.binary_path), data, executable=True)
+                _write_new(context.layout.workspaces_dir, safe_program_path.parts, data, executable=True)
+            safe_file_name = check_member_name(record.file_name)
             data = self._data(context, _CATALOG_PREFIX + record.file_name, record.size, record.sha256)
-            _write_new(directory / record.file_name, data, executable=False)
+            _write_new(directory, safe_file_name.parts, data, executable=False)
         logger.warning(
             "Team-added tools were imported into the catalog. event=team_transfer_tools_imported files=%s refused=%s",
             len(accepted),
@@ -210,13 +268,20 @@ def accepted_tool_definitions(context: ImportContext) -> dict[str, Any]:
     return definitions
 
 
-def _write_new(path: Path, data: bytes, *, executable: bool) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
-    with os.fdopen(descriptor, "wb") as handle:
+def _write_new(root: Path, parts: tuple[str, ...], data: bytes, *, executable: bool) -> None:
+    """Create a new file under ``root`` component-by-component without following any symlink."""
+
+    root.mkdir(parents=True, exist_ok=True)
+    with safe_open.writable_file(
+        root, parts, create_directories=True, exclusive=True
+    ) as handle:
         handle.write(data)
-    if executable:
-        os.chmod(path, path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        handle.flush()
+        if executable:
+            fd = handle.fileno()
+            mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            os.fchmod(fd, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.fsync(handle.fileno())
 
 
 # Added tools' definitions and programs name no team.

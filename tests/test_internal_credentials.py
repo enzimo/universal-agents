@@ -190,3 +190,55 @@ def test_merge_env_file_preserves_symlink_and_falls_back_when_dir_unwritable_or_
     merge_env_file(other_owner_env, {}, remove_keys=("NATS_USER",))
     assert other_owner_env.stat().st_ino == orig_inode
     assert other_owner_env.read_text(encoding="utf-8") == "KEEP=owner\n"
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "FOO=1\nSECURE_TOOL_BROKER_TOKEN=evil",
+        "BAD KEY",
+        "1LEADING_DIGIT",
+        "HAS\rCR",
+        "HAS\x00NUL",
+        "#COMMENT_KEY",
+        "",
+    ],
+)
+def test_env_render_and_merge_reject_invalid_variable_names(
+    tmp_path: Path, bad_key: str
+) -> None:
+    from internal_credentials import render_env
+
+    with pytest.raises(ValueError, match="Environment variable names"):
+        render_env({bad_key: "value"})
+
+    env_path = tmp_path / "team.env"
+    with pytest.raises(ValueError, match="Environment variable names"):
+        merge_env_file(env_path, {bad_key: "value"})
+    assert not env_path.exists()
+
+
+def test_merge_env_file_new_file_exdev_fallback_opens_owner_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXDEV/EBUSY fallback on a brand-new env file must create it 0600 from os.open, never 0644 first."""
+
+    env_path = tmp_path / "brand_new.env"
+    seen_open_modes: list[int] = []
+    real_open = os.open
+
+    def _recording_open(path_arg: object, flags: int, mode: int = 0o777) -> int:
+        if Path(path_arg) == env_path:
+            seen_open_modes.append(mode)
+        return real_open(path_arg, flags, mode)
+
+    def _exdev_replace(_src: object, _dst: object) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "open", _recording_open)
+    monkeypatch.setattr(os, "replace", _exdev_replace)
+
+    merge_env_file(env_path, {"WEB_CHAT_AUTH_TOKEN": "uaweb_secret"})
+    assert seen_open_modes == [0o600]
+    assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+    assert parse_env_file(env_path) == {"WEB_CHAT_AUTH_TOKEN": "uaweb_secret"}

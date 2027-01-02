@@ -174,3 +174,23 @@ def test_preserves_review_when_mtime_walk_hits_depth_limit(
     assert result.reviews_removed == 0
     assert result.failures == 1
     assert deep_review.exists()
+
+
+def test_records_flock_oserror_as_failure_without_crashing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+
+    layout = InstanceLayout.at(tmp_path)
+    _write_receipt(layout, age_days=60)
+    review = _make_review(layout.team_import_review_dir, "mac_flock_err", age_days=60)
+
+    def _fail_flock(_fd: int, _op: int) -> None:
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(fcntl, "flock", _fail_flock)
+    result = prune_finished_team_import_reviews(layout, now=NOW.timestamp())
+    assert result.reviews_removed == 0
+    assert result.failures == 1
+    assert review.exists()

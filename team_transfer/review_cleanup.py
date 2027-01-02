@@ -267,6 +267,9 @@ def prune_finished_team_import_reviews(
             except BlockingIOError:
                 note_skipped(result, review_dir, _SKIPPED_LOCKED)
                 return result
+            except OSError as exc:
+                note_open_failure(result, review_dir, exc)
+                return result
             locked, lock_fd = _try_lock_import_file(import_fd, layout.team_import_lock_path, result)
             if not locked:
                 return result

@@ -181,8 +181,9 @@ async def _await_shielded(
     When only the caller task is cancelled, shielding lets cleanup run to
     completion (and optionally re-raises ``CancelledError`` afterwards). When
     the event loop shuts down (such as ``asyncio.run`` cancelling every task),
-    the inner task itself ends cancelled; checking ``task.cancelled()`` breaks
-    out immediately instead of spinning on an already-cancelled task.
+    the inner task itself is cancelled; checking both ``task.cancelled()`` and
+    ``task.cancelling() > 0`` breaks out immediately instead of looping back
+    into ``asyncio.shield`` while the inner task is still unwinding.
     """
 
     task = asyncio.ensure_future(awaitable)
@@ -192,7 +193,7 @@ async def _await_shielded(
             result = await asyncio.shield(task)
             break
         except asyncio.CancelledError:
-            if task.cancelled():
+            if task.cancelled() or getattr(task, "cancelling", lambda: 0)() > 0:
                 raise
             caller_cancelled = True
     if caller_cancelled and reraise_on_caller_cancel:
@@ -302,10 +303,30 @@ async def _kill_async_process_group(
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
-            return
+            pass
         except OSError:
             process.kill()
-        await process.wait()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=2.0)
+        except TimeoutError:
+            pass
+
+
+async def _wait_popen_exit(
+    process: subprocess.Popen[bytes],
+    *,
+    timeout: float,
+    poll_interval: float = 0.02,
+) -> bool:
+    """Wait for a ``subprocess.Popen`` exit without occupying default-executor threads."""
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while process.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        await asyncio.sleep(min(poll_interval, remaining))
+    return True
 
 
 async def _kill_process_group(
@@ -318,19 +339,38 @@ async def _kill_process_group(
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
+        process.poll()
         return
     except OSError:
         process.terminate()
+    if await _wait_popen_exit(process, timeout=max(0.1, grace_seconds)):
+        return
     try:
-        await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=max(0.1, grace_seconds))
-    except TimeoutError:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        except OSError:
-            process.kill()
-        await asyncio.to_thread(process.wait)
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        process.poll()
+        return
+    except OSError:
+        process.kill()
+    await _wait_popen_exit(process, timeout=2.0)
+
+
+async def _gather_tasks_bounded(
+    tasks: Sequence[asyncio.Task[Any] | None],
+    *,
+    timeout: float,
+) -> None:
+    """Wait up to ``timeout`` seconds for tasks to drain, then cancel any still blocked."""
+
+    pending = [task for task in tasks if task is not None and not task.done()]
+    if not pending:
+        return
+    _done, still_pending = await asyncio.wait(pending, timeout=max(0.05, float(timeout)))
+    if still_pending:
+        for task in still_pending:
+            task.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
+    await asyncio.gather(*pending, return_exceptions=True)
 
 
 def _write_private_copy(path: Path, payload: bytes) -> None:
@@ -476,6 +516,9 @@ class SSHSessionBroker:
     _commands: dict[str, _LiveSSHCommand] = field(default_factory=dict, init=False, repr=False)
     _session_commands: dict[str, set[str]] = field(default_factory=dict, init=False, repr=False)
     _active_steps: set[_CancellableStep] = field(default_factory=set, init=False, repr=False)
+    _background_sync_tasks: set[asyncio.Task[Any]] = field(
+        default_factory=set, init=False, repr=False
+    )
     _monitor_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _shutting_down: bool = field(default=False, init=False, repr=False)
     _checked_network_policy: SSHNetworkPolicy | None = field(default=None, init=False, repr=False)
@@ -494,6 +537,34 @@ class SSHSessionBroker:
     def _require_not_shutting_down(self) -> None:
         if self._shutting_down:
             raise SSHSessionUnavailable("SSH session broker is shutting down.")
+
+    def _detach_sync_task(self, sync_task: asyncio.Task[Any]) -> None:
+        """Detach a cancelled settings-sync task without awaiting it from a revoked command runner.
+
+        ``sync_task`` may itself hold ``_settings_lock`` and be inside a shielded
+        ``_fail_closed_all_monitored_work`` or ``enforce_settings_on_live_work``
+        call awaiting this command's ``runner_task``. Returning immediately lets
+        the command runner finish so enforcement unblocks, closes live sessions,
+        and releases ``_settings_lock`` cleanly without forming a task cycle.
+        """
+
+        self._background_sync_tasks.add(sync_task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._background_sync_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                self.logger.debug(
+                    "Detached SSH settings sync task finished with error. "
+                    "event=ssh_detached_settings_sync_failed error=%s",
+                    exc,
+                )
+
+        sync_task.add_done_callback(_on_done)
+        if not sync_task.done():
+            sync_task.cancel()
 
     async def _sync_settings_before_spawn(
         self,
@@ -522,8 +593,7 @@ class SSHSessionBroker:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if revoked_event.is_set() and sync_task not in done:
-                        sync_task.cancel()
-                        await asyncio.gather(sync_task, return_exceptions=True)
+                        self._detach_sync_task(sync_task)
                         return
                     sync_result = sync_task.result()
                 finally:
@@ -1559,14 +1629,14 @@ class SSHSessionBroker:
             )
             if step.revoked_event.is_set():
                 await _kill_async_process_group(process, grace_seconds=1.0)
-                await asyncio.gather(comm_task, return_exceptions=True)
+                await _gather_tasks_bounded((comm_task,), timeout=1.0)
                 raise ExecutionAuthorizationDenied(
                     step.invalidation_reason
                     or "SSH session or delegation became inactive during operation."
                 )
             if comm_task not in done:
                 await _kill_async_process_group(process, grace_seconds=1.0)
-                await asyncio.gather(comm_task, return_exceptions=True)
+                await _gather_tasks_bounded((comm_task,), timeout=1.0)
                 raise TimeoutError(f"SSH step timed out after {timeout_seconds:.1f}s.")
             raw_out, raw_err = comm_task.result()
             out_text = scrubber.scrub_bytes(raw_out or b"").decode("utf-8", errors="replace")
@@ -2310,7 +2380,10 @@ class SSHSessionBroker:
             elif keep_stdin_open:
                 _close_async_stdin(process)
 
-            await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
+            if cmd.status in {SSHCommandStatus.REVOKED, SSHCommandStatus.TIMED_OUT}:
+                await _gather_tasks_bounded((stdout_task, stderr_task, wait_task), timeout=2.0)
+            else:
+                await asyncio.gather(stdout_task, stderr_task, wait_task, return_exceptions=True)
             cmd.exit_code = process.returncode
             self._finalize_command_buffers(cmd)
             if cmd.status is SSHCommandStatus.RUNNING:
@@ -2392,6 +2465,10 @@ class SSHSessionBroker:
             if revoke_waiter is not None and not revoke_waiter.done():
                 revoke_waiter.cancel()
                 await asyncio.gather(revoke_waiter, return_exceptions=True)
+            for task in (stdout_task, stderr_task, wait_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             if process is not None:
                 _close_async_stdin(process)
             cmd.process = None
@@ -2536,6 +2613,7 @@ class SSHSessionBroker:
                     step.invalidation_reason = reason
                 step.revoked_event.set()
         cmd_ids = tuple(self._session_commands.get(session_id, ()))
+        current_task = asyncio.current_task()
         tasks: list[asyncio.Task[None]] = []
         terminated = 0
         for cmd_id in cmd_ids:
@@ -2546,7 +2624,11 @@ class SSHSessionBroker:
             if reason:
                 cmd.invalidation_reason = reason
             cmd.revoked_event.set()
-            if cmd.runner_task is not None and not cmd.runner_task.done():
+            if (
+                cmd.runner_task is not None
+                and not cmd.runner_task.done()
+                and cmd.runner_task is not current_task
+            ):
                 tasks.append(cmd.runner_task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -2558,9 +2640,10 @@ class SSHSessionBroker:
         """Stop all running commands, cancel active steps, and close every live PTY session."""
 
         self._shutting_down = True
+        current_task = asyncio.current_task()
         monitor = self._monitor_task
         self._monitor_task = None
-        if monitor is not None and not monitor.done() and monitor is not asyncio.current_task():
+        if monitor is not None and not monitor.done() and monitor is not current_task:
             monitor.cancel()
             await asyncio.gather(monitor, return_exceptions=True)
 
@@ -2574,24 +2657,39 @@ class SSHSessionBroker:
             if cmd.status is SSHCommandStatus.RUNNING:
                 cmd.invalidation_reason = shutdown_reason
                 cmd.revoked_event.set()
-                if cmd.runner_task is not None and not cmd.runner_task.done():
+                if (
+                    cmd.runner_task is not None
+                    and not cmd.runner_task.done()
+                    and cmd.runner_task is not current_task
+                ):
                     cmd_tasks.append(cmd.runner_task)
-        if cmd_tasks:
-            await asyncio.gather(*cmd_tasks, return_exceptions=True)
-
-        session_ids = tuple(self._sessions.keys())
-        for sid in session_ids:
-            try:
-                await self._close(session_id=sid, disconnected=True)
-            except Exception:
-                self.logger.exception(
-                    "Failed to close live SSH session during broker shutdown. "
-                    "event=ssh_broker_shutdown_close_failed session_id=%s",
-                    sid,
-                )
-        in_flight_closes = tuple(self._closing_tasks.values())
-        if in_flight_closes:
-            await asyncio.gather(*in_flight_closes, return_exceptions=True)
+        session_ids: tuple[str, ...] = ()
+        try:
+            if cmd_tasks:
+                await asyncio.gather(*cmd_tasks, return_exceptions=True)
+        finally:
+            session_ids = tuple(self._sessions.keys())
+            for sid in session_ids:
+                try:
+                    await self._close(session_id=sid, disconnected=True)
+                except Exception:
+                    self.logger.exception(
+                        "Failed to close live SSH session during broker shutdown. "
+                        "event=ssh_broker_shutdown_close_failed session_id=%s",
+                        sid,
+                    )
+            in_flight_closes = tuple(self._closing_tasks.values())
+            if in_flight_closes:
+                await asyncio.gather(*in_flight_closes, return_exceptions=True)
+            detached_sync = [
+                task
+                for task in list(self._background_sync_tasks)
+                if not task.done() and task is not current_task
+            ]
+            if detached_sync:
+                for task in detached_sync:
+                    task.cancel()
+                await _gather_tasks_bounded(detached_sync, timeout=2.0)
         self.logger.info(
             "Shut down SSH session broker. event=ssh_broker_shutdown closed_sessions=%d stopped_commands=%d",
             len(session_ids),
@@ -2915,12 +3013,17 @@ class SSHSessionBroker:
             if step.session.session_id == session_id:
                 step.invalidation_reason = reason
                 step.revoked_event.set()
+        current_task = asyncio.current_task()
         cmd_tasks: list[asyncio.Task[None]] = []
         for cmd in list(self._commands.values()):
             if cmd.session_id == session_id and cmd.status is SSHCommandStatus.RUNNING:
                 cmd.invalidation_reason = reason
                 cmd.revoked_event.set()
-                if cmd.runner_task is not None and not cmd.runner_task.done():
+                if (
+                    cmd.runner_task is not None
+                    and not cmd.runner_task.done()
+                    and cmd.runner_task is not current_task
+                ):
                     cmd_tasks.append(cmd.runner_task)
         if cmd_tasks:
             await asyncio.gather(*cmd_tasks, return_exceptions=True)
@@ -3042,12 +3145,17 @@ class SSHSessionBroker:
         for step in list(self._active_steps):
             step.invalidation_reason = reason
             step.revoked_event.set()
+        current_task = asyncio.current_task()
         cmd_tasks: list[asyncio.Task[None]] = []
         for cmd in list(self._commands.values()):
             if cmd.status is SSHCommandStatus.RUNNING:
                 cmd.invalidation_reason = reason
                 cmd.revoked_event.set()
-                if cmd.runner_task is not None and not cmd.runner_task.done():
+                if (
+                    cmd.runner_task is not None
+                    and not cmd.runner_task.done()
+                    and cmd.runner_task is not current_task
+                ):
                     cmd_tasks.append(cmd.runner_task)
         if cmd_tasks:
             await asyncio.gather(*cmd_tasks, return_exceptions=True)

@@ -208,8 +208,24 @@ def test_control_unit_rejects_traversal_owned_elsewhere_and_mismatched_files(tmp
             ),
         )
 
-    # Direct _write calls also refuse escaping paths.
+    # Direct _write calls also refuse escaping paths and symlinked targets/parents.
     with pytest.raises(TransferFileError):
         _write(tmp_path / "control", "../outside.txt", b"nope")
     with pytest.raises(TransferFileError):
         _write(tmp_path / "control", "/etc/outside.txt", b"nope")
+
+    outside = tmp_path / "outside_control.txt"
+    outside.write_text("keep-me", encoding="utf-8")
+    control_root = tmp_path / "control_symlink"
+    control_root.mkdir()
+    (control_root / "SOUL.md").symlink_to(outside)
+    with pytest.raises(TransferFileError):
+        _write(control_root, "SOUL.md", b"overwritten")
+    assert outside.read_text(encoding="utf-8") == "keep-me"
+
+    outside_dir = tmp_path / "outside_control_dir"
+    outside_dir.mkdir()
+    (control_root / "sub").symlink_to(outside_dir)
+    with pytest.raises(TransferFileError):
+        _write(control_root, "sub/file.yaml", b"overwritten")
+    assert not (outside_dir / "file.yaml").exists()
