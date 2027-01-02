@@ -76,6 +76,11 @@ def test_normalize_model_id_tail_strips_gateway_bedrock_and_version_suffix() -> 
         "gpt-chat-latest",
         "gpt-daybreak-blue-latest",
         "gpt-daybreak-red-latest",
+        "daybreak-red-latest",
+        "daybreak-blue-latest",
+        "us.openai.gpt-daybreak-blue-5.6-sol",
+        "global.openai.gpt-daybreak-blue-5.6-sol",
+        "bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol",
         "chat-latest",
         "chatgpt-4o-latest",
         "chatgpt/gpt-5.4",
@@ -214,6 +219,14 @@ def test_is_openai_litellm_route_requires_openai_tail_for_custom_api_base() -> N
     ) is True
     assert is_openai_litellm_route(
         model_id="databricks/databricks-gpt-5-4",
+        api_base="https://gateway.example/v1",
+    ) is True
+    assert is_openai_litellm_route(
+        model_id="daybreak-red-latest",
+        api_base="https://gateway.example/v1",
+    ) is True
+    assert is_openai_litellm_route(
+        model_id="bedrock_mantle/openai.gpt-daybreak-blue-5.6-sol",
         api_base="https://gateway.example/v1",
     ) is True
 

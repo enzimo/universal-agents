@@ -11,6 +11,7 @@ from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build
 from custom_tools.providers.runtime_settings import (
     plan_runtime_settings_change,
 )
+from tests.openai_image_detail_support import image_and_tool_messages
 
 
 def _tool_turn_messages(
@@ -161,49 +162,6 @@ def test_stale_deepseek_reasoning_tool_exchange_is_pruned_as_a_block() -> None:
     assert rendered.count("call_fresh") == 2
 
 
-def _image_and_tool_messages() -> list[dict]:
-    sample_png = b"\x89PNG\r\n\x1a\nlitellm-image"
-    return [
-        {
-            "role": "user",
-            "content": [
-                {"text": "Inspect this"},
-                {"image": {"format": "png", "source": {"bytes": sample_png}}},
-                {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": None}},
-                {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": "low"}},
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "toolUse": {
-                        "toolUseId": "call_img_1",
-                        "name": "take_screenshot",
-                        "input": {},
-                    }
-                }
-            ],
-        },
-        {
-            "role": "user",
-            "content": [
-                {
-                    "toolResult": {
-                        "toolUseId": "call_img_1",
-                        "status": "success",
-                        "content": [
-                            {"text": "captured"},
-                            {"image": {"format": "png", "source": {"bytes": sample_png}}},
-                            {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": "auto"}},
-                        ],
-                    }
-                }
-            ],
-        },
-    ]
-
-
 @pytest.mark.parametrize(
     ("model_id", "api_base"),
     [
@@ -232,7 +190,10 @@ def test_litellm_chat_defaults_image_detail_to_high_for_openai_routes_without_mu
             model_keys=env_model_keys("test-key"),
         )
     )
-    messages = _image_and_tool_messages()
+    messages = image_and_tool_messages(
+        sample_png=b"\x89PNG\r\n\x1a\nlitellm-image",
+        user_text="Inspect this",
+    )
     snapshot = copy.deepcopy(messages)
 
     request = model.format_request(messages)
@@ -279,7 +240,10 @@ def test_litellm_chat_keeps_non_openai_routes_unchanged(
             model_keys=env_model_keys("test-key"),
         )
     )
-    messages = _image_and_tool_messages()
+    messages = image_and_tool_messages(
+        sample_png=b"\x89PNG\r\n\x1a\nlitellm-image",
+        user_text="Inspect this",
+    )
     snapshot = copy.deepcopy(messages)
 
     request = model.format_request(messages)

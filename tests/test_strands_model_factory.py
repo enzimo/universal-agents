@@ -477,46 +477,12 @@ def test_native_anthropic_model_streams_with_signed_context_key_binding_and_no_f
 
 
 def _factory_image_and_tool_messages() -> list[dict]:
-    sample_png = b"\x89PNG\r\n\x1a\nfactory-image"
-    return [
-        {
-            "role": "user",
-            "content": [
-                {"text": "Inspect this image"},
-                {"image": {"format": "png", "source": {"bytes": sample_png}}},
-                {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": None}},
-                {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": "low"}},
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "toolUse": {
-                        "toolUseId": "call_factory_img",
-                        "name": "take_screenshot",
-                        "input": {},
-                    }
-                }
-            ],
-        },
-        {
-            "role": "user",
-            "content": [
-                {
-                    "toolResult": {
-                        "toolUseId": "call_factory_img",
-                        "status": "success",
-                        "content": [
-                            {"text": "captured"},
-                            {"image": {"format": "png", "source": {"bytes": sample_png}}},
-                            {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": "auto"}},
-                        ],
-                    }
-                }
-            ],
-        },
-    ]
+    from tests.openai_image_detail_support import image_and_tool_messages
+
+    return image_and_tool_messages(
+        sample_png=b"\x89PNG\r\n\x1a\nfactory-image",
+        tool_use_id="call_factory_img",
+    )
 
 
 def test_openai_chat_completions_route_defaults_image_detail_to_high_without_mutating() -> None:

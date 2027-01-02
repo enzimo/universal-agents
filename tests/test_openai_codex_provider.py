@@ -203,6 +203,7 @@ def test_openai_codex_responses_model_defaults_image_detail_to_high_without_muta
     import copy
     from custom_agents.openai_image_detail import OpenAIHighDetailResponsesModel
     from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
+    from tests.openai_image_detail_support import image_and_tool_messages
 
     auth_store = tmp_path / "codex_auth.json"
     auth_store.write_text(_codex_auth_payload(_jwt()), encoding="utf-8")
@@ -216,46 +217,12 @@ def test_openai_codex_responses_model_defaults_image_detail_to_high_without_muta
     )
     assert isinstance(model, OpenAIHighDetailResponsesModel)
 
-    sample_png = b"\x89PNG\r\n\x1a\ncodex-image"
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"text": "Inspect these screenshots"},
-                {"image": {"format": "png", "source": {"bytes": sample_png}}},
-                {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": None}},
-                {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": "low"}},
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "toolUse": {
-                        "toolUseId": "call_codex_img",
-                        "name": "capture_screen",
-                        "input": {},
-                    }
-                }
-            ],
-        },
-        {
-            "role": "user",
-            "content": [
-                {
-                    "toolResult": {
-                        "toolUseId": "call_codex_img",
-                        "status": "success",
-                        "content": [
-                            {"text": "captured"},
-                            {"image": {"format": "png", "source": {"bytes": sample_png}}},
-                            {"image": {"format": "png", "source": {"bytes": sample_png}, "detail": "auto"}},
-                        ],
-                    }
-                }
-            ],
-        },
-    ]
+    messages = image_and_tool_messages(
+        sample_png=b"\x89PNG\r\n\x1a\ncodex-image",
+        tool_use_id="call_codex_img",
+        tool_name="capture_screen",
+        user_text="Inspect these screenshots",
+    )
     snapshot = copy.deepcopy(messages)
 
     request = model._format_request(messages, [], model_state={})  # noqa: SLF001 - verifies wire contract.

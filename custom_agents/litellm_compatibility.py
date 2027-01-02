@@ -34,12 +34,14 @@ _OPENAI_MODEL_TAIL_PREFIX_RE = re.compile(
     r"^(?:(?:us-gov|in)\.openai\.|databricks-|system\.ai\.|openai-)"
 )
 # Proprietary OpenAI model families: numbered GPT generations (3.5, 4/4o, 5+),
-# unnumbered gpt-<alias>-latest aliases, chatgpt-*, chat-latest, codex-mini, and o-series.
+# unnumbered gpt-<alias>-latest aliases, daybreak-red/blue aliases, chatgpt-*,
+# chat-latest, codex-mini, and o-series.
 # Explicitly excludes open-weight gpt-oss/gpt-j/gpt-neo models and non-OpenAI vendors.
 _OPENAI_MODEL_FAMILY_PATTERN = re.compile(
     r"^(?!gpt-(?:oss|j|neo)(?:$|[-.:]))(?:"
     r"gpt-(?:3\.5|4o?|[5-9]|[1-9]\d+)(?:$|[-.])|"
     r"gpt-[a-z0-9-]+-latest$|"
+    r"(?:gpt-)?daybreak-(?:red|blue)(?:$|[-.])|"
     r"chatgpt(?:$|[-.])|"
     r"chat-latest$|"
     r"codex-mini(?:$|[-.])|"
