@@ -637,8 +637,12 @@ class ToolCatalog:
         """Add one MCP connection's tool, and its function-name prefix, to the catalog."""
 
         tool = mcp_tool_definition(record, levels)
+        prefix = record.descriptor.tool_name_prefix
+        owner = self.mcp_prefixes.get(prefix)
+        if owner is not None and owner != tool.tool_id:
+            raise CatalogError(f"MCP tool prefix {prefix!r} belongs to both {owner!r} and {tool.tool_id!r}.")
         self.add_tool(tool)
-        self.mcp_prefixes[record.descriptor.tool_name_prefix] = tool.tool_id
+        self.mcp_prefixes[prefix] = tool.tool_id
         return tool
 
     def load_procedures(self, handlers_file: Path) -> None:
@@ -767,7 +771,9 @@ class ToolCatalog:
             return self.resolve_installed_procedure(str((arguments or {}).get("definition_id") or ""))
         binding = self.functions.get(function)
         if binding is None:
-            for prefix, tool_id in self.mcp_prefixes.items():
+            for prefix, tool_id in sorted(
+                self.mcp_prefixes.items(), key=lambda item: len(item[0]), reverse=True
+            ):
                 if function.startswith(f"{prefix}_"):
                     return self.resolve_mcp(tool_id, function[len(prefix) + 1 :])
             return OperationResolutionV1(
@@ -828,20 +834,20 @@ class ToolCatalog:
         return False
 
     def resolve_http(self, method: str, url: str) -> OperationResolutionV1:
-        """The web API operation a request needs, found by its host."""
+        """The web API operation a request needs, found by its origin or host."""
 
         raw_url = str(url or "")
-        try:
-            host = (urlsplit(raw_url).hostname or "").lower()
-        except ValueError:
+        origin = web_origin(raw_url)
+        if origin is None:
             return OperationResolutionV1(
                 tool_id=UNLISTED_WEB_TOOL,
                 operation=f"{str(method or '').strip().lower() or 'request'}:unrecognized_url",
                 level=AccessLevel.FULL,
                 source=ClassificationSource.UNREVIEWED,
-                detail="The request URL is not valid.",
+                detail="The request URL is not a valid http(s) address.",
             )
-        tool_id = self.http_origins.get(web_origin(raw_url) or "") or self.http_hosts.get(host)
+        host = (urlsplit(origin).hostname or "").lower()
+        tool_id = self.http_origins.get(origin) or self.http_hosts.get(host)
         if tool_id is None:
             return OperationResolutionV1(
                 tool_id=UNLISTED_WEB_TOOL,

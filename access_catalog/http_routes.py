@@ -14,7 +14,7 @@ unmatched request with a lower default level.
 from __future__ import annotations
 
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -35,7 +35,36 @@ METHOD_DEFAULT_LEVELS: dict[str, AccessLevel] = {
     "DELETE": AccessLevel.FULL,
 }
 _PLACEHOLDER = re.compile(r"^\{[A-Za-z_][A-Za-z0-9_]*\}$")
-_AMBIGUOUS_ESCAPES = ("%2f", "%5c", "%2e", "%00")
+_PERCENT_ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
+# Reject encoded percent (double-encoding), dot, slash, backslash, and DEL
+# (plus all ASCII control bytes < 0x20 checked below).
+_AMBIGUOUS_PERCENT_BYTES = frozenset({0x25, 0x2E, 0x2F, 0x5C, 0x7F})
+
+
+def _decode_canonical_segment(segment: str) -> str | None:
+    """Decode percent-escapes in one path segment; return ``None`` if ambiguous or unsafe."""
+
+    if "%" not in segment:
+        return segment
+    idx = 0
+    length = len(segment)
+    while idx < length:
+        pos = segment.find("%", idx)
+        if pos == -1:
+            break
+        match = _PERCENT_ESCAPE.match(segment, pos)
+        if match is None:
+            return None
+        byte = int(match.group(1), 16)
+        if byte < 0x20 or byte in _AMBIGUOUS_PERCENT_BYTES:
+            return None
+        idx = pos + 3
+    decoded = unquote(segment)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+        return None
+    if "/" in decoded or "\\" in decoded or decoded in {"", ".", ".."}:
+        return None
+    return decoded
 
 
 def canonical_path_segments(path: str) -> tuple[str, ...] | None:
@@ -43,17 +72,22 @@ def canonical_path_segments(path: str) -> tuple[str, ...] | None:
 
     if not path.startswith("/") or "\\" in path:
         return None
-    lowered = path.lower()
-    if any(escape in lowered for escape in _AMBIGUOUS_ESCAPES):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
         return None
     segments = path[1:].split("/")
     if segments == [""]:
         return ()
     if segments[-1] == "":
         segments = segments[:-1]  # one trailing slash is harmless
-    if any(segment in {"", ".", ".."} for segment in segments):
-        return None
-    return tuple(segments)
+    canonical: list[str] = []
+    for segment in segments:
+        if segment in {"", ".", ".."}:
+            return None
+        decoded = _decode_canonical_segment(segment)
+        if decoded is None:
+            return None
+        canonical.append(decoded)
+    return tuple(canonical)
 
 
 def _route_matches(route: HttpRouteV1, method: str, segments: tuple[str, ...]) -> bool:
@@ -75,7 +109,7 @@ def classify_http_request(tool: ToolDefinitionV1, method: str, url_or_path: str)
     raw_target = str(url_or_path or "")
     if "://" in raw_target:
         try:
-            path = urlsplit(raw_target).path
+            parts = urlsplit(raw_target)
         except ValueError:
             return OperationResolutionV1(
                 tool_id=tool.tool_id,
@@ -84,9 +118,18 @@ def classify_http_request(tool: ToolDefinitionV1, method: str, url_or_path: str)
                 source=ClassificationSource.UNREVIEWED,
                 detail="The request URL is not valid.",
             )
+        if not parts.netloc:
+            return OperationResolutionV1(
+                tool_id=tool.tool_id,
+                operation=f"{normalized_method.lower() or 'request'}:unrecognized_path",
+                level=AccessLevel.FULL,
+                source=ClassificationSource.UNREVIEWED,
+                detail="The request URL is not valid.",
+            )
+        path = parts.path or "/"
     else:
         path = raw_target.split("#", 1)[0].split("?", 1)[0]
-    segments = canonical_path_segments(path or "/")
+    segments = canonical_path_segments(path)
     if segments is None:
         return OperationResolutionV1(
             tool_id=tool.tool_id,

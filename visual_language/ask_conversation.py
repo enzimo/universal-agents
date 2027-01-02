@@ -472,11 +472,14 @@ def _validate_proposals(raw: Any) -> tuple[AskConversationProposal, ...]:
             entry.get("id"), field=f"{prefix}.id", max_chars=ASK_CONVERSATION_MAX_ID_CHARS
         )
         raw_page = entry.get("page")
-        page = (
-            _validate_wikilink(raw_page, field=f"{prefix}.page")
-            if raw_page is not None and str(raw_page).strip()
-            else ""
-        )
+        if raw_page is None:
+            page = ""
+        elif not isinstance(raw_page, str):
+            raise AskConversationValidationError(f"Field '{prefix}.page' must be text.")
+        elif not strip_ascii_whitespace(raw_page):
+            page = ""
+        else:
+            page = _validate_wikilink(raw_page, field=f"{prefix}.page")
         raw_title = entry.get("title")
         title = (
             _validate_single_line_text(

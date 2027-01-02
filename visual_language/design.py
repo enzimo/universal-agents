@@ -229,6 +229,10 @@ def _leading_indent(line: str) -> int:
     return count
 
 
+_YAML_NODE_PREFIX_RE = re.compile(r"^(?:(?:&[^\s,\[\]{}]+|![^\s,\[\]{}]*)[ \t]+)+")
+_YAML_DIRECTIVE_OR_MARKER_RE = re.compile(r"^(?:%|---(?:[ \t]|$)|\.\.\.(?:[ \t]|$))")
+
+
 @lru_cache(maxsize=16)
 def _top_level_key_patterns(key: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
     escaped = re.escape(key)
@@ -236,8 +240,13 @@ def _top_level_key_patterns(key: str) -> tuple[re.Pattern[str], re.Pattern[str]]
     top_or_explicit = re.compile(
         rf"""^(?:{key_token}[ \t]*:|\?[ \t]+{key_token}(?:[ \t]*(?:#.*)?$))"""
     )
-    flow = re.compile(rf"""(?:^|[{{,])[ \t]*{key_token}[ \t]*:""")
+    flow = re.compile(rf"""(?:^|[{{,])[ \t]*(?:(?:&[^\s,\[\]{{}}]+|![^\s,\[\]{{}}]*)[ \t]+)*{key_token}[ \t]*:""")
     return top_or_explicit, flow
+
+
+def _strip_yaml_node_prefixes(text: str) -> str:
+    """Strip leading YAML anchor (`&a`) or tag (`!tag` / `!!str`) prefixes."""
+    return _YAML_NODE_PREFIX_RE.sub("", text.lstrip("\ufeff"))
 
 
 def raw_block_mentions_top_level_key(raw_block: str, key: str) -> bool:
@@ -251,15 +260,31 @@ def raw_block_mentions_top_level_key(raw_block: str, key: str) -> bool:
         meaningful.append(plain)
     if not meaningful:
         return False
+    # Skip leading YAML directives (`%YAML`, `%TAG`) and document markers (`---`)
+    # so they cannot hide a top-level flow or block key from unreadable-block checks.
+    content_lines = [
+        line
+        for line in meaningful
+        if not _YAML_DIRECTIVE_OR_MARKER_RE.match(strip_ascii_whitespace(line))
+    ]
+    if not content_lines:
+        return False
     top_or_explicit_re, flow_re = _top_level_key_patterns(key)
-    first_trimmed = strip_ascii_whitespace(meaningful[0])
-    if first_trimmed.startswith("{"):
-        return bool(flow_re.search(" ".join(meaningful)))
-    min_indent = min(_leading_indent(line) for line in meaningful)
-    for line in meaningful:
-        if _leading_indent(line) != min_indent:
+    first_unwrapped = _strip_yaml_node_prefixes(strip_ascii_whitespace(content_lines[0]))
+    if first_unwrapped.startswith("{"):
+        return bool(flow_re.search(" ".join(content_lines)))
+    # Use the first line's indentation as well as the minimum indentation so an
+    # unindented broken continuation line inside an indented block cannot mask a
+    # top-level key at the mapping's actual column, while still ignoring nested
+    # keys deeper than the first top-level mapping line.
+    first_indent = _leading_indent(content_lines[0])
+    min_indent = min(_leading_indent(line) for line in content_lines)
+    top_indents = {first_indent, min_indent}
+    for line in content_lines:
+        indent = _leading_indent(line)
+        if indent not in top_indents:
             continue
-        candidate = line[min_indent:].lstrip("\ufeff")
+        candidate = _strip_yaml_node_prefixes(line[indent:])
         if top_or_explicit_re.match(candidate):
             return True
     return False

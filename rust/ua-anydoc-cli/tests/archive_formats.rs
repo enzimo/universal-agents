@@ -169,3 +169,43 @@ fn truncated_archive_returns_a_conversion_error() {
     assert_eq!(result.status.code(), Some(1), "must return a normal error");
     assert!(String::from_utf8_lossy(&result.stderr).starts_with("anydoc:"));
 }
+
+#[test]
+fn xlsx_decompression_bomb_is_rejected_before_calamine_inflates_it() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for (name, content) in spreadsheet_parts() {
+        if name == "xl/worksheets/sheet1.xml" {
+            continue;
+        }
+        writer.start_file(name, options).expect("start part");
+        writer.write_all(content.as_bytes()).expect("write part");
+    }
+    // 130 MiB of zeros compresses to ~130 KiB via DEFLATE, exceeding the 128 MiB
+    // per-entry decompression cap. Without CLI preflight, calamine reads it
+    // unbounded via `read_to_end`.
+    writer
+        .start_file("xl/worksheets/sheet1.xml", options)
+        .expect("start bomb part");
+    let chunk = vec![b' '; 1024 * 1024];
+    for _ in 0..130 {
+        writer.write_all(&chunk).expect("write bomb chunk");
+    }
+    let bytes = writer.finish().expect("finish bomb archive").into_inner();
+    assert!(
+        bytes.len() < 1024 * 1024,
+        "bomb fixture should stay small on disk"
+    );
+
+    let result = convert("xlsx", &bytes);
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "decompression bomb must fail cleanly with conversion error"
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.starts_with("anydoc:") && stderr.contains("decompressed size"),
+        "unexpected stderr: {stderr}"
+    );
+}

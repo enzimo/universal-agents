@@ -966,3 +966,143 @@ def test_tool_setup_provider_is_not_secure_cli_callable() -> None:
     result = _secure_cli_impl("tool_setup", "status", {"tool_ids": ["cli:github"]}, "test")
     assert result["status"] == "error"
     assert "dedicated function tools" in result["content"][0]["text"]
+
+
+def test_cli_unknown_command_with_flags_needs_full_and_dangling_global_value_flag_rejected() -> None:
+    from access_catalog.cli_commands import (
+        CliCommandTable,
+        CommandLineRejected,
+        classify_command_line,
+        parse_command_line,
+    )
+
+    table = CliCommandTable(
+        cli="gog",
+        commands={"gmail.list": READ},
+        global_flags=frozenset({"--help", "--version"}),
+        global_flags_with_value=frozenset({"--account"}),
+    )
+    # Unknown subcommand with trailing or global flags must classify as FULL, never READ.
+    assert classify_command_line(parse_command_line(["unknown_danger", "--force"], table), table) is FULL
+    assert (
+        classify_command_line(
+            parse_command_line(["--account", "alice@example.com", "unknown_danger"], table), table
+        )
+        is FULL
+    )
+    # Pure global flags with no remaining command words remain READ.
+    assert classify_command_line(parse_command_line(["--version"], table), table) is READ
+    # Global value flag missing its value must be rejected.
+    with pytest.raises(CommandLineRejected, match="requires a value"):
+        parse_command_line(["--account"], table)
+
+
+def test_http_routes_prevent_percent_encoding_control_char_and_empty_path_downgrades() -> None:
+    from access_catalog.http_routes import classify_http_request
+
+    tool = ToolDefinitionV1(
+        tool_id="http:example",
+        kind=ToolKind.HTTP,
+        display_name="Example",
+        hosts=("api.example.test",),
+        routes=(
+            HttpRouteV1(name="admin.panel", method="GET", path="/api/admin", level=FULL),
+            HttpRouteV1(name="items.read", method="GET", path="/api/items/{id}", level=READ),
+        ),
+    )
+
+    # Percent-encoded ASCII letters must still match the restricted route (FULL).
+    encoded = classify_http_request(tool, "GET", "https://api.example.test/api/%61dmin")
+    assert (encoded.operation, encoded.level) == ("route:admin.panel", FULL)
+
+    # Double-encoding, malformed escapes, literal control chars, and empty paths fail closed to FULL.
+    for target in (
+        "https://api.example.test/api/%252e%252e/admin",
+        "https://api.example.test/api/%2",
+        "https://api.example.test/api/admin%00",
+        "/api/admin\x00",
+        "/api/admin\r\n",
+        "",
+        "?only=query",
+    ):
+        resolved = classify_http_request(tool, "GET", target)
+        assert resolved.level is FULL, f"{target!r} downgraded to {resolved}"
+        assert resolved.source is ClassificationSource.UNREVIEWED
+
+    # Legitimate percent-encoded placeholder values and root-less origin URLs continue to work.
+    assert classify_http_request(tool, "GET", "https://api.example.test/api/items/hello%20world").level is READ
+    assert classify_http_request(tool, "GET", "https://api.example.test").level is READ
+
+
+def test_resolve_http_rejects_non_http_schemes_and_invalid_ports(catalog) -> None:
+    from access_catalog.catalog import UNLISTED_WEB_TOOL
+
+    for bad_url in (
+        "ftp://api.github.com/repos",
+        "file://api.github.com/etc/passwd",
+        "https://api.github.com:99999/repos",
+        "https://api.github.com:0/repos",
+    ):
+        resolved = catalog.resolve_http("GET", bad_url)
+        assert resolved.tool_id == UNLISTED_WEB_TOOL, bad_url
+        assert resolved.level is FULL
+        assert resolved.source is ClassificationSource.UNREVIEWED
+
+
+def test_mcp_prefix_matching_prefers_longest_prefix_and_rejects_duplicates() -> None:
+    from types import SimpleNamespace
+
+    from access_catalog.catalog import CatalogError, ToolCatalog
+
+    def _record(name: str, prefix: str, op_name: str):
+        return SimpleNamespace(
+            descriptor=SimpleNamespace(
+                connection_name=name,
+                tool_name_prefix=prefix,
+                credential_injections=(),
+            ),
+            operations=(
+                SimpleNamespace(
+                    operation_name=op_name,
+                    operation_digest="d" * 64,
+                    description="",
+                ),
+            ),
+        )
+
+    cat = ToolCatalog()
+    cat.add_mcp_tool(_record("git", "git", "status"))
+    cat.add_mcp_tool(_record("github", "git_hub", "delete_repo"))
+
+    resolved = cat.resolve_function("git_hub_delete_repo")
+    assert resolved.tool_id == "mcp:github"
+    assert resolved.operation == "delete_repo"
+
+    with pytest.raises(CatalogError, match="MCP tool prefix"):
+        cat.add_mcp_tool(_record("git_dup", "git", "other"))
+
+
+def test_instance_tools_private_hosts_and_proposed_filename_validation() -> None:
+    from access_catalog.catalog import CatalogError
+    from access_catalog.instance_tools import private_host_names, proposed_tool_filename
+
+    flagged = private_host_names(
+        [
+            "localhost.",
+            "printer.local.",
+            "metadata.google.internal.",
+            "[::1]",
+            "fe80::1%eth0",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "100.64.0.1",
+            "api.github.com",
+        ]
+    )
+    assert "api.github.com" not in flagged
+    assert len(flagged) == 8
+
+    assert proposed_tool_filename("http:demo") == "proposed-http-demo.yaml"
+    for bad_id in ("http:../../etc/evil", "http:a/b", "http:a..b", "bad"):
+        with pytest.raises(CatalogError, match="Invalid tool id"):
+            proposed_tool_filename(bad_id)

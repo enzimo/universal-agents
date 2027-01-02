@@ -133,13 +133,47 @@ def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def _frontmatter_name(skill_file: Path) -> str:
+def _read_regular_file_bounded(path: Path, *, max_bytes: int, error_label: str) -> bytes:
+    """Read a regular non-symlink file without buffering more than ``max_bytes``."""
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        raw = skill_file.read_bytes()
+        fd = os.open(path, flags)
     except OSError as exc:
-        raise SkillRepositoryError(f"Could not read {skill_file}: {exc}") from exc
-    if len(raw) > MAX_SINGLE_FILE_BYTES:
-        raise SkillRepositoryError(f"Skill definition exceeds the single-file limit: {skill_file}")
+        if path.is_symlink():
+            raise SkillRepositoryError(f"Skill contains a symbolic link: {error_label}") from exc
+        raise SkillRepositoryError(f"Could not read {error_label}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SkillRepositoryError(f"Skill contains a non-regular file: {error_label}")
+        if info.st_size > max_bytes:
+            raise SkillRepositoryError(
+                f"Skill file exceeds the {max_bytes}-byte limit: {error_label}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise SkillRepositoryError(
+                    f"Skill file exceeds the {max_bytes}-byte limit: {error_label}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise SkillRepositoryError(f"Could not read {error_label}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
+def _frontmatter_name(skill_file: Path) -> str:
+    raw = _read_regular_file_bounded(
+        skill_file, max_bytes=MAX_SINGLE_FILE_BYTES, error_label=str(skill_file)
+    )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -399,7 +433,11 @@ def _validate_walk_directories(
             )
 
 
-def _iter_skill_tree_files(skill_root: Path) -> Iterator[tuple[str, bytes]]:
+def _iter_skill_tree_files(
+    skill_root: Path,
+    *,
+    max_single_file_bytes: int = MAX_SINGLE_FILE_BYTES,
+) -> Iterator[tuple[str, bytes]]:
     if skill_root.is_symlink() or not skill_root.is_dir():
         raise SkillRepositoryError("Selected skill root must be a regular directory.")
     for current_root, directories, files in os.walk(skill_root, followlinks=False):
@@ -414,7 +452,9 @@ def _iter_skill_tree_files(skill_root: Path) -> Iterator[tuple[str, bytes]]:
             if not stat.S_ISREG(mode):
                 raise SkillRepositoryError(f"Skill contains a non-regular file: {relative}")
             _check_skill_tree_control_characters(relative)
-            yield relative, path.read_bytes()
+            yield relative, _read_regular_file_bounded(
+                path, max_bytes=max_single_file_bytes, error_label=relative
+            )
 
 
 def build_skill_tree_manifest(
@@ -427,7 +467,7 @@ def build_skill_tree_manifest(
     """Validate and digest every regular file in one selected skill tree."""
 
     return _build_skill_tree_manifest_core(
-        _iter_skill_tree_files(skill_root),
+        _iter_skill_tree_files(skill_root, max_single_file_bytes=max_single_file_bytes),
         max_files=max_files,
         max_total_bytes=max_total_bytes,
         max_single_file_bytes=max_single_file_bytes,
@@ -439,7 +479,7 @@ def copy_skill_to_quarantine(source: Path, destination: Path) -> SkillTreeManife
     """Copy an already selected tree and return the digest of the copy."""
 
     source_manifest = build_skill_tree_manifest(source)
-    if destination.exists():
+    if destination.exists() or destination.is_symlink():
         raise SkillRepositoryError(f"Quarantined artifact already exists: {destination}")
     shutil.copytree(source, destination, symlinks=False)
     copied_manifest = build_skill_tree_manifest(destination)
