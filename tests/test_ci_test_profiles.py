@@ -731,7 +731,7 @@ def test_policy_and_port_type_checks_run_in_one_workflow() -> None:
 
 def test_security_quality_splits_python_checks_onto_light_lane_and_skips_python_setup_for_rust() -> None:
     jobs = _load_workflow("security-quality.yml")["jobs"]
-    assert set(jobs) == {"nightly", "security-python", "security-rust"}
+    assert set(jobs) == {"security-python", "security-rust"}
     assert "ua-light" in jobs["security-python"]["runs-on"]
     assert "ua-test" in jobs["security-rust"]["runs-on"]
     rust_steps = jobs["security-rust"]["steps"]
