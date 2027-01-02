@@ -6,10 +6,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass
+import functools
+import hashlib
+import hmac
 import logging
 import os
 from pathlib import Path
+import secrets
 import shlex
 import shutil
 import signal
@@ -51,9 +56,9 @@ from runtime_settings.transport import (
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
 )
+from ua_kernel.atomic_io import atomic_write_bytes
 from ua_kernel.nats_endpoints import validate_nats_endpoints_tls_policy
 from ua_kernel.ports.upgrades import UpgradePhase, UpgradeStepContext
-from storage.config import PostgresStorageSettings, StorageSettings
 from storage.postgres_connection import (
     BUNDLED_POSTGRES_ADDRESS_ENV,
     postgres_dsn_at,
@@ -67,6 +72,36 @@ INTERNAL_POSTGRES_PORT = 5432
 POSTGRES_USER = "postgres"
 POSTGRES_PM_STATUS_LINE_INDEX = 7
 POSTGRES_PM_STATUS_READY = "ready"
+# How the bundled PostgreSQL checks who logs in (its pg_hba.conf). Every login
+# needs a password, over loopback TCP and over the local socket alike. Commands
+# that agents run are held in a Landlock sandbox that limits files and TCP but
+# not connections to a local socket, and they run as the runtime's own user
+# (root in the container), so "trust" let any of them in as the administrator,
+# and "peer" would too, since root can become the ``postgres`` user. Internal
+# services must ask for credentials that sandboxed code cannot read (AGENTS.md,
+# "Core invariants").
+POSTGRES_PASSWORD_LOGIN = "scram-sha-256"
+# A new data folder refuses every login until the rules below are written, so
+# no start ever leaves a password-free rules file on disk.
+POSTGRES_NO_LOGIN = "reject"
+# Login methods that ask for no password, as an earlier release's rules file names them.
+POSTGRES_PASSWORD_FREE_LOGINS = frozenset({"trust", "peer", "ident"})
+POSTGRES_LOGIN_RULES_FILENAME = "pg_hba.conf"
+POSTGRES_LOGIN_RULES = (
+    "# Written by the Universal Agents bundle on every start (docker/run_bundle.py);\n"
+    "# edits are replaced. Every login needs a password.\n"
+    + "".join(
+        f"{kind:<7} {database:<15} all             {address:<23} {POSTGRES_PASSWORD_LOGIN}\n"
+        for database in ("all", "replication")
+        for kind, address in (("local", ""), ("host", "127.0.0.1/32"), ("host", "::1/128"))
+    )
+)
+POSTGRES_SCRAM_ITERATIONS = 4096
+POSTGRES_SCRAM_SALT_BYTES = 16
+# What the password check below answers when the administrator's password is
+# the one just set. Kept in two parts so the statement sent to the server never
+# holds the whole answer.
+POSTGRES_ADMIN_PASSWORD_SET_PARTS = ("ua_bundle_admin_", "password_set")
 # Shutdown timeout budget matched to Docker's 35s stop grace (docker-compose.yml
 # stop_grace_period and install.sh --stop-timeout): 1s poll lag + 25s headless +
 # 4s NATS + 4s Postgres = 34s <= 35s, giving team-services time to release its
@@ -375,7 +410,10 @@ def _run_as_user(
     *,
     env: Mapping[str, str] | None = None,
     capture_output: bool = True,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run ``command`` as ``user``; ``input_text`` is what it reads, so no secret is on a command line."""
+
     shell_command = " ".join(shlex.quote(part) for part in command)
     return subprocess.run(
         ["su", "-s", "/bin/sh", user, "-c", shell_command],
@@ -384,6 +422,7 @@ def _run_as_user(
         env=dict(env) if env is not None else _postgres_environment(),
         capture_output=capture_output,
         text=True,
+        input=input_text,
     )
 
 
@@ -448,28 +487,161 @@ def _wait_for_ready(
     raise RuntimeError(f"Timed out waiting for {label} to become ready.{suffix}")
 
 
+@functools.lru_cache(maxsize=1)
+def _admin_password() -> str:
+    """The bundled PostgreSQL administrator's password for this start.
+
+    New on every start and held only in this launcher's memory: the launcher
+    is the administrator's only user (it creates the team's user and database),
+    so nothing is stored that sandboxed code or a backup could read. The
+    database keeps only what checks the password (``set_postgres_admin_password``).
+    """
+
+    return secrets.token_urlsafe(32)
+
+
+def _scram_sha_256_verifier(password: str) -> str:
+    """What PostgreSQL stores to check ``password`` (RFC 5803), which is not enough to log in.
+
+    PostgreSQL stores a value of this form as given, so the password itself is
+    never sent to the server and cannot reach its log.
+    """
+
+    salt = secrets.token_bytes(POSTGRES_SCRAM_SALT_BYTES)
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, POSTGRES_SCRAM_ITERATIONS)
+    stored_key = hashlib.sha256(hmac.digest(salted, b"Client Key", "sha256")).digest()
+    server_key = hmac.digest(salted, b"Server Key", "sha256")
+    encoded_salt, encoded_stored, encoded_server = (
+        base64.b64encode(value).decode("ascii") for value in (salt, stored_key, server_key)
+    )
+    return f"SCRAM-SHA-256${POSTGRES_SCRAM_ITERATIONS}:{encoded_salt}${encoded_stored}:{encoded_server}"
+
+
+def _allowed_password_free_logins(rules: bytes) -> bool:
+    """Whether a login rules file lets anyone in without a password ("trust", or by operating-system user)."""
+
+    return any(
+        POSTGRES_PASSWORD_FREE_LOGINS & set(line.split())
+        for line in rules.decode("utf-8", errors="replace").splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+
+def write_postgres_login_rules(data_dir: Path, *, new_database: bool = False) -> None:
+    """Make the data folder's login rules the bundle's own: every login needs a password.
+
+    Runs on every start while the server is stopped, so a database an earlier
+    release created with password-free logins is closed on its first start
+    with this one, and a hand edit never reopens it. Replacing the rules of a
+    database that existed before this start is logged; a ``new_database``
+    only had the rules it was created with, which let nobody in.
+    """
+
+    rules_path = data_dir / POSTGRES_LOGIN_RULES_FILENAME
+    wanted = POSTGRES_LOGIN_RULES.encode("utf-8")
+    try:
+        current: bytes | None = rules_path.read_bytes()
+    except FileNotFoundError:
+        current = None
+    if current != wanted:
+        atomic_write_bytes(rules_path, wanted)
+        if current is not None and not new_database:
+            LOGGER.warning(
+                "The bundled PostgreSQL's login rules were replaced with the bundle's own, which ask "
+                "every login for a password. event=bundled_postgres_login_rules_replaced path=%s "
+                "password_free_before=%s",
+                rules_path,
+                str(_allowed_password_free_logins(current)).lower(),
+            )
+    os.chmod(rules_path, 0o600)
+    shutil.chown(rules_path, user=POSTGRES_USER, group=POSTGRES_USER)
+
+
+def set_postgres_admin_password(data_dir: Path) -> None:
+    """Give the bundled administrator this start's password while the server is stopped.
+
+    PostgreSQL's single-user mode asks for no login and opens no socket, so
+    this also works on a database whose administrator never had a password or
+    has one from an earlier start. The statements travel on standard input.
+    Single-user mode exits with 0 after a failed statement, so the second
+    statement reads the stored value back and only its answer counts as success.
+    """
+
+    verifier = _scram_sha_256_verifier(_admin_password())
+    first_part, second_part = POSTGRES_ADMIN_PASSWORD_SET_PARTS
+    statements = (
+        f"ALTER ROLE \"{POSTGRES_USER}\" WITH LOGIN PASSWORD '{verifier}'\n"
+        f"SELECT '{first_part}' || '{second_part}' AS outcome FROM pg_authid "
+        f"WHERE rolname = '{POSTGRES_USER}' AND rolpassword = '{verifier}'\n"
+    )
+    result = _run_as_user(
+        POSTGRES_USER,
+        [_resolve_postgres_binary("postgres"), "--single", "-D", str(data_dir), "postgres"],
+        input_text=statements,
+    )
+    if result.returncode == 0 and f"{first_part}{second_part}" in (result.stdout or ""):
+        return
+    output = "\n".join(part.strip() for part in (result.stdout or "", result.stderr or "") if part.strip())
+    rendered = f"\n{output.replace(verifier, '<hidden>')}" if output else ""
+    raise RuntimeError(
+        "The bundled PostgreSQL could not set its administrator's password before starting, so the "
+        "database was not started and nothing else in its data folder was changed. What PostgreSQL "
+        f"said follows. event=bundled_postgres_admin_password_failed exit_code={result.returncode}{rendered}"
+    )
+
+
+def passwordless_login_refusal(targets: Sequence[BundlePostgresTarget]) -> str | None:
+    """Why the bundle cannot serve these connection strings, or None when it can.
+
+    The bundled PostgreSQL asks every login for a password, so a connection
+    string without one can no longer log in. Earlier releases accepted it.
+    """
+
+    users = sorted({target.username for target in targets if not target.password})
+    if not users:
+        return None
+    return (
+        "The bundled PostgreSQL now asks every login for a password, because a login without one "
+        "was open to any command an agent runs. The team's PostgreSQL connection string "
+        f"(POSTGRES_DSN) names the user {', '.join(repr(user) for user in users)} without a password. "
+        "Add one (postgresql://<user>:<password>@127.0.0.1:5432/<database>) and start again; the "
+        "bundle sets that password on the user when it starts. "
+        f"event=bundled_postgres_password_required users={','.join(users)}"
+    )
+
+
 def initialize_postgres_data_dir() -> None:
+    """Make the data folder ready to start: created when empty, administrator password set, password-only logins.
+
+    The password comes first. PostgreSQL refuses that step for a data folder
+    it cannot open (one an older major version made, which the migration
+    script still has to read with that version's own login rules), and the
+    folder's rules are then left as they are.
+    """
+
     paths = _bundle_paths()
     _ensure_directory(paths.postgres_root)
     _ensure_directory(paths.postgres_data)
     _ensure_tree_owner(paths.postgres_root, owner=POSTGRES_USER)
-    if any(paths.postgres_data.iterdir()):
-        return
-    initdb = _resolve_postgres_binary("initdb")
-    _run_checked_as_user(
-        POSTGRES_USER,
-        [
-            initdb,
-            "-D",
-            str(paths.postgres_data),
-            "--username",
+    new_database = not any(paths.postgres_data.iterdir())
+    if new_database:
+        initdb = _resolve_postgres_binary("initdb")
+        _run_checked_as_user(
             POSTGRES_USER,
-            "--auth-local",
-            "trust",
-            "--auth-host",
-            "trust",
-        ],
-    )
+            [
+                initdb,
+                "-D",
+                str(paths.postgres_data),
+                "--username",
+                POSTGRES_USER,
+                "--auth-local",
+                POSTGRES_NO_LOGIN,
+                "--auth-host",
+                POSTGRES_NO_LOGIN,
+            ],
+        )
+    set_postgres_admin_password(paths.postgres_data)
+    write_postgres_login_rules(paths.postgres_data, new_database=new_database)
 
 
 def _read_postgres_pm_status(data_dir: Path) -> str | None:
@@ -513,30 +685,13 @@ def _wait_for_postgres_pm_ready(
 
 
 def _admin_dsn(database: str) -> str:
-    """The bundled PostgreSQL's administrator on ``database``, which needs no password inside the container."""
+    """The bundled PostgreSQL's administrator on ``database``.
 
-    return f"postgresql://{POSTGRES_USER}@{INTERNAL_POSTGRES_HOST}:{INTERNAL_POSTGRES_PORT}/{database}"
-
-
-def id_check_storage(config: GatewayInstanceConfig, runtime_env: Mapping[str, str]) -> StorageSettings | None:
-    """The team's store for the id check, read before seeding; None when its database does not exist yet.
-
-    A PostgreSQL store is read as the bundle's administrator: before seeding, the team's
-    role may not exist yet, or may still have a password the configuration has since
-    changed. SQLite is read from its file.
+    Holds no password: each connection passes ``_admin_password()`` separately,
+    so this address is safe to log.
     """
 
-    settings = config.resolve_manager_storage_settings(env=runtime_env)
-    if settings.backend != "postgres" or not settings.postgres_dsn:
-        return settings
-    import psycopg
-
-    database = _bundle_postgres_target(settings.postgres_dsn).database_name
-    with psycopg.connect(_admin_dsn("postgres"), autocommit=True) as conn:
-        exists = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (database,)).fetchone()
-    if exists is None:
-        return None
-    return StorageSettings(backend=settings.backend, postgres=PostgresStorageSettings(dsn=_admin_dsn(database)))
+    return f"postgresql://{POSTGRES_USER}@{INTERNAL_POSTGRES_HOST}:{INTERNAL_POSTGRES_PORT}/{database}"
 
 
 def prepare_bundle_config(
@@ -588,28 +743,33 @@ def seed_postgres_from_targets(targets: Sequence[BundlePostgresTarget]) -> None:
     except ImportError as exc:  # pragma: no cover - dependency is expected in normal runtime
         raise RuntimeError("psycopg is required to seed bundled Postgres.") from exc
 
+    refusal = passwordless_login_refusal(targets)
+    if refusal:
+        raise RuntimeError(refusal)
     admin_dsn = _admin_dsn("postgres")
-    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+    admin_password = _admin_password()
+    with psycopg.connect(admin_dsn, autocommit=True, password=admin_password) as conn:
         with conn.cursor() as cur:
             for target in targets:
                 cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (target.username,))
                 if cur.fetchone() is None:
-                    if target.password is None:
-                        cur.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(target.username)))
-                    else:
-                        cur.execute(
-                            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                                sql.Identifier(target.username),
-                                sql.Literal(target.password),
-                            )
+                    cur.execute(
+                        sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                            sql.Identifier(target.username),
+                            sql.Literal(target.password),
                         )
-                elif target.password is not None:
+                    )
+                else:
                     cur.execute(
                         sql.SQL("ALTER ROLE {} WITH LOGIN PASSWORD {}").format(
                             sql.Identifier(target.username),
                             sql.Literal(target.password),
                         )
                     )
+                    if target.username == POSTGRES_USER and target.password:
+                        # The team's own connection string names the administrator, so its
+                        # password is the administrator's for every later connection here.
+                        admin_password = target.password
                 cur.execute("SELECT 1 FROM pg_database WHERE datname = %s", (target.database_name,))
                 if cur.fetchone() is None:
                     cur.execute(
@@ -620,7 +780,9 @@ def seed_postgres_from_targets(targets: Sequence[BundlePostgresTarget]) -> None:
                     )
                 LOGGER.info("Ensuring pgvector extension in %s", redact_postgres_dsn(target.dsn))
                 admin_target_dsn = _admin_dsn(target.database_name)
-                with psycopg.connect(admin_target_dsn, autocommit=True) as target_conn:
+                with psycopg.connect(
+                    admin_target_dsn, autocommit=True, password=admin_password
+                ) as target_conn:
                     with target_conn.cursor() as target_cur:
                         target_cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
     for target in targets:
@@ -655,6 +817,12 @@ def start_postgres() -> subprocess.Popen[bytes]:
                 "/tmp",
                 "-c",
                 "max_connections=200",
+                # Set here so a setting saved in the data folder cannot point the
+                # server at other login rules or store a password it cannot check.
+                "-c",
+                f"hba_file={paths.postgres_data / POSTGRES_LOGIN_RULES_FILENAME}",
+                "-c",
+                f"password_encryption={POSTGRES_PASSWORD_LOGIN}",
             )
         ),
     ]
@@ -726,6 +894,10 @@ def run_supervised_bundle(
     skills_repositories: Sequence[str] = (),
 ) -> int:
     postgres_targets = collect_bundle_postgres_targets(config, env=runtime_env)
+    login_refusal = passwordless_login_refusal(postgres_targets)
+    if login_refusal:
+        LOGGER.error("Bundle launch refused. %s", login_refusal)
+        return 2
     postgres = start_postgres() if postgres_targets else None
     nats: subprocess.Popen[bytes] | None = None
     launcher: subprocess.Popen[bytes] | None = None

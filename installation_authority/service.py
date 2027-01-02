@@ -232,6 +232,13 @@ _RELEASED_WATCH_RETRY_SECONDS = 5.0
 # common.schema.json "epoch".
 MAX_EPOCH = 2**53 - 1
 _INSTALLATION_ADDRESS = "_install.{sender}.svc"
+# Retiring a host revokes its certificates and its NATS key. The authority's own are what it
+# answers with: once revoked, nothing it signs would be accepted, after a restart either,
+# because the revocation lists its key until its newest certificate ends.
+_OWN_HOST_NOT_RETIRED = (
+    f"The installation authority's own host ({AUTHORITY_RUNTIME!r}) cannot be retired: it signs every "
+    "other host's certificate, so revoking it would stop the whole installation."
+)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -1158,6 +1165,8 @@ class InstallationAuthority:
 
         if reason not in _REVOCATION_REASONS:
             raise ValueError(f"revocation reason must be one of {sorted(_REVOCATION_REASONS)}, got {reason!r}")
+        if runtime == AUTHORITY_RUNTIME:
+            raise ValueError(_OWN_HOST_NOT_RETIRED)
         assert self._trust is not None, "start() first"
         ts = self.clock() if now is None else now
         to_revoke: list[tuple[str, int]] = []
@@ -1475,6 +1484,12 @@ class InstallationAuthority:
 
     def _revocations_due(self, now: datetime) -> bool:
         if not self._revocations:
+            return True
+        kept = self._ledger.revocations
+        if kept and int(kept.get("sequence", 0)) > int(self._revocations.get("sequence", 0)):
+            # A record was signed and kept, but its write to UA1_CERTS failed (``retire_host``
+            # keeps it before the write). Other hosts learn a revocation only from the bucket,
+            # so it is signed and written again at this check, not six hours later.
             return True
         return now - parse_timestamp(self._revocations["issued_at"]) >= REVOCATIONS_RESIGN_INTERVAL
 
@@ -2322,6 +2337,13 @@ class InstallationAuthority:
             return refused
         body = verified.require_body(HostsRetireBody)
         runtime = body.runtime
+        if runtime == AUTHORITY_RUNTIME:
+            self.logger.warning(
+                "Refused to retire the installation authority's own host. "
+                "event=authority_self_retire_refused installation=%s",
+                self.installation,
+            )
+            return {"outcome": "not_allowed", "message": _OWN_HOST_NOT_RETIRED}
         raw_reason = str(wire_optional(body.reason, "") or "decommissioned").strip()
         revocation_reason = raw_reason if raw_reason in _REVOCATION_REASONS else "decommissioned"
         actor = body.actor_person_id
