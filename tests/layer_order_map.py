@@ -351,6 +351,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.objective_work_sessions": "DP4",
     "custom_agents.openai_codex_auth": "DP2t",
     "custom_agents.openai_codex_models": "DP2t",
+    "custom_agents.openai_image_detail": "DP2t",
     "custom_agents.openai_output_comparison": "DP2t",
     "custom_agents.openai_reasoning_responses_model": "DP2t",
     "custom_agents.orphaned_subtasks": "DP3",
