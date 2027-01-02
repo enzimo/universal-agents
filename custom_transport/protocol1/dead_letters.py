@@ -441,7 +441,12 @@ def _safe_parse_json_object(raw_bytes: bytes, *, max_bytes: int = _MAX_UNTRUSTED
         return None
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+    except (ValueError, RecursionError):
+        # ValueError covers bytes that are not UTF-8, text that is not JSON, and an integer of
+        # more digits than Python converts (4,300), which the decoder reports as a plain
+        # ValueError and not as a JSONDecodeError. These are bytes another host chose, so
+        # every way they fail to parse must end here: the callers below promise never to
+        # raise, and a notice that cannot be built leaves its message impossible to set aside.
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -742,10 +747,15 @@ class DeadLetterSetter:
         stored_at: datetime | str | int,
         team: Optional[str] = None,
         refusal: Optional[FrameRefused] = None,
-        skip_raw_publish: bool = False,
-        on_raw_stored: Optional[Callable[[], None]] = None,
+        raw_stored_at: Optional[str] = None,
+        on_raw_stored: Optional[Callable[[str], None]] = None,
     ) -> SetAsideResult:
-        """Store raw copy (when within ``MAX_FRAME_BYTES``) then signed ``dlq.notice`` in ``UA1_DLQ_<team>``."""
+        """Store raw copy (when within ``MAX_FRAME_BYTES``) then signed ``dlq.notice`` in ``UA1_DLQ_<team>``.
+
+        ``raw_stored_at`` is the raw subject an earlier try of the same hold attempt already
+        stored these bytes under; the copy is not sent again while this try names the same
+        subject. ``on_raw_stored`` is told the subject each time the copy is stored.
+        """
 
         notice_team = self.resolve_notice_team(team)
         runtime = self.host.identity.runtime
@@ -778,10 +788,24 @@ class DeadLetterSetter:
         notice_headers[HEADER_MSG_ID] = str(frame["idempotency_key"])
 
         raw_stored = bool(notice_body["raw"]["stored"])
-        if raw_stored and not skip_raw_publish:
+        if raw_stored and raw_stored_at != raw_subject:
+            if raw_stored_at is not None:
+                # Every try reads the host's identity afresh, and the raw subject names the team
+                # the certificate serves and a copy id derived from the application key. A
+                # renewal or key change between two tries therefore moves the destination. The
+                # notice about to be signed says the copy is stored under this try's subject,
+                # so the bytes go there too; the earlier copy has no notice and is removed as
+                # an orphan by the team services.
+                self.logger.warning(
+                    "The dead-letter raw copy's destination changed between two tries; storing it again there. "
+                    "event=protocol1_dlq_raw_copy_moved stream=%s seq=%s reason=%s",
+                    original_stream,
+                    original_stream_sequence,
+                    reason,
+                )
             await self._js_publish(raw_subject, raw_bytes)
             if on_raw_stored is not None:
-                on_raw_stored()
+                on_raw_stored(raw_subject)
 
         await self._js_publish(notice_subject, notice_bytes, headers=notice_headers)
         return SetAsideResult(
@@ -810,14 +834,15 @@ class DeadLetterSetter:
     ) -> SetAsideResult:
         deliveries = max(1, int(holder[0].metadata.num_delivered))
         retry_deadline = time.monotonic() + max(0.0, effective_ack_wait * 0.5)
-        # Skip raw re-publish only across sub-second transient retries inside one hold attempt.
+        # Skip raw re-publish only across sub-second transient retries inside one hold attempt, and
+        # only while a retry names the raw subject the bytes were stored under (``set_aside``).
         # Across outer DeadLetterStreamFull hold attempts we always rewrite the raw copy (max_msgs_per_subject: 1
         # replaces it in place) so orphan cleanup after a long full-stream hold cannot leave a notice without bytes (C18).
-        raw_stored_in_attempt = False
+        raw_stored_at: Optional[str] = None
 
-        def mark_raw_stored() -> None:
-            nonlocal raw_stored_in_attempt
-            raw_stored_in_attempt = True
+        def mark_raw_stored(raw_subject: str) -> None:
+            nonlocal raw_stored_at
+            raw_stored_at = raw_subject
 
         for retry_index in range(self.transient_retries + 1):
             try:
@@ -831,7 +856,7 @@ class DeadLetterSetter:
                     stored_at=stored_ns,
                     team=team,
                     refusal=refusal,
-                    skip_raw_publish=raw_stored_in_attempt,
+                    raw_stored_at=raw_stored_at,
                     on_raw_stored=mark_raw_stored,
                 )
             except DeadLetterStreamFull:

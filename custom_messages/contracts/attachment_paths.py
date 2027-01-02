@@ -20,7 +20,8 @@ def coerce_attachment_items(raw_attachments: Any) -> tuple[list[Any], str | None
         if rendered.startswith("[") or rendered.startswith("{"):
             try:
                 decoded = json.loads(rendered)
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError) as exc:
+                # Also an integer of more than 4,300 digits (a plain ValueError) and deep nesting.
                 return [], f"attachments must be a list, path string, or JSON object/list: {exc}"
             raw_attachments = decoded
         else:

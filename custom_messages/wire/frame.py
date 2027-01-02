@@ -60,7 +60,7 @@ from custom_messages.wire.kinds import (
     SINGLE_TEAM_ROLES,
     SUBJECT_PREFIX,
 )
-from custom_messages.wire.models import AuthorityToken, Frame, WireModel
+from custom_messages.wire.models import AuthorityToken, Frame, LazyTypeAdapter, Timestamp, WireModel
 from custom_messages.wire.refusals import FrameRefused, refused_by
 from custom_messages.wire.spec import KindSpec, newer_minor, prune
 from custom_messages.wire.trust import (
@@ -1340,11 +1340,18 @@ def _verify_binding(raw: Mapping[str, Any], frame: Frame, spec: KindSpec, sender
 
 
 def _repeats(raw: Mapping[str, Any], rule: Mapping[str, Any]) -> bool:
+    """Whether the list holds a value twice, comparing objects by the member ``by`` when the rule names one.
+
+    An object without that member compares as null. The schema requires the member where it
+    knows the list, but the rules read the frame as received (``_rule_time``), so in a newer
+    minor's frame the list can sit in a field no schema checked.
+    """
+
     items = _pointed(raw, rule["unique"])
     if not isinstance(items, list):
         return False
     by = rule.get("by")
-    values = [canonical_bytes(item[by] if by is not None and isinstance(item, Mapping) else item) for item in items]
+    values = [canonical_bytes(item.get(by) if by is not None and isinstance(item, Mapping) else item) for item in items]
     return len(set(values)) != len(values)
 
 
@@ -1373,16 +1380,44 @@ def _holds_other(raw: Mapping[str, Any], rule: Mapping[str, Any]) -> bool:
     return any(item not in rule["values"] for item in (value if isinstance(value, list) else [value]))
 
 
+# A protocol timestamp as the schema checks one: its exact form, and a real calendar time.
+_TIMESTAMP = LazyTypeAdapter(lambda: Timestamp)
+
+
+def _rule_time(value: Any, at: str) -> datetime:
+    """The time a body rule compares, read from ``at``; anything but a protocol timestamp is refused there.
+
+    Body rules read the frame as received, not the body this version knows. In a frame that
+    states a newer minor, a rule's pointer can therefore name a value no schema checked: a
+    field this version's schema has no place for was dropped before the body's schema check
+    (``wait.ended``'s ``claim`` beside ``why: record_removed``). So the value is checked here
+    as the schema checks a timestamp. A rule that cannot read a time it must compare cannot
+    say its bound holds, and the frame is refused as ``invalid_body`` rather than left to
+    raise: an exception here is not a refusal, so a durable receiver would return the frame
+    for every delivery it has and then set it aside as its own failure.
+    """
+
+    try:
+        if not isinstance(value, str):
+            raise ValueError("a timestamp is text")
+        return parse_timestamp(_TIMESTAMP.validate_python(value))
+    except ValueError as error:  # Pydantic's ValidationError is a ValueError
+        raise FrameRefused("invalid_body", "a time its body rule bounds is not a protocol timestamp", at=at) from error
+
+
 def _ends_late(raw: Mapping[str, Any], rule: Mapping[str, Any]) -> bool:
     """Whether the time at ``ends_within`` is more than ``seconds`` after the time at ``of``; an absent time passes.
 
-    Both are timestamps the schema and the frame's own form already checked.
+    With either time absent there is nothing to bound, and the other is not read. With both
+    present, each must be a protocol timestamp (``_rule_time``); the end is read first, so a
+    frame with two unreadable times is refused at its end time.
     """
 
     end, start = _pointed(raw, rule["ends_within"]), _pointed(raw, rule["of"])
     if end is None or start is None:
         return False
-    return parse_timestamp(end) - parse_timestamp(start) > timedelta(seconds=rule["seconds"])
+    ends_at = _rule_time(end, rule["ends_within"])
+    return ends_at - _rule_time(start, rule["of"]) > timedelta(seconds=rule["seconds"])
 
 
 # Each body rule form (README, "What bodies carry"): the key that names it, the check that

@@ -496,7 +496,10 @@ async def decode_root_request_blob(
     )
     try:
         parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
+        # Also an integer of more than 4,300 digits (a plain ValueError) and deep nesting
+        # (RecursionError): receivers refuse a task for a corrupt blob and treat any other
+        # error as their own failure.
         raise BlobCorrupted("work.root_request blob is not valid UTF-8 JSON.") from exc
     if not isinstance(parsed, Mapping):
         raise BlobCorrupted("work.root_request blob JSON must be an object.")
@@ -926,7 +929,7 @@ async def fetch_checkpoint_blob(
     )
     try:
         decoded = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:  # RecursionError: nesting deeper than the decoder reads
         raise BlobCorrupted(f"Checkpoint blob is not valid UTF-8 JSON: {exc}") from exc
     if not isinstance(decoded, dict):
         raise BlobCorrupted("Checkpoint blob JSON root must be an object.")
