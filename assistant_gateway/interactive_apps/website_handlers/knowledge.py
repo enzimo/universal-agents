@@ -110,6 +110,7 @@ PAGE_CHANGES = {
     "notes": KnowledgeCommandAction.ADD_NOTE,
     "archive": KnowledgeCommandAction.ARCHIVE,
     "revert": KnowledgeCommandAction.REVERT,
+    "mark": KnowledgeCommandAction.MARK,
 }
 CONTRIBUTION_DECISIONS = {
     "publish": KnowledgeCommandAction.PUBLISH_CONTRIBUTION,
@@ -117,7 +118,8 @@ CONTRIBUTION_DECISIONS = {
 }
 # What a change request's body may set; everything else comes from the route or the session.
 CHANGE_FIELDS = (
-    "title", "summary", "body", "tags", "topic_path", "note", "confirm_review", "base_revision", "revision", "edited"
+    "title", "summary", "body", "tags", "topic_path", "note", "confirm_review", "base_revision", "revision", "edited",
+    "sensitivity", "record_digest",
 )
 # Creating a new page may also supply an explicit slug (`page`, e.g. from a red link).
 CREATE_FIELDS = (*CHANGE_FIELDS, "page")

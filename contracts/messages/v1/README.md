@@ -9,7 +9,7 @@ These files describe every message that Universal Agents processes exchange over
 They are the source of truth. The Python code follows them, and a remote host, another
 installation or an outside agent can implement them without reading UA's Python code.
 
-The protocol is released as `1.10` (additive over `1.0`, `1.1`, `1.2`, `1.3`, `1.4`, `1.5`, `1.6`, `1.7`, `1.8`, and `1.9`). Hosts accept peers on protocol `1.x` according to the
+The protocol is released as `1.11` (additive over `1.0`, `1.1`, `1.2`, `1.3`, `1.4`, `1.5`, `1.6`, `1.7`, `1.8`, `1.9`, and `1.10`). Hosts accept peers on protocol `1.x` according to the
 minor-version rules in "Versions" (strict on the same or an older minor, ignoring unknown
 optional fields from a newer minor), refuse pre-release labels (`1.0-pre`) and other majors,
 and treat the contract digest as informational while the label has no `-pre` suffix. While
@@ -2317,6 +2317,12 @@ reply) or `ordinary`; `invalid_request` for team facts (`coremem`). Replies carr
 then counts as sensitive. An agent never changes a mark a person set; new `fact_text` from
 an agent clears an `ordinary` mark, because it was about the earlier text.
 
+A personal knowledge page carries the same mark (protocol 1.11). `knowledge.mark` sets it
+for the signed-in person, on the `record_digest` of the page detail they were shown
+(`changed_since_read` when the text or the open notes have changed since). It changes no page text and makes no revision, so it is no
+covered change. Only a gateway sends it: agents mark pages in their own process. Team pages
+have no mark, because the whole team reads them.
+
 ## Versions
 
 | Version | Additive changes |
@@ -2332,6 +2338,7 @@ an agent clears an `ordinary` mark, because it was about the earlier text.
 | `1.8` | Optional `worker_handoff_packet` on `task.request` for delegated worker handoffs. |
 | `1.9` | Optional Objective tracking fields (`target_date`, `needs`, `measurements` with `decimal_string` values, `proposals`), optional `satisfied_at` and `next_scheduled_run`, and optional subgoal ordering, dependencies, and expected/actual timestamps on `objectives.list.reply`, `objectives.get.reply`, `objectives.create`, and `objectives.activate_plan`. |
 | `1.10` | Optional `work.private_chat`; optional `sensitivity` on `memory.create` and `memory.replace`, and `sensitivity` and `marked_by` on facts in `memory.*` replies. |
+| `1.11` | Gateway-only `knowledge.mark` request/reply, and optional `sensitivity` and `marked_by` on knowledge page summaries and page details, with `record_digest` on page details. |
 
 Within one protocol label:
 - a sender at the same or an older minor is read strictly: an unknown field is a defect;

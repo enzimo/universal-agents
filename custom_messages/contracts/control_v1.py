@@ -545,6 +545,8 @@ class KnowledgeCommandAction(StrEnum):
     ADD_NOTE = "add_note"
     ARCHIVE = "archive"
     REVERT = "revert"
+    # Whether others in a group chat may hear about a personal page (ua_kernel.memory_sensitivity).
+    MARK = "mark"
     LIST_CONTRIBUTIONS = "list_contributions"
     # How many of the person's proposals wait (the My proposals badge); only ``total`` is set.
     COUNT_CONTRIBUTIONS = "count_contributions"
@@ -612,6 +614,10 @@ class KnowledgeCommandPayload(BaseModel):
     # Omitted keeps the existing topic_path; an explicit empty string clears it.
     topic_path: Optional[str] = Field(default=None, max_length=160)
     note: str = Field(default="", max_length=50000)
+    # mark: what the person decided about one of their personal pages.
+    sensitivity: Optional[Literal["sensitive", "ordinary"]] = None
+    # mark: the page as the person was shown it (``KnowledgePageDetailPayload.record_digest``).
+    record_digest: str = Field(default="", max_length=64)
     # The person saw the review flags and chose to save anyway.
     confirm_review: bool = False
     contribution_id: str = Field(default="", max_length=240)
@@ -655,6 +661,9 @@ class KnowledgePageSummaryPayload(BaseModel):
     # Search matches with the matched words in [brackets]; empty in plain lists.
     snippet: str = ""
     ask_conversation: Optional[KnowledgeAskConversationSummaryPayload] = None
+    # A personal page's mark and who set it; both empty while nobody reviewed it, and for team pages.
+    sensitivity: Literal["", "sensitive", "ordinary"] = ""
+    marked_by: Literal["", "person", "agent"] = ""
 
 
 class KnowledgeNotePayload(BaseModel):
@@ -688,6 +697,8 @@ class KnowledgePageDetailPayload(KnowledgePageSummaryPayload):
     open_notes: List[KnowledgeNotePayload] = Field(default_factory=list)
     # The person's own pending proposals for this page.
     pending_contributions: int = Field(default=0, ge=0)
+    # The page's current text and open notes, to send back when marking it; personal pages only.
+    record_digest: str = ""
     # Where the ``[[links]]`` in the shown text lead.
     links: List[KnowledgeLinkPayload] = Field(default_factory=list)
     # The merged page's name the request used when it led here (``team/old-name``).

@@ -2995,6 +2995,9 @@ class PageInline(WireModel):
     pending_contributions: Annotated[list[PendingContribution], Field(max_length=20)]
     links: Annotated[list[PageLink], Field(max_length=100)]
     redirected_from: Union[Annotated[str, StringConstraints(min_length=1, max_length=256)], MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
+    marked_by: Union[Literal['person', 'agent'], MISSING] = Field(default=MISSING)
+    record_digest: Union[Annotated[str, StringConstraints(pattern='^[0-9a-f]{16}$')], MISSING] = Field(default=MISSING)
 
 
 class PageBlob(WireModel):
@@ -3200,6 +3203,8 @@ class PageSummary(WireModel):
     updated_at: Timestamp
     snippet: Union[TextContent, MISSING] = Field(default=MISSING)
     ask_conversation: Union[AskConversationSummary, MISSING] = Field(default=MISSING)
+    sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
+    marked_by: Union[Literal['person', 'agent'], MISSING] = Field(default=MISSING)
 
 
 class KnowledgeListReplyOk(WireModel):
@@ -3244,6 +3249,21 @@ class KnowledgeListContributionsReplyOk(WireModel):
     contributions: Annotated[list[ContributionSummary], Field(max_length=100)]
     total: Count
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
+
+
+class KnowledgeMarkBody(WireModel):
+    "A person marks one of their personal knowledge pages."
+
+    request_id: RecordId
+    space: Literal['personal']
+    page: Annotated[str, StringConstraints(min_length=1, max_length=240)]
+    record_digest: Annotated[str, StringConstraints(pattern='^[0-9a-f]{16}$')]
+    sensitivity: MemorySensitivity
+
+
+class KnowledgeMarkReplyOk(WireModel):
+    outcome: Literal['ok']
+    page: Page
 
 
 class KnowledgeMergeBody(WireModel):
@@ -7358,6 +7378,8 @@ KnowledgeListBodyAdapter = LazyTypeAdapter(lambda: KnowledgeListBody)
 KnowledgeListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeListReplyOk, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPersonalSpaceUnavailable, ReplyErrorRuntimeError], Field(discriminator='outcome')])
 KnowledgeListContributionsBodyAdapter = LazyTypeAdapter(lambda: KnowledgeListContributionsBody)
 KnowledgeListContributionsReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeListContributionsReplyOk, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeMarkBodyAdapter = LazyTypeAdapter(lambda: KnowledgeMarkBody)
+KnowledgeMarkReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeMarkReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorRuntimeError], Field(discriminator='outcome')])
 KnowledgeMergeBodyAdapter = LazyTypeAdapter(lambda: KnowledgeMergeBody)
 KnowledgeMergeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeMergeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorMergedWithTarget, KnowledgeMergeReplyReviewRequired, KnowledgeMergeReplySensitiveContent, ReplyErrorPageFrozen, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
 KnowledgePublishContributionBodyAdapter = LazyTypeAdapter(lambda: KnowledgePublishContributionBody)

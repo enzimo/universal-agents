@@ -15,6 +15,7 @@ import {
   resolveArticleHashTarget,
 } from "../workspace/renderRuntime.mjs";
 import { formatRefusalMessage } from "../workspace/proposals.mjs";
+import { pageMark } from "../../../assistant_gateway/onboarding_web/assets/knowledge_page.mjs";
 import { canMoveFocusFrom } from "../workspace/focus.mjs";
 import { extractArticleSelection } from "../workspace/viewContext.mjs";
 import { ReviewFlagList } from "./DiffBlock.jsx";
@@ -43,6 +44,7 @@ export function ArticleReader({
   onArchive,
   onRestore,
   onRevertToShown,
+  onMark,
   onRefresh,
   onOpenProposals,
   onNoteAdded,
@@ -288,6 +290,7 @@ export function ArticleReader({
   if (!page) return null;
 
   const isArchived = page.status === "archived";
+  const mark = pageMark(page);
   const isHistorical = Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision);
 
   function cancelHover() {
@@ -637,6 +640,26 @@ export function ArticleReader({
           <span>·</span>
           <span>{formatLocalTime(page.updated_at_utc)}</span>
         </div>
+
+        {mark ? (
+          <div className="kb-mark-row" data-testid="page-mark">
+            <span className={`kb-mark${mark.sensitive ? " is-sensitive" : ""}`}>{mark.label}</span>
+            {!isArchived && !isHistorical
+              ? mark.choices.map(choice => (
+                  <button
+                    key={choice.sensitivity}
+                    type="button"
+                    className="kb-btn kb-btn-sm"
+                    disabled={actionBusy}
+                    onClick={() => onMark(choice)}
+                    data-testid={`mark-${choice.sensitivity}-btn`}
+                  >
+                    {choice.label}
+                  </button>
+                ))
+              : null}
+          </div>
+        ) : null}
 
         {Array.isArray(page.tags) && page.tags.length > 0 ? (
           <div className="kb-tag-list">

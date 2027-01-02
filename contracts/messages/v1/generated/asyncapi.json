@@ -302,6 +302,9 @@
         "knowledge_list_reply": {
           "$ref": "#/components/messages/knowledge_list_reply"
         },
+        "knowledge_mark_reply": {
+          "$ref": "#/components/messages/knowledge_mark_reply"
+        },
         "knowledge_merge_reply": {
           "$ref": "#/components/messages/knowledge_merge_reply"
         },
@@ -636,6 +639,9 @@
         },
         "knowledge_list_contributions": {
           "$ref": "#/components/messages/knowledge_list_contributions"
+        },
+        "knowledge_mark": {
+          "$ref": "#/components/messages/knowledge_mark"
         },
         "knowledge_merge": {
           "$ref": "#/components/messages/knowledge_merge"
@@ -3229,6 +3235,49 @@
                 },
                 "kind": {
                   "const": "knowledge.list.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "knowledge_mark": {
+        "name": "knowledge.mark",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/knowledge.mark.schema.json"
+                },
+                "kind": {
+                  "const": "knowledge.mark"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "A person marks one of their personal knowledge pages."
+      },
+      "knowledge_mark_reply": {
+        "name": "knowledge.mark.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/knowledge.mark.reply.schema.json"
+                },
+                "kind": {
+                  "const": "knowledge.mark.reply"
                 }
               },
               "type": "object"
@@ -7249,7 +7298,7 @@
   "defaultContentType": "application/json",
   "info": {
     "title": "Universal Agents messages",
-    "version": "1.10"
+    "version": "1.11"
   },
   "operations": {
     "receive_access_decision_agent": {
@@ -8358,6 +8407,27 @@
         "messages": [
           {
             "$ref": "#/channels/reply_inbox/messages/knowledge_list_reply"
+          }
+        ]
+      }
+    },
+    "receive_knowledge_mark_team_services": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/svc_team"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/svc_team/messages/knowledge_mark"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/knowledge_mark_reply"
           }
         ]
       }
@@ -11693,6 +11763,27 @@
         "messages": [
           {
             "$ref": "#/channels/reply_inbox/messages/knowledge_list_reply"
+          }
+        ]
+      }
+    },
+    "send_knowledge_mark_team_services": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/svc_team"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/svc_team/messages/knowledge_mark"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/knowledge_mark_reply"
           }
         ]
       }

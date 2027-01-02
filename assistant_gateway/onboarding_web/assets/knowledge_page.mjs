@@ -49,6 +49,30 @@ export const KNOWLEDGE_COUNTS_PATH = `${KNOWLEDGE_API}/counts`;
 export const KNOWLEDGE_APPROVAL_PATH = `${KNOWLEDGE_API}/advance-approval`;
 export const TABS = Object.freeze({ TEAM: "team", PERSONAL: "personal", PROPOSALS: "proposals" });
 export const CONFIRM_MS = 6000;
+/** Words for whether others in a group chat may hear about a personal page; both Knowledge views use them. */
+export const MARK_FAILED = "The page was not marked. Refresh and try again.";
+const MARK_CHOICES = Object.freeze({
+  sensitive: Object.freeze({ sensitivity: "sensitive", label: "Keep sensitive",
+    done: "Marked as sensitive. Your agents will not mention this page where other people read the reply." }),
+  ordinary: Object.freeze({ sensitivity: "ordinary", label: "Fine to mention",
+    done: "Marked as fine to mention in groups." }),
+});
+
+/** What a personal page's mark means, and what the person can still decide; null for a team page. */
+export function pageMark(page) {
+  if (!page || String(page.space || "") !== "personal") return null;
+  const byPerson = page.marked_by === "person";
+  const { sensitive, ordinary } = MARK_CHOICES;
+  if (page.sensitivity === "sensitive") {
+    return { label: byPerson ? "Sensitive" : "Sensitive · suggested", sensitive: true,
+      choices: byPerson ? [ordinary] : [sensitive, ordinary] };
+  }
+  if (page.sensitivity === "ordinary") {
+    return { label: "Fine to mention in groups", sensitive: false, choices: [{ ...sensitive, label: "Mark sensitive" }] };
+  }
+  return { label: "Not reviewed · treated as sensitive", sensitive: true, choices: [sensitive, ordinary] };
+}
+
 export const TEXT = Object.freeze({
   CONFLICT: "Nothing was saved. Someone else changed this page while you were editing it. "
     + "Your text is still here: select Show the latest version, merge what you need, then save again.",
@@ -722,6 +746,19 @@ export function createKnowledgePage({
 
   // -- a page --------------------------------------------------------------------
 
+  /** A personal page's mark, and the buttons that decide it; null for team pages and older revisions. */
+  function markRow(page, isCurrent) {
+    const mark = pageMark(page);
+    if (!mark || page.status === "archived" || Number(page.shown_revision) > 0) return null;
+    const row = element(document, "div", "knowledge-mark");
+    row.append(element(document, "span", "memory-mark" + (mark.sensitive ? " is-sensitive" : ""), mark.label));
+    mark.choices.forEach(choice => {
+      const option = button(choice.label, "ghost", () => markPage(page, choice, isCurrent, option, row));
+      row.append(option);
+    });
+    return row;
+  }
+
   function pageMeta(page) {
     const parts = [SPACE_WORDS[page.space] || "", pageTypeWord(page.page_type), "Revision " + page.revision];
     if (page.last_editor) parts.push("Last changed by " + editorWord(page.last_editor) + " " + formatTime(page.updated_at_utc));
@@ -894,6 +931,8 @@ export function createKnowledgePage({
     message.hidden = true;
     let isCurrent = () => false;
     const content = [message, ...pageNotices(page)];
+    const mark = markRow(page, () => isCurrent());
+    if (mark) content.push(mark);
     if (text(page.summary)) content.push(element(document, "p", "knowledge-summary", text(page.summary)));
     const tags = tagsNode(page.tags);
     if (tags) content.push(tags);
@@ -958,6 +997,15 @@ export function createKnowledgePage({
         loadList();
       })
       .catch(error => { if (isCurrent()) changeFailed(error, "The page was not archived. Refresh and try again."); });
+  }
+
+  function markPage(page, choice, isCurrent, triggerButton, row) {
+    const done = client.beginAction(triggerButton, "Saving…", row);
+    return post(pagePath(page.space, page.page, "/mark"),
+      { sensitivity: choice.sensitivity, record_digest: page.record_digest }, MARK_FAILED)
+      .then(payload => { if (isCurrent()) showPage(payload.page, choice.done, { focusStatus: true }); })
+      .catch(error => { if (isCurrent()) changeFailed(error, MARK_FAILED); })
+      .finally(done);
   }
 
   function restoreSavedAsk(page, isCurrent, triggerButton) {

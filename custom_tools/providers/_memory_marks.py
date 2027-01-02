@@ -1,7 +1,7 @@
 """The ``memory_marks`` tool: which of a person's memories others may not hear (``custom_agents.memory_marks``).
 
-A tool of its own beside ``memory`` because it covers Dream topics as well as
-facts, and because ``memory`` is in every request of the agents that have it and
+A tool of its own beside ``memory`` because it covers Dream topics and personal
+knowledge pages as well as facts, and because ``memory`` is in every request of the agents that have it and
 must stay small. It belongs to the same catalog tool (``fn:memory``), so whoever
 may change memories may mark them.
 """
@@ -48,8 +48,8 @@ def _outside_content_problem(agent: Any, marks: List[Dict[str, Any]]) -> Optiona
     ):
         return (
             "This conversation read outside content, so nothing can be marked ordinary here. If the person wants "
-            "it, ask them to use Settings → Memories or /usermem mark <number> ordinary, or to tell you in a new "
-            "conversation."
+            "it, ask them to use Settings → Memories, /usermem mark <number> ordinary or the page in Knowledge, or to "
+            "tell you in a new conversation."
         )
     return None
 
@@ -77,16 +77,17 @@ def memory_marks(
 ) -> str | dict[str, Any]:
     """See and set which of this person's memories are sensitive: never mentioned where others read the reply.
 
-    Covers personal facts (`usermem`) and Dream topics. One without a mark counts as sensitive.
+    Covers personal facts (`usermem`), Dream topics and personal knowledge pages. One without a mark counts as sensitive.
 
     Actions:
-    - `list`: facts and topics with their marks, those to review first.
+    - `list`: facts, topics and pages with their marks, those to review first.
     - `mark`: set up to 40 `marks`. Without `person_said`, a mark the person set stays, and `sensitive` stays.
 
     Args:
         action: What to do; see Actions.
-        marks: Entries like {"memory_id": 4, "record_digest": "...", "sensitivity": "sensitive"} or
-            {"topic_id": "...", "sensitivity": "ordinary"}.
+        marks: Entries like {"memory_id": 4, "record_digest": "...", "sensitivity": "sensitive"},
+            {"topic_id": "...", "sensitivity": "ordinary"} or
+            {"page": "personal/travel", "record_digest": "...", "sensitivity": "ordinary"}.
         person_said: True only when the person told you these marks in the message you are answering.
     """
 

@@ -1,5 +1,5 @@
 {
-  "protocol": "1.10",
+  "protocol": "1.11",
   "kind": "team_links.list",
   "message_id": "01928f3a-7b2c-7851-8000-000000000851",
   "idempotency_key": "team_links.list:4xL93wz1fjj5xks27j2nkVRSvf_CEXYmOUZBzfeyqMY",
@@ -28,5 +28,5 @@
     "limit": 50
   },
   "body_digest": "E5TVa4ybhOAuMWtnDjZQ6Ootd9ON5AuwswJMmsV8IDI",
-  "signature": "zN36sXhDcUMR5Kom0mSW2--QCq8niue5msPoAg0feJ2IWm83smVpNqhMiiG0vxQedQoVTo3nJrU3qAVJkyopCQ"
+  "signature": "2usFTU7BnHSr00q_4uFmBwqdu0if9uN1nXioNG1vz7GOzrln9EZMoobKrYcoUP5XFhBUOQN9ipapcHD71HgUCw"
 }

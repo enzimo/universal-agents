@@ -662,7 +662,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     ("POST", "/api/web-chat/knowledge/pages/{space}", self.knowledge.create_page),
                     (
                         "POST",
-                        "/api/web-chat/knowledge/pages/{space}/{page}/{change:save|notes|archive|revert}",
+                        "/api/web-chat/knowledge/pages/{space}/{page}/{change:save|notes|archive|revert|mark}",
                         self.knowledge.change_page,
                     ),
                     ("GET", "/api/web-chat/knowledge/counts", self.knowledge.counts),

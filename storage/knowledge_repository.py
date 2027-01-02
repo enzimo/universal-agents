@@ -42,6 +42,7 @@ Merging a source page into a target removes the source slug and calls
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -62,6 +63,7 @@ from custom_messages.records.knowledge import (
     CODE_CONFLICT,
     CODE_EXISTS,
     CODE_FROZEN,
+    CODE_INVALID,
     CODE_LIMIT,
     CODE_NOT_ALLOWED,
     CODE_NOT_FOUND,
@@ -80,6 +82,7 @@ from custom_messages.records.knowledge import (
     PageChange,
     PageKey,
     PageMerge,
+    PersonalPageMark,
     RecentFreeze,
     SearchHit,
     CODE_MERGED,
@@ -136,6 +139,19 @@ from storage.operation_outcomes import (
 )
 from storage.sql_dialect import SqlDialect, pg_advisory_xact_lock
 from storage.table_columns import ensure_column
+from ua_kernel.memory_sensitivity import (
+    SENSITIVE,
+    SET_BY_AGENT,
+    SET_BY_PERSON,
+    PersonChoseMarkError,
+    SensitivityMark,
+    checked_mark,
+    mark_refusal,
+    merged_mark,
+    next_mark,
+    only_the_person_may,
+    shown_as_sensitive,
+)
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from visual_language.ask_conversation import (
@@ -176,6 +192,12 @@ KNOWLEDGE_EVENTS_PERSON_COLUMN = "work_person_id"
 KNOWLEDGE_RECEIPTS_TABLE = "knowledge_write_receipts"
 KNOWLEDGE_RECEIPTS_PERSON_COLUMN = "work_person_id"
 KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE = "knowledge_revision_milestone_notices"
+
+# A personal page's sensitivity mark (``ua_kernel.memory_sensitivity``); empty for team pages.
+_MARK_COLUMNS = ("sensitivity", "sensitivity_set_by", "sensitivity_told_at_utc")
+# How much of a page's text a review sees in a list; the reviewer reads a longer page in full.
+MARK_EXCERPT_CHARS = 600
+_MARK_NOTES_SHOWN = 20
 
 _PAGE_TEXT_COLUMNS = ("title", "summary", "tags_json", "body", "topic_path")
 _REVISION_TEXT_COLUMNS = ("title", "summary", "tags_json", "body", "change_summary", "topic_path")
@@ -246,7 +268,7 @@ class KnowledgeRepository(Protocol):
         *,
         team_id: str,
         reader_person_id: str,
-    ) -> list[tuple[str, str, int]]: ...
+    ) -> list[tuple[str, str, int, bool]]: ...
 
     def list_catalog_entries(
         self,
@@ -262,7 +284,7 @@ class KnowledgeRepository(Protocol):
         *,
         team_id: str,
         page_ids: Sequence[str],
-    ) -> dict[str, tuple[str, str, str]]: ...
+    ) -> dict[str, tuple[str, str, str, bool]]: ...
 
     def list_personal_pages_by_slug_prefix(
         self,
@@ -381,6 +403,19 @@ class KnowledgeRepository(Protocol):
         self, page_id: str, frozen_until_utc: Optional[str], *, actor: KnowledgeActor, now: datetime
     ) -> None: ...
 
+    def list_personal_page_marks(
+        self, *, team_id: str, owner_person_id: str, limit: int = 500
+    ) -> list[PersonalPageMark]: ...
+
+    def set_page_sensitivity(
+        self, key: PageKey, sensitivity: str, *, set_by: str, now: datetime,
+        record_digest: str, command_outcome: Optional[CommandOutcome] = None,
+    ) -> KnowledgePage: ...
+
+    def page_mark_digest(self, page: KnowledgePage) -> str: ...
+
+    def mark_page_sensitivity_told(self, *, team_id: str, owner_person_id: str, page_ids: Sequence[str]) -> int: ...
+
     def page_problems(self, *, team_id: str, stale_before: datetime, limit: int) -> PageProblems: ...
 
     def high_revision_pages(
@@ -445,6 +480,8 @@ class _RelationalKnowledgeRepository:
             ensure_column(
                 conn, "knowledge_contributions", "topic_path", "TEXT NOT NULL DEFAULT ''", logger=self._logger
             )
+            for column in _MARK_COLUMNS:
+                ensure_column(conn, "knowledge_pages", column, "TEXT", logger=self._logger)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_knowledge_pages_topic
@@ -491,6 +528,9 @@ class _RelationalKnowledgeRepository:
                 updated_by_id TEXT NOT NULL DEFAULT '',
                 updated_by_agent_type TEXT NOT NULL DEFAULT '',
                 topic_path TEXT NOT NULL DEFAULT '',
+                sensitivity TEXT,
+                sensitivity_set_by TEXT,
+                sensitivity_told_at_utc TEXT,
                 UNIQUE (team_id, space, owner_person_id, slug)
             )
             """,
@@ -970,8 +1010,11 @@ class _RelationalKnowledgeRepository:
         *,
         team_id: str,
         reader_person_id: str,
-    ) -> list[tuple[str, str, int]]:
-        """Return exact active non-saved-ask page counts grouped by ``(space, topic_path)`` across all visible pages."""
+    ) -> list[tuple[str, str, int, bool]]:
+        """Exact active non-saved-ask page counts by ``(space, topic_path)`` across all visible pages.
+
+        The last value says whether the topic holds a sensitive personal page: its name can tell what the page is about.
+        """
 
         where, params = self._catalog_visibility_filter(
             team_id=team_id,
@@ -980,7 +1023,9 @@ class _RelationalKnowledgeRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT p.space, COALESCE(p.topic_path, '') AS topic_path, COUNT(*) AS page_count
+                SELECT p.space, COALESCE(p.topic_path, '') AS topic_path, COUNT(*) AS page_count,
+                       SUM(CASE WHEN p.space = 'personal' AND COALESCE(p.sensitivity, '') <> 'ordinary'
+                                THEN 1 ELSE 0 END) AS sensitive_count
                 FROM knowledge_pages p
                 WHERE {where}
                 GROUP BY p.space, COALESCE(p.topic_path, '')
@@ -989,7 +1034,10 @@ class _RelationalKnowledgeRepository:
                 """,
                 params,
             ).fetchall()
-        return [(str(row["space"]), str(row["topic_path"] or ""), int(row["page_count"])) for row in rows]
+        return [
+            (str(row["space"]), str(row["topic_path"] or ""), int(row["page_count"]), int(row["sensitive_count"] or 0) > 0)
+            for row in rows
+        ]
 
     def list_catalog_entries(
         self,
@@ -1020,7 +1068,7 @@ class _RelationalKnowledgeRepository:
                 WITH ranked AS (
                     SELECT p.page_id, p.team_id, p.space, p.owner_person_id, p.slug,
                            COALESCE(p.topic_path, '') AS topic_path,
-                           p.title, p.page_type, p.summary, p.tags_json, p.revision, p.updated_at_utc,
+                           p.title, p.page_type, p.summary, p.tags_json, p.revision, p.updated_at_utc, p.sensitivity,
                            CASE p.space WHEN 'personal' THEN 0 ELSE 1 END AS space_rank,
                            CASE p.page_type
                                WHEN 'decision' THEN 0
@@ -1047,7 +1095,7 @@ class _RelationalKnowledgeRepository:
                     WHERE {where}
                 )
                 SELECT page_id, team_id, space, owner_person_id, slug, topic_path,
-                       title, page_type, summary, tags_json, revision, updated_at_utc,
+                       title, page_type, summary, tags_json, revision, updated_at_utc, sensitivity,
                        space_rank, type_rank
                 FROM ranked
                 WHERE topic_rn <= {p}
@@ -1080,6 +1128,7 @@ class _RelationalKnowledgeRepository:
                 tags=_tags(str(row["tags_json"] or "[]")),
                 revision=int(row["revision"]),
                 updated_at_utc=str(row["updated_at_utc"]),
+                sensitivity=row["sensitivity"] or None,
             )
             for row in ordered_rows
         ]
@@ -1089,20 +1138,20 @@ class _RelationalKnowledgeRepository:
         *,
         team_id: str,
         page_ids: Sequence[str],
-    ) -> dict[str, tuple[str, str, str]]:
-        """Return ``{page_id: (status, space, owner_person_id)}`` for targeted Layer-2 removal checks."""
+    ) -> dict[str, tuple[str, str, str, bool]]:
+        """Return ``{page_id: (status, space, owner_person_id, sensitive)}`` for targeted Layer-2 removal checks."""
 
         unique_ids = sorted({str(pid or "").strip() for pid in page_ids if str(pid or "").strip()})
         if not unique_ids:
             return {}
         p = self._dialect.bind
-        found: dict[str, tuple[str, str, str]] = {}
+        found: dict[str, tuple[str, str, str, bool]] = {}
         with self._connect() as conn:
             for batch in _id_chunks(unique_ids):
                 marks = ", ".join(p for _ in batch)
                 rows = conn.execute(
                     f"""
-                    SELECT page_id, status, space, owner_person_id
+                    SELECT page_id, status, space, owner_person_id, sensitivity
                     FROM knowledge_pages
                     WHERE team_id = {p} AND page_id IN ({marks})
                     """,
@@ -1113,6 +1162,7 @@ class _RelationalKnowledgeRepository:
                         str(row["status"]),
                         str(row["space"]),
                         str(row["owner_person_id"] or ""),
+                        str(row["space"]) == KnowledgeSpace.PERSONAL.value and shown_as_sensitive(row["sensitivity"] or None),
                     )
         return found
 
@@ -2086,6 +2136,11 @@ class _RelationalKnowledgeRepository:
                 self._refuse_frozen(conn, change.key, now=now)
         target = self._apply_page_change(conn, merge.target, action=WriteAction.MERGE, limits=None, now=now)
         source = self._apply_page_change(conn, merge.source, action=WriteAction.MERGE, limits=None, now=now)
+        if target.space is KnowledgeSpace.PERSONAL:
+            # The joined text holds both pages, so it keeps the more careful of their marks.
+            mark = merged_mark(target.sensitivity_mark, source.sensitivity_mark)
+            told = next((page.sensitivity_told_at_utc for page in (target, source) if page.sensitivity_mark == mark), None)
+            target = self._store_mark(conn, target, mark, told=told)
         p = self._dialect.bind
         conn.execute(
             f"UPDATE knowledge_redirects SET to_page_id = {p} WHERE to_page_id = {p}", (target.page_id, source.page_id)
@@ -2227,6 +2282,11 @@ class _RelationalKnowledgeRepository:
                         note.created_at_utc,
                     ),
                 )
+                if page.space is KnowledgeSpace.PERSONAL:
+                    # Readers of the page see its notes, so a note is new text for the mark too.
+                    current = self._page_for_update(conn, page.key)
+                    if current is not None:
+                        self._store_mark(conn, current, _mark_after_new_text(current, actor))
                 if contribution_id:
                     self._mark_published(conn, contribution_id, actor=actor, revision=page.revision, now=now)
                 self._insert_event(
@@ -2658,6 +2718,177 @@ class _RelationalKnowledgeRepository:
                 now=now,
             )
 
+    # -- whether others may hear about a personal page (ua_kernel.memory_sensitivity) --------
+
+    def list_personal_page_marks(
+        self, *, team_id: str, owner_person_id: str, limit: int = 500
+    ) -> list[PersonalPageMark]:
+        """A person's active personal pages with their marks, saved Ask conversations included.
+
+        Pages to review come first, then marks the person may not know about yet, each newest first.
+        """
+
+        if not team_id or not owner_person_id:
+            return []
+        p = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT page_id, slug, title, summary, tags_json, topic_path, revision, updated_at_utc, sensitivity, sensitivity_set_by,
+                       sensitivity_told_at_utc, SUBSTR(body, 1, {p}) AS excerpt, LENGTH(body) AS body_chars
+                FROM knowledge_pages
+                WHERE team_id = {p} AND space = {p} AND owner_person_id = {p} AND status = {p}
+                ORDER BY CASE WHEN sensitivity IS NULL THEN 0 WHEN sensitivity_told_at_utc IS NULL THEN 1 ELSE 2 END,
+                         updated_at_utc DESC, page_id ASC
+                LIMIT {p}
+                """,
+                (
+                    MARK_EXCERPT_CHARS, team_id, KnowledgeSpace.PERSONAL.value, owner_person_id,
+                    PageStatus.ACTIVE.value, max(1, int(limit)),
+                ),
+            ).fetchall()
+            notes = self._open_notes_of(conn, [str(row["page_id"]) for row in rows])
+        marks = []
+        for row in rows:
+            page_id = str(row["page_id"])
+            page_notes = notes.get(page_id, [])
+            marks.append(
+                PersonalPageMark(
+                    page_id=page_id,
+                    slug=str(row["slug"]),
+                    title=str(row["title"]),
+                    summary=str(row["summary"] or ""),
+                    tags=_tags(str(row["tags_json"] or "[]")),
+                    topic_path=str(row["topic_path"] or ""),
+                    excerpt=str(row["excerpt"] or ""),
+                    shortened=int(row["body_chars"] or 0) > MARK_EXCERPT_CHARS or len(page_notes) > _MARK_NOTES_SHOWN,
+                    open_notes=tuple(text for _, text in page_notes[:_MARK_NOTES_SHOWN]),
+                    record_digest=_page_mark_digest(page_id, int(row["revision"]), [note_id for note_id, _ in page_notes]),
+                    updated_at_utc=str(row["updated_at_utc"]),
+                    sensitivity=row["sensitivity"] or None,
+                    sensitivity_set_by=row["sensitivity_set_by"] or None,
+                    sensitivity_told_at_utc=row["sensitivity_told_at_utc"] or None,
+                )
+            )
+        return marks
+
+    def _open_notes_of(self, conn: Any, page_ids: list[str]) -> dict[str, list[tuple[str, str]]]:
+        """Each page's open notes as ``(note_id, text)``, oldest first."""
+
+        p = self._dialect.bind
+        found: dict[str, list[tuple[str, str]]] = {}
+        for batch in _id_chunks(page_ids):
+            rows = conn.execute(
+                f"""
+                SELECT page_id, note_id, body FROM knowledge_notes
+                WHERE status = {p} AND page_id IN ({', '.join(p for _ in batch)}) ORDER BY created_at_utc, note_id
+                """,
+                (NoteStatus.OPEN.value, *batch),
+            ).fetchall()
+            for row in rows:
+                found.setdefault(str(row["page_id"]), []).append((str(row["note_id"]), str(row["body"])))
+        return found
+
+    def set_page_sensitivity(
+        self,
+        key: PageKey,
+        sensitivity: str,
+        *,
+        set_by: str,
+        now: datetime,
+        record_digest: str,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> KnowledgePage:
+        """Mark a personal page; the text and its revision stay as they are.
+
+        ``record_digest`` is what the agent listed or the person was shown (``page_mark_digest``), so nobody
+        marks a text or note they have not seen. An agent's request that only the person may make raises
+        ``PersonChoseMarkError`` and changes nothing.
+        """
+
+        requested = checked_mark(sensitivity)
+        if requested is None:
+            raise ValueError("Say whether the page is sensitive or ordinary.")
+        with self._write() as conn:
+            if command_outcome is not None:
+                command_outcome.raise_if_stored(conn, self._dialect)
+            page = self._redirect_target(conn, key) or self._page_for_update(conn, key)
+            if page is None or page.status is not PageStatus.ACTIVE:
+                raise KnowledgeError(CODE_NOT_FOUND, f"There is no active page named {key.reference()}.")
+            if page.space is not KnowledgeSpace.PERSONAL:
+                raise KnowledgeError(CODE_INVALID, "Only personal pages are marked; the whole team reads team pages.")
+            if record_digest != self._mark_digest_of(conn, page):
+                raise KnowledgeError(
+                    CODE_CONFLICT,
+                    f"{page.reference()} changed since you read it. Read it again, then mark it.",
+                    {"page_id": page.page_id, "current_revision": page.revision},
+                )
+            if only_the_person_may(page.sensitivity_mark, requested, set_by=set_by):
+                raise PersonChoseMarkError(f"{page.reference()}: {mark_refusal(page.sensitivity_mark)}")
+            page = self._store_mark(conn, page, next_mark(page.sensitivity_mark, requested, set_by=set_by))
+            if command_outcome is not None:
+                command_outcome.save(conn, self._dialect, page)
+        self._logger.info(
+            "Marked a personal page. event=knowledge_page_marked page_id=%s sensitivity=%s set_by=%s",
+            page.page_id, page.sensitivity, page.sensitivity_set_by,
+        )
+        return page
+
+    def page_mark_digest(self, page: KnowledgePage) -> str:
+        """What a mark of this page is decided about: which page, its revision and its open notes."""
+
+        with self._connect() as conn:
+            return self._mark_digest_of(conn, page)
+
+    def _mark_digest_of(self, conn: Any, page: KnowledgePage) -> str:
+        notes = self._open_notes_of(conn, [page.page_id]).get(page.page_id, [])
+        return _page_mark_digest(page.page_id, page.revision, [note_id for note_id, _ in notes])
+
+    def _store_mark(
+        self, conn: Any, page: KnowledgePage, mark: SensitivityMark, *, told: Optional[str] = None
+    ) -> KnowledgePage:
+        """Store the page's mark; what the person was told stays while the page stays sensitive."""
+
+        if page.sensitivity == SENSITIVE and mark.value == SENSITIVE:
+            told = told or page.sensitivity_told_at_utc
+        p = self._dialect.bind
+        conn.execute(
+            f"""
+            UPDATE knowledge_pages SET sensitivity = {p}, sensitivity_set_by = {p}, sensitivity_told_at_utc = {p}
+            WHERE page_id = {p}
+            """,
+            (mark.value, mark.set_by, told, page.page_id),
+        )
+        return replace(
+            page, sensitivity=mark.value, sensitivity_set_by=mark.set_by, sensitivity_told_at_utc=told
+        )
+
+    def mark_page_sensitivity_told(self, *, team_id: str, owner_person_id: str, page_ids: Sequence[str]) -> int:
+        """Record that the person was told an agent marked these pages sensitive."""
+
+        wanted = sorted({str(page_id) for page_id in page_ids if page_id})
+        if not wanted:
+            return 0
+        p = self._dialect.bind
+        updated = 0
+        with self._write() as conn:
+            for batch in _id_chunks(wanted):
+                updated += int(
+                    conn.execute(
+                        f"""
+                        UPDATE knowledge_pages SET sensitivity_told_at_utc = {p}
+                        WHERE team_id = {p} AND space = {p} AND owner_person_id = {p} AND sensitivity = {p}
+                          AND sensitivity_told_at_utc IS NULL AND page_id IN ({', '.join(p for _ in batch)})
+                        """,
+                        (
+                            utc_text(datetime.now(timezone.utc)), team_id, KnowledgeSpace.PERSONAL.value,
+                            owner_person_id, SENSITIVE, *batch,
+                        ),
+                    ).rowcount
+                    or 0
+                )
+        return updated
+
     def page_problems(self, *, team_id: str, stale_before: datetime, limit: int) -> PageProblems:
         """Team-space checks: broken links, stale pages, open notes and exact duplicates."""
 
@@ -2980,6 +3211,13 @@ class _RelationalKnowledgeRepository:
         if not updated:
             # The write lock makes this unreachable; keep the check so a lost update can never pass silently.
             raise KnowledgeError(CODE_CONFLICT, f"{change.key.reference()} changed during the save. Read it again.")
+        if current.space is KnowledgeSpace.PERSONAL and _page_text_changed(change, current):
+            # An earlier revision or a saved Ask conversation holds text agents wrote, whoever stores it.
+            others_words = change.change_kind is ChangeKind.REVERT or is_saved_ask_conversation_page(
+                space=change.key.space.value, body=change.draft.body, tags=change.draft.tags
+            )
+            mark = _mark_after_new_text(current, change.actor, persons_words=not others_words)
+            self._store_mark(conn, current, mark)
         return self._page_after_write(conn, current.page_id)
 
     def _page_after_write(self, conn: Any, page_id: str) -> KnowledgePage:
@@ -3327,6 +3565,9 @@ class _RelationalKnowledgeRepository:
             updated_by_kind=str(row["updated_by_kind"]),
             updated_by_agent_type=str(row["updated_by_agent_type"] or ""),
             topic_path=str(row["topic_path"] or ""),
+            sensitivity=row["sensitivity"] or None,
+            sensitivity_set_by=row["sensitivity_set_by"] or None,
+            sensitivity_told_at_utc=row["sensitivity_told_at_utc"] or None,
         )
 
     @staticmethod
@@ -3410,7 +3651,7 @@ KNOWLEDGE_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "knowledge_pages": (
         "page_id", "team_id", "space", "owner_person_id", "slug", "title", "page_type", "summary", "tags_json",
         "body", "status", "revision", "fingerprint", "frozen_until_utc", "created_at_utc", "updated_at_utc",
-        "updated_by_kind", "updated_by_id", "updated_by_agent_type", "topic_path",
+        "updated_by_kind", "updated_by_id", "updated_by_agent_type", "topic_path", *_MARK_COLUMNS,
     ),
     "knowledge_revisions": (
         "revision_id", "page_id", "revision", "team_id", "space", "owner_person_id", "title", "page_type",
@@ -3478,6 +3719,32 @@ def _page_values(
         "status": status.value,
         "topic_path": topic_path,
     }
+
+
+def _page_mark_digest(page_id: str, revision: int, note_ids: Sequence[str]) -> str:
+    """What a mark was decided about: the page's revision and its open notes."""
+
+    return hashlib.sha256("\n".join((page_id, str(revision), *note_ids)).encode("utf-8")).hexdigest()[:16]
+
+
+def _page_text_changed(change: PageChange, current: KnowledgePage) -> bool:
+    draft = change.draft
+    return (draft.title, draft.summary, draft.body, tuple(draft.tags), draft.topic_path) != (
+        current.title, current.summary, current.body, tuple(current.tags), current.topic_path
+    )
+
+
+def _mark_after_new_text(
+    page: KnowledgePage, actor: KnowledgeActor, *, persons_words: bool = True
+) -> SensitivityMark:
+    """The page's mark after ``actor`` added or changed text (``next_mark``)."""
+
+    return next_mark(
+        page.sensitivity_mark,
+        None,
+        set_by=SET_BY_PERSON if actor.is_person and persons_words else SET_BY_AGENT,
+        content_changed=True,
+    )
 
 
 def _page_coordination_key(key: PageKey) -> tuple[str, str]:

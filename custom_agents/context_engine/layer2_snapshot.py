@@ -65,9 +65,9 @@ ORDERED_LAYER2_SECTION_KEYS: tuple[str, ...] = (
 BankReadStatus = Literal["loaded", "skipped", "error"]
 MemoryBankLoader = Callable[[], tuple[Sequence[Any], Sequence[Any], Mapping[str, BankReadStatus]]]
 KBCatalogLoader = Callable[[], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
-KBRemovedPagesChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, str, str]]]
+KBRemovedPagesChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, str, str, bool]]]
 DreamTopicMapLoader = Callable[[Sequence[str]], tuple[Optional[Mapping[str, Any]], BankReadStatus]]
-DreamRemovedTopicsChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, bool]]]
+DreamRemovedTopicsChecker = Callable[[Sequence[str]], Mapping[str, tuple[str, bool, bool]]]
 
 _UNSET: Any = object()
 
@@ -298,6 +298,26 @@ def canonical_snapshot_sha256(snapshot_doc: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _marks_pages_or_topics(snapshot_doc: Mapping[str, Any]) -> bool:
+    """Whether a frozen snapshot shows a knowledge page or topic marked sensitive."""
+
+    for section, entries in (("kb_catalog", "expanded_pages"), ("kb_catalog", "topic_counts"), ("dream_topic_map", "topics")):
+        raw = snapshot_doc.get(section)
+        if isinstance(raw, Mapping) and any(
+            isinstance(entry, Mapping) and entry.get("sensitive") for entry in raw.get(entries) or ()
+        ):
+            return True
+    return False
+
+
+def _shows_sensitive_rule(snapshot_doc: Mapping[str, Any]) -> bool:
+    """Whether the frozen prompt explains the mark (``render_layer2_snapshot``)."""
+
+    banks = snapshot_doc.get("banks")
+    has_personal_facts = isinstance(banks, Mapping) and bool(banks.get(USERMEM_BANK))
+    return has_personal_facts or _marks_pages_or_topics(snapshot_doc)
+
+
 def render_layer2_snapshot(
     snapshot_doc: Mapping[str, Any],
     *,
@@ -335,6 +355,11 @@ def render_layer2_snapshot(
         wrapped = wrap_recalled_memory_block(bank, "\n".join(lines))
         if wrapped:
             parts.append(wrapped)
+
+    shows_usermem = USERMEM_BANK not in excluded and bool(banks.get(USERMEM_BANK))
+    if not shows_usermem and _marks_pages_or_topics(snapshot_doc):
+        # Nobody reads the rule under User Memory when the person has no facts.
+        parts.append(f"## Sensitive Memories\n{SENSITIVE_MEMORY_RULE}")
 
     kb_catalog = snapshot_doc.get("kb_catalog") if isinstance(snapshot_doc.get("kb_catalog"), Mapping) else None
     if kb_catalog and "kb_catalog" not in excluded and "knowledge_recall" not in excluded:
@@ -399,7 +424,8 @@ def render_context_deltas(deltas: Sequence[Mapping[str, Any]]) -> str:
                 space = str(change.get("space") or "").strip()
                 topic = str(change.get("topic_path") or "").strip()
                 count = int(change.get("count") or 0)
-                topic_label = neutralize_context_delta_tags(topic or f"{space} (uncategorized)")
+                mark = f"{SENSITIVE_LABEL} " if change.get("sensitive") else ""
+                topic_label = mark + neutralize_context_delta_tags(topic or f"{space} (uncategorized)")
                 unit = "page" if count == 1 else "pages"
                 kb_lines.append(f"[kb:topic] {topic_label}: {count} {unit}")
             elif kind == "dream_topic":
@@ -492,6 +518,7 @@ def consolidate_active_deltas(deltas: Sequence[Mapping[str, Any]]) -> list[dict[
                     "title": str(change.get("title") or ""),
                     "summary_sha256": str(change.get("summary_sha256") or ""),
                     "line": neutralize_context_delta_tags(str(change.get("line") or "").strip()),
+                    "sensitive": bool(change.get("sensitive")),
                 }
             elif kind == "kb_topic":
                 space = str(change.get("space") or "")
@@ -504,6 +531,7 @@ def consolidate_active_deltas(deltas: Sequence[Mapping[str, Any]]) -> list[dict[
                     "space": space,
                     "topic_path": topic_path,
                     "count": int(change.get("count") or 0),
+                    "sensitive": bool(change.get("sensitive")),
                 }
             elif kind == "dream_topic":
                 tid = str(change.get("topic_id") or "")
@@ -538,7 +566,7 @@ def _effective_state(
     dict[str, str],
     dict[str, str],
     dict[str, dict[int, dict[str, Any]]],
-    dict[tuple[str, str], int],
+    dict[tuple[str, str], tuple[int, bool]],
     dict[str, dict[str, Any]],
     bool,
     dict[str, dict[str, Any]],
@@ -560,11 +588,11 @@ def _effective_state(
 
     has_base_kb_catalog = isinstance(base_snapshot.get("kb_catalog"), Mapping)
     kb_raw = base_snapshot.get("kb_catalog") if has_base_kb_catalog else {}
-    kb_topics: dict[tuple[str, str], int] = {}
+    kb_topics: dict[tuple[str, str], tuple[int, bool]] = {}
     for item in (kb_raw.get("topic_counts") or ()) if isinstance(kb_raw, Mapping) else ():
         if isinstance(item, Mapping):
-            kb_topics[(str(item.get("space") or ""), str(item.get("topic_path") or ""))] = int(
-                item.get("count") or 0
+            kb_topics[(str(item.get("space") or ""), str(item.get("topic_path") or ""))] = (
+                int(item.get("count") or 0), bool(item.get("sensitive"))
             )
     kb_pages: dict[str, dict[str, Any]] = {}
     for entry in (kb_raw.get("expanded_pages") or ()) if isinstance(kb_raw, Mapping) else ():
@@ -610,7 +638,7 @@ def _effective_state(
             elif kind == "kb_topic":
                 space = str(change.get("space") or "")
                 topic_path = str(change.get("topic_path") or "")
-                kb_topics[(space, topic_path)] = int(change.get("count") or 0)
+                kb_topics[(space, topic_path)] = (int(change.get("count") or 0), bool(change.get("sensitive")))
             elif kind == "kb_page":
                 pid = str(change.get("page_id") or "")
                 if pid:
@@ -643,7 +671,7 @@ def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Opt
     )
 
 
-def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
+def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, bool]:
     """Compare rendered KB catalog pages strictly by rendered metadata, ignoring revision/updated_at."""
 
     return (
@@ -651,6 +679,7 @@ def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
         str(entry.get("topic_path") or ""),
         str(entry.get("title") or ""),
         str(entry.get("summary_sha256") or ""),
+        bool(entry.get("sensitive")),
     )
 
 
@@ -700,6 +729,7 @@ def _diff_against_effective(
     live_banks_raw = live_snapshot.get("banks") if isinstance(live_snapshot.get("banks"), Mapping) else {}
 
     changes: list[dict[str, Any]] = []
+    rule_shown = _shows_sensitive_rule(base_snapshot)
 
     for sec_key in ORDERED_LAYER2_SECTION_KEYS:
         prev_lines = _non_empty_lines(eff_sections.get(sec_key) or "")
@@ -806,14 +836,14 @@ def _diff_against_effective(
             # Legacy pre-catalog snapshot upgrades cleanly by rebaking once.
             return "kb_catalog_init", []
 
-        live_kb_topics: dict[tuple[str, str], int] = {}
+        live_kb_topics: dict[tuple[str, str], tuple[int, bool]] = {}
         for item in live_kb.get("topic_counts") or ():
             if isinstance(item, Mapping):
-                live_kb_topics[(str(item.get("space") or ""), str(item.get("topic_path") or ""))] = int(
-                    item.get("count") or 0
+                live_kb_topics[(str(item.get("space") or ""), str(item.get("topic_path") or ""))] = (
+                    int(item.get("count") or 0), bool(item.get("sensitive"))
                 )
-        for topic_key, prev_count in eff_kb_topics.items():
-            if live_kb_topics.get(topic_key, 0) < prev_count:
+        for topic_key, (prev_count, _prev_sensitive) in eff_kb_topics.items():
+            if live_kb_topics.get(topic_key, (0, False))[0] < prev_count:
                 return "kb_topic_count_decreased", []
 
         live_kb_pages: dict[str, dict[str, Any]] = {}
@@ -836,25 +866,36 @@ def _diff_against_effective(
                 info = statuses.get(pid)
                 if info is None:
                     return "kb_page_removed", []
-                status_val, space_val, owner_val = info
+                status_val, space_val, owner_val, now_sensitive = info
                 if str(status_val) != "active":
                     return "kb_page_removed", []
                 if str(space_val) == "personal" and str(owner_val or "").strip() != expected_owner:
                     return "kb_page_removed", []
+                if now_sensitive and not eff_kb_pages[pid].get("sensitive"):
+                    return "kb_page_marked_sensitive", []
 
-        for topic_key, live_count in sorted(live_kb_topics.items()):
-            if eff_kb_topics.get(topic_key, 0) != live_count:
+        for topic_key, (live_count, live_sensitive) in sorted(live_kb_topics.items()):
+            prev_topic = eff_kb_topics.get(topic_key)
+            if live_sensitive and (not rule_shown if prev_topic is None else not prev_topic[1]):
+                return "kb_topic_marked_sensitive", []
+            if prev_topic != (live_count, live_sensitive):
                 changes.append(
                     {
                         "kind": "kb_topic",
                         "space": topic_key[0],
                         "topic_path": topic_key[1],
                         "count": live_count,
+                        "sensitive": live_sensitive,
                     }
                 )
 
         for pid, live_entry in sorted(live_kb_pages.items()):
             prev_entry = eff_kb_pages.get(pid)
+            # As for facts: no older unmarked line, and no mark without the rule that explains it.
+            if live_entry.get("sensitive") and (
+                not rule_shown if prev_entry is None else not prev_entry.get("sensitive")
+            ):
+                return "kb_page_marked_sensitive", []
             if prev_entry is None:
                 changes.append(
                     {
@@ -867,6 +908,7 @@ def _diff_against_effective(
                         "title": str(live_entry.get("title") or ""),
                         "summary_sha256": str(live_entry.get("summary_sha256") or ""),
                         "line": str(live_entry.get("line") or ""),
+                        "sensitive": bool(live_entry.get("sensitive")),
                     }
                 )
             elif _kb_page_fingerprint(prev_entry) != _kb_page_fingerprint(live_entry):
@@ -881,6 +923,7 @@ def _diff_against_effective(
                         "title": str(live_entry.get("title") or ""),
                         "summary_sha256": str(live_entry.get("summary_sha256") or ""),
                         "line": str(live_entry.get("line") or ""),
+                        "sensitive": bool(live_entry.get("sensitive")),
                     }
                 )
 
@@ -911,20 +954,24 @@ def _diff_against_effective(
                 info = statuses.get(tid)
                 if info is None:
                     return "dream_topic_removed", []
-                status_val, tainted_val = info
+                status_val, tainted_val, now_sensitive = info
                 if bool(tainted_val):
                     return "dream_topic_tainted", []
                 if str(status_val) == "merged":
                     return "dream_topic_merged", []
                 if str(status_val) not in {"active", "dormant"}:
                     return "dream_topic_removed", []
+                if now_sensitive and not eff_dream_topics[tid].get("sensitive"):
+                    return "dream_topic_marked_sensitive", []
                 # Dormant or budget-evicted untainted topics do NOT trigger rebake;
                 # the frozen epoch prefix stays byte-identical until normal rebake.
 
         for tid, live_entry in sorted(live_dream_by_id.items()):
             prev_entry = eff_dream_topics.get(tid)
             rendered_delta_line = str(live_entry.get("delta_line") or live_entry.get("line") or "")
-            if live_entry.get("sensitive") and prev_entry is not None and not prev_entry.get("sensitive"):
+            if live_entry.get("sensitive") and (
+                not rule_shown if prev_entry is None else not prev_entry.get("sensitive")
+            ):
                 return "dream_topic_marked_sensitive", []
             if prev_entry is None:
                 changes.append(

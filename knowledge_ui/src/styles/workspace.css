@@ -902,6 +902,31 @@ a {
   align-items: center;
 }
 
+/* Whether others in a group chat may hear about a personal page; the words say it, the color only helps. */
+.kb-mark-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.kb-mark {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 2px 9px;
+  border: 1px solid var(--kb-ok);
+  border-radius: 999px;
+  background: var(--kb-ok-bg);
+  color: var(--kb-ok);
+}
+
+.kb-mark.is-sensitive {
+  border-color: var(--kb-warn);
+  background: var(--kb-warn-bg);
+  color: var(--kb-warn);
+}
+
 .kb-tag-list {
   display: flex;
   flex-wrap: wrap;

@@ -5,7 +5,7 @@ from ``KnowledgeRepository.count_catalog_topics`` (exact unbounded ``GROUP BY``
 counts across all visible active non-saved-ask pages) and
 ``KnowledgeRepository.list_catalog_entries`` (deterministic non-recency SQL
 ordering). Stored snapshot fingerprints intentionally cover only rendered
-metadata ``(reference, topic_path, title, summary_sha256)`` plus exact topic
+metadata ``(reference, topic_path, title, summary_sha256, sensitive)`` plus exact topic
 counts — never ``revision`` or ``updated_at_utc`` — so body-only page edits
 keep the frozen Layer-2 snapshot byte-identical with zero ``<kb_delta>`` noise.
 """
@@ -20,6 +20,7 @@ from typing import Any, Optional
 from custom_agents.turn_provenance import neutralize_fence_tags, wrap_knowledge_catalog_block
 from custom_messages.records.knowledge import KnowledgeCatalogEntry
 from ua_kernel.knowledge.vocabulary import KnowledgeSpace
+from ua_kernel.memory_sensitivity import SENSITIVE_LABEL
 
 DEFAULT_KB_CATALOG_TOKEN_BUDGET = 4_000
 MIN_KB_CATALOG_TOKEN_BUDGET = 2_000
@@ -66,6 +67,12 @@ def _topic_display_label(space: str, topic_path: str) -> str:
     return f"{space} (uncategorized)"
 
 
+def topic_label(space: str, topic_path: str, *, sensitive: bool) -> str:
+    """A topic as the prompt names it, marked when it holds a sensitive personal page."""
+
+    return f"{SENSITIVE_LABEL} {topic_path}" if sensitive and topic_path else _topic_display_label(space, topic_path)
+
+
 def _format_page_line(entry: KnowledgeCatalogEntry, *, max_summary_chars: int) -> tuple[str, str, str]:
     """Return ``(rendered_line, compact_summary, summary_sha256)`` without revision or timestamp."""
 
@@ -73,10 +80,12 @@ def _format_page_line(entry: KnowledgeCatalogEntry, *, max_summary_chars: int) -
     title = _single_line(neutralize_fence_tags(entry.title)) or entry.slug
     compact_sum = _compact_summary(entry.summary, max_chars=max_summary_chars)
     sum_sha = _summary_sha256(compact_sum)
+    # A personal page others in a group chat must not hear about, unreviewed ones included.
+    mark = f"{SENSITIVE_LABEL} " if entry.sensitive else ""
     if compact_sum:
-        line = f"  - {reference} — {title}: {compact_sum}"
+        line = f"  - {reference} — {mark}{title}: {compact_sum}"
     else:
-        line = f"  - {reference} — {title}"
+        line = f"  - {reference} — {mark}{title}"
     return line, compact_sum, sum_sha
 
 
@@ -114,7 +123,7 @@ class KnowledgeCatalogConfig:
 
 def build_knowledge_catalog_snapshot(
     *,
-    topic_counts: Sequence[tuple[str, str, int]],
+    topic_counts: Sequence[tuple[str, str, int, bool]],
     entries: Sequence[KnowledgeCatalogEntry],
     config: Optional[KnowledgeCatalogConfig] = None,
     context_window_tokens: Optional[int] = None,
@@ -125,7 +134,7 @@ def build_knowledge_catalog_snapshot(
     Returns a canonical dict suitable for embedding under
     ``snapshot_doc["kb_catalog"]``:
     - ``total_pages``: exact sum of ``topic_counts`` across all visible active pages;
-    - ``topic_counts``: sorted list of ``{"space", "topic_path", "count"}``;
+    - ``topic_counts``: sorted list of ``{"space", "topic_path", "count", "sensitive"}``;
     - ``expanded_pages``: deterministic list of rendered page dicts containing
       ``page_id``, ``reference``, ``space``, ``topic_path``, ``title``,
       ``summary_sha256``, and ``line`` (no ``revision`` or ``updated_at_utc``);
@@ -138,13 +147,16 @@ def build_knowledge_catalog_snapshot(
     budget = cfg.effective_token_budget(context_window_tokens)
 
     normalized_counts: list[dict[str, Any]] = []
-    for raw_space, raw_topic, raw_count in topic_counts:
+    for raw_space, raw_topic, raw_count, holds_sensitive in topic_counts:
         count = int(raw_count)
         if count <= 0:
             continue
         space = str(raw_space or "").strip().lower()
         topic = str(raw_topic or "").strip()
-        normalized_counts.append({"space": space, "topic_path": topic, "count": count})
+        # A topic's name can tell what its sensitive pages are about; "uncategorized" tells nothing.
+        normalized_counts.append(
+            {"space": space, "topic_path": topic, "count": count, "sensitive": bool(holds_sensitive and topic)}
+        )
     normalized_counts.sort(key=lambda item: (_space_sort_rank(item["space"]), item["topic_path"]))
 
     total_pages = sum(item["count"] for item in normalized_counts)
@@ -185,7 +197,7 @@ def build_knowledge_catalog_snapshot(
         extra_cost = 0
         if space not in spaces_seen:
             extra_cost += estimator(f"\n### {space.title()} Knowledge (9999 pages)") + 2
-        label = _topic_display_label(space, topic)
+        label = topic_label(space, topic, sensitive=item["sensitive"])
         unit = "page" if count == 1 else "pages"
         topic_line = f"- {label} ({count} {unit})"
         line_cost = estimator(topic_line) + 1
@@ -250,6 +262,7 @@ def build_knowledge_catalog_snapshot(
                     "title": _single_line(neutralize_fence_tags(entry.title)) or entry.slug,
                     "summary_sha256": sum_sha,
                     "line": line,
+                    "sensitive": entry.sensitive,
                 }
             )
             remaining_tokens = max(0, remaining_tokens - cost)
@@ -278,7 +291,7 @@ def build_knowledge_catalog_snapshot(
             space_heading = "Personal Knowledge" if space == KnowledgeSpace.PERSONAL.value else "Team Knowledge"
             body_lines.append("")
             body_lines.append(f"### {space_heading} ({space_total} {space_unit})")
-        label = _topic_display_label(space, topic)
+        label = topic_label(space, topic, sensitive=item["sensitive"])
         unit = "page" if count == 1 else "pages"
         body_lines.append(f"- {label} ({count} {unit})")
         bucket_expanded = expanded_by_bucket.get((space, topic)) or []

@@ -1,6 +1,6 @@
 {
   "record": "certificate",
-  "protocol": "1.10",
+  "protocol": "1.11",
   "key": "host.install_example.remote-host-1.1",
   "writer": {
     "type": "authority",
@@ -37,7 +37,7 @@
       "fn:web_research",
       "cli:soil-sensor"
     ],
-    "protocol": "1.10",
+    "protocol": "1.11",
     "deployment": "operator_managed",
     "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
     "software": {
@@ -48,6 +48,6 @@
     "expires_at": "2026-11-21T00:00:00.000Z"
   },
   "algorithm": "ed25519",
-  "body_digest": "R6i2U_cQhaw-JBYr6L_CyzPbyKczSLh8MKylSx7Q1MU",
-  "signature": "-99r8W3uMtFp2HU9gnglB83yzdB-3UglMvh42aD4ePaFDezAx3yQsK82bcCwUXBTGV9Wgan9oWZALggs54-PDA"
+  "body_digest": "6vALcPJ5W8B951rJsrFxE4_CYwobngsUkellQdQ9Re8",
+  "signature": "9t71AT7yd7vR2-cchfQxcWmfHOn3u9jMzypdga16-g7SjNV7jVocdZzDMl8v7AodfHapnFhwISuKbpQNKRXRBA"
 }

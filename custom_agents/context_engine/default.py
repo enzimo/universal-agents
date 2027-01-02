@@ -2154,13 +2154,13 @@ class DefaultContextEngine:
             else None
         )
         if callable(status_fn):
-            def _check_removed(page_ids: Sequence[str]) -> Mapping[str, tuple[str, str, str]]:
+            def _check_removed(page_ids: Sequence[str]) -> Mapping[str, tuple[str, str, str, bool]]:
                 raw_statuses = status_fn(
                     team_id=str(team_id),
                     page_ids=page_ids,
                 )
                 return {
-                    str(pid): (str(info[0]), str(info[1]), str(info[2]))
+                    str(pid): (str(info[0]), str(info[1]), str(info[2]), bool(info[3]))
                     for pid, info in dict(raw_statuses).items()
                 }
 
@@ -2208,14 +2208,14 @@ class DefaultContextEngine:
             else None
         )
         if callable(dream_status_fn):
-            def _check_removed_dream(topic_ids: Sequence[str]) -> Mapping[str, tuple[str, bool]]:
+            def _check_removed_dream(topic_ids: Sequence[str]) -> Mapping[str, tuple[str, bool, bool]]:
                 raw_statuses = dream_status_fn(
                     team_id=str(team_id),
                     owner_scope_key=str(verified_person),
                     topic_ids=topic_ids,
                 )
                 return {
-                    str(tid): (str(info[0]), bool(info[1]))
+                    str(tid): (str(info[0]), bool(info[1]), bool(info[2]))
                     for tid, info in dict(raw_statuses).items()
                 }
 

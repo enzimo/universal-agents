@@ -50,6 +50,9 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # Pinned memory v1 (through v0.11.0) has no sensitivity marks (test_team_transfer_pinned_memory).
         if name == "pinned_memory":
             allowed.add(1)
+        # Knowledge v3 (v0.11.0) has no page marks (test_team_transfer_knowledge).
+        if name == "knowledge":
+            allowed.add(3)
         # Objectives v1 exports upgrade to v2 (test_team_transfer_objectives).
         if name == "objectives":
             allowed.add(1)
@@ -117,7 +120,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),
-            "This file's knowledge section is version 1, but this version of Universal Agents reads versions 2 and 3.",
+            "This file's knowledge section is version 1, but this version of Universal Agents reads versions 2, 3 and 4.",
         ),
         "0.9.15": (
             (SettingsAsV0915(), PeopleSection(), AccessSection()),

@@ -1,5 +1,5 @@
 {
-  "protocol": "1.10",
+  "protocol": "1.11",
   "kind": "tasks.cancel",
   "message_id": "01928f3a-7b2c-7a0f-8000-000000000a0f",
   "idempotency_key": "tasks.cancel:BRosM-M4eBWl0P6TsPhLRPfnWUNX9iXwlADfRp0HHew",
@@ -51,5 +51,5 @@
     }
   },
   "body_digest": "kFMttcMYLaDtGc1AAhsUIyd_HQ41pv7Vqk0G3s-mOF8",
-  "signature": "Kp57zTGyAzkSoNI6cSjCSGQ7my4vtDZ_KeZGBUTUMPVjwRKLAV-xA3FwIXtBre6oO-qtuNpPAlTqT76MuWZMDg"
+  "signature": "q5o5TsJf_jIEbYcr4WUb-sgsTBdAvQODnoWgp0AeR2GEOGbvSLl29bhyQ0hhGNe3mIzBArw0n7yZJD3e7b3eAg"
 }

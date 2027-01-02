@@ -46,6 +46,7 @@ from access_control.ownership import (
     private_access,
 )
 from id_generation import new_id
+from ua_kernel.memory_sensitivity import SET_BY_PERSON
 from custom_messages.records.knowledge import (
     ConfirmedChange,
     ActivityReport,
@@ -1508,6 +1509,33 @@ class KnowledgeService:
         if not page.frozen_until_utc or page.frozen_until_utc <= utc_text(self._clock()):
             raise KnowledgeError(CODE_INVALID, f"{page.reference()} is not frozen.", {"page_id": page.page_id})
         return self._set_freeze(actor, page, None)
+
+    def mark(
+        self, actor: KnowledgeActor, reference: str, sensitivity: str, *, record_digest: str,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> KnowledgePage:
+        """A person says whether others in a group chat may hear about one of their personal pages.
+
+        The mark is no page text, so it makes no revision (``ua_kernel.memory_sensitivity``). Agents
+        mark pages with ``memory_marks`` (``custom_agents.memory_marks``). ``record_digest`` is the one
+        shown with the page (``mark_digest``).
+        """
+
+        if not actor.is_person:
+            raise KnowledgeError(CODE_NOT_ALLOWED, "Agents mark personal pages with memory_marks.")
+        key = self.page_key(actor, reference)
+        try:
+            return self._repository.set_page_sensitivity(
+                key, sensitivity, set_by=SET_BY_PERSON, record_digest=record_digest, now=self._clock(),
+                command_outcome=command_outcome,
+            )
+        except ValueError as error:
+            raise KnowledgeError(CODE_INVALID, str(error)) from error
+
+    def mark_digest(self, page: KnowledgePage) -> str:
+        """What the person is shown of their own page, to send back with ``mark``."""
+
+        return self._repository.page_mark_digest(page)
 
     def _set_freeze(self, actor: KnowledgeActor, page: KnowledgePage, until: Optional[str]) -> KnowledgePage:
         self._repository.set_frozen_until(page.page_id, until, actor=actor, now=self._clock())

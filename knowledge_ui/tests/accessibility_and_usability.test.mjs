@@ -414,6 +414,27 @@ test("TocRail, PageEditorShell, ProposalsView, WikiHealthView, and ArticleReader
     const archiveBtn = articleDoc.querySelector('[data-testid="archive-page-btn"]');
     assert.equal(archiveBtn.getAttribute("aria-busy"), "true");
     assert.equal(archiveBtn.textContent.trim(), "Archiving…");
+    assert.equal(articleDoc.querySelector('[data-testid="page-mark"]'), null, "Team pages carry no mark");
+
+    // A personal page says in words who may hear about it, with a button for each choice left.
+    const personalPage = fields => {
+      const html = renderToStaticMarkup(
+        React.createElement(ArticleReader, {
+          page: { space: "personal", page: "travel", title: "Travel", revision: 1, status: "active", body: "Hi.", ...fields },
+          onMark: () => {},
+          apiClient: {},
+          previewCacheRef: { current: new Map() },
+          onOpenPage: () => {},
+          onCreateMissingPage: () => {},
+          dompurify,
+        }),
+      );
+      const row = new JSDOM(`<body>${html}</body>`).window.document.querySelector('[data-testid="page-mark"]');
+      return [row.querySelector(".kb-mark").textContent, [...row.querySelectorAll("button")].map(b => b.textContent)];
+    };
+    assert.deepEqual(personalPage({}), ["Not reviewed · treated as sensitive", ["Keep sensitive", "Fine to mention"]]);
+    assert.deepEqual(personalPage({ sensitivity: "ordinary", marked_by: "person" }), ["Fine to mention in groups", ["Mark sensitive"]]);
+    assert.deepEqual(personalPage({ status: "archived" })[1], []);
 
     // ProposalsView marks selected row with aria-pressed + .is-active and uses role="status" for loading.
     const env = installJsdomGlobals();

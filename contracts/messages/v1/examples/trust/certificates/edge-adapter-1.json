@@ -1,6 +1,6 @@
 {
   "record": "certificate",
-  "protocol": "1.10",
+  "protocol": "1.11",
   "key": "host.install_example.edge-adapter-1.1",
   "writer": {
     "type": "authority",
@@ -30,7 +30,7 @@
     "agent_types": [],
     "session_limit": 0,
     "connection_class": "connected",
-    "protocol": "1.10",
+    "protocol": "1.11",
     "deployment": "local",
     "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
     "software": {
@@ -41,6 +41,6 @@
     "expires_at": "2026-11-21T00:00:00.000Z"
   },
   "algorithm": "ed25519",
-  "body_digest": "SBEZD0_hGYV356D0P_uvT2VWz0zBtq8sXnV4BdXU4Fc",
-  "signature": "8HJRxTq9Yth8kfQImjQlxMl_sRahaHFr9cHrBIMkBLkkZnwK4qBFBerIpuT9RYndemRtIk9S4zL4dB44sBJYAg"
+  "body_digest": "tS9v_HIvXG70cKpRd92xiHnSpav4j7qn7GfV_RwRHkI",
+  "signature": "u9c-tYNmcF3d872iI6L-qUTHyf0HtJcVj4QuSC4RenCRFNo-7JKLcFTDmYUOmmot4rrp_rtqLGy3UmIXRSikCA"
 }

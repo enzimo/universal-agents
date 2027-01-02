@@ -1,5 +1,5 @@
 {
-  "protocol": "1.10",
+  "protocol": "1.11",
   "kind": "host_joins.recommend",
   "message_id": "01928f3a-7b2c-7731-8000-000000000731",
   "idempotency_key": "host_joins.recommend:HTyTc3QSB8E4jYeKiW5z9O8fcX2qa9gC9zBrT5E18d0",
@@ -29,5 +29,5 @@
     "notes": "Sensor host only needs local file tools."
   },
   "body_digest": "GcJv34y-J3DVHCqggCfQ04mr7gptCMGStpO3k-mrHoU",
-  "signature": "u08VgrS3qCTFgmJgy7WFq6oDACILOKbpQPct2WZE8nx-Dp6FNUjk3-IpypqTyvaWxLszAdYhs7zU1He_DHSrCQ"
+  "signature": "ucQ9WEGWZHrifas9YiH2VU80FvuYHZ5m64CLFUYLM1P1B04hjje0G_BYRTO9tE544cVIgk0Kfl2NayrPbe32DA"
 }

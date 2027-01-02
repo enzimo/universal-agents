@@ -67,7 +67,7 @@
 #
 # Edit by hand, then run scripts/export_message_contract.py.
 
-protocol: "1.10"
+protocol: "1.11"
 signing_domain: universal-agents/message-frame/v1
 renew_key_proof_domain: universal-agents/host-renew-key-proof/v1
 state_signing_domain: universal-agents/state-record/v1
@@ -1895,6 +1895,27 @@ kinds:
     wakes_model: never
     rendering: none
     covered_change: {record_kind: knowledge_page, seen_version: required}
+
+  knowledge.mark:
+    description: A person marks one of their personal knowledge pages.
+    class: request_reply
+    address: svc.team
+    body: bodies/knowledge.mark.schema.json
+    reply:
+      body: bodies/knowledge.mark.reply.schema.json
+      errors: [not_found, not_allowed, feature_off, personal_space_unavailable, invalid_request, changed_since_read, runtime_error]
+    senders: [gateway]
+    receivers: [team_services]
+    expiry_seconds: 30
+    authority: required
+    authority_binding: {type: command, at: /body/request_id}
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: team
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
 
   knowledge.revert:
     description: Revert a knowledge page to an earlier revision.

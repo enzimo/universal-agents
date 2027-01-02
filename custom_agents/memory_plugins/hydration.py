@@ -339,9 +339,12 @@ class KnowledgeRecallPlugin(BaseHydrationPlugin):
             "## Knowledge pages that may help",
             "Pointers only; read a page with knowledge_read before relying on it.",
         ]
+        if any(hit.page.sensitive for hit in hits):
+            lines.append(SENSITIVE_MEMORY_RULE)
         for hit in hits:
             summary = hit.page.summary or hit.snippet
-            lines.append(f"- {hit.page.reference()}: {hit.page.title}" + (f" ({summary})" if summary else ""))
+            mark = f"{SENSITIVE_LABEL} " if hit.page.sensitive else ""
+            lines.append(f"- {hit.page.reference()}: {mark}{hit.page.title}" + (f" ({summary})" if summary else ""))
         return [
             self._section(
                 context,

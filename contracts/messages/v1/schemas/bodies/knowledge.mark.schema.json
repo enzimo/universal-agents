@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/knowledge.mark.schema.json",
+  "title": "knowledge.mark request",
+  "description": "A person marks one of their personal knowledge pages.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "space": {
+      "const": "personal"
+    },
+    "page": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "record_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "The record_digest of the page detail the person was shown: its text and open notes."
+    },
+    "sensitivity": {
+      "$ref": "../common.schema.json#/$defs/memory_sensitivity"
+    }
+  },
+  "required": [
+    "request_id",
+    "space",
+    "page",
+    "record_digest",
+    "sensitivity"
+  ],
+  "additionalProperties": false
+}

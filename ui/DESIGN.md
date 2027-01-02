@@ -287,7 +287,8 @@ count (`settings_support.mjs` `createAttentionCount`; zero hides the badge—nev
   **Sensitive · suggested** (an agent's mark) and **Not reviewed · treated as
   sensitive**. Until the person decides, an amber card also offers **Keep
   sensitive** and **Fine to mention**; the editor has an **In group chats**
-  select.
+  select. A personal knowledge page shows the same chip and buttons under its
+  title in both Knowledge views (`pageMark` in `knowledge_page.mjs`).
 - **Appearance:** visible **Color Theme** picker plus **Customize Theme** (left
   drawer over the live background; **Cancel**/Escape reverts, **Done** saves,
   **Regenerate Mesh** on its own row above Cancel/Done, **Share settings** YAML

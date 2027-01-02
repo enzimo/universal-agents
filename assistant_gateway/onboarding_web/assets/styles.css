@@ -4415,6 +4415,18 @@ body.is-theme-customizing {
   padding: 3px 7px;
 }
 
+.knowledge-mark {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.knowledge-mark .memory-mark {
+  margin-top: 0;
+}
+
 .memory-mark.is-sensitive {
   border-color: var(--status-paused-border);
   background: var(--status-paused-bg);

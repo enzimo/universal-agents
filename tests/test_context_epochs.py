@@ -6834,10 +6834,10 @@ def test_kb_catalog_topic_overflow_preserves_sorted_prefix_and_respects_token_bu
 
     # Construct topics where an early long topic overflows, followed by a much shorter topic.
     topic_counts = [
-        ("team", f"team/domain-{i:03d}/subtopic-name", 2)
+        ("team", f"team/domain-{i:03d}/subtopic-name", 2, False)
         for i in range(60)
     ]
-    topic_counts.append(("team", "team/z/a", 1))
+    topic_counts.append(("team", "team/z/a", 1, False))
 
     def _estimator(text: str) -> int:
         return max(1, len(text) // 4) if text else 0

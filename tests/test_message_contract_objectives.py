@@ -666,18 +666,18 @@ def test_a_newer_two_digit_minor_is_parsed_numerically() -> None:
     from custom_messages.wire.spec import newer_minor, protocol_minor
     from tests import message_contract_support as fixtures
 
-    assert wire_kinds.PROTOCOL == "1.10"
+    assert wire_kinds.PROTOCOL == "1.11"
     assert protocol_minor("1.10") == 10
     assert newer_minor({"protocol": "1.10"}, "1.9") is True
     assert newer_minor({"protocol": "1.9"}, "1.9") is False
     assert newer_minor({"protocol": "1.8"}, "1.9") is False
 
     frame = fixtures.example_frame("objectives.create", "with-target-date")
-    frame["protocol"] = "1.11"
-    frame["future_envelope_hint"] = "ignored-by-1.10"
-    frame["body"]["future_objective_field"] = "ignored-by-1.10"
+    frame["protocol"] = "1.12"
+    frame["future_envelope_hint"] = "ignored-by-1.11"
+    frame["body"]["future_objective_field"] = "ignored-by-1.11"
     verified = fixtures.verify(fixtures.resign(frame), frame)
-    assert verified.frame.protocol == "1.11"
+    assert verified.frame.protocol == "1.12"
     assert verified.body.target_date == "2027-03-31"
     assert not hasattr(verified.body, "future_objective_field")
 
