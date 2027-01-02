@@ -7,13 +7,40 @@ import importlib
 import importlib.metadata
 import logging
 from pathlib import Path
+import re
 import runpy
 import sys
 import tempfile
+from collections.abc import Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 logger = logging.getLogger(__name__)
+
+# Tools that belong to development, written the way package indexes compare names.
+DEVELOPMENT_TOOLS = frozenset(
+    {
+        "coverage", "complexipy", "mkdocs", "mkdocs-material", "mypy",
+        "pip-audit", "pytest", "pytest-asyncio", "ruff", "vulture", "uv",
+    }
+)
+
+
+def comparable_name(name: str) -> str:
+    """A distribution name as package indexes compare it: "pip_audit" and "Pip.Audit" are "pip-audit"."""
+
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def development_tools_among(names: Iterable[str | None]) -> list[str]:
+    """The development tools in these installed distribution names.
+
+    A package records its name as its author wrote it, so an exact comparison
+    misses "pip_audit". A damaged installation can also list an entry with no
+    name at all, which is not a development tool.
+    """
+
+    return sorted({comparable_name(name) for name in names if name} & DEVELOPMENT_TOOLS)
 
 
 def _prepare_operator_script_process() -> None:
@@ -24,14 +51,9 @@ def _prepare_operator_script_process() -> None:
 
 def main() -> None:
     _prepare_operator_script_process()
-    installed = {dist.metadata["Name"].lower() for dist in importlib.metadata.distributions()}
-    development_tools = {
-        "coverage", "complexipy", "mkdocs", "mkdocs-material", "mypy",
-        "pip-audit", "pytest", "pytest-asyncio", "ruff", "vulture", "uv",
-    }
-    unexpected = installed & development_tools
+    unexpected = development_tools_among(dist.metadata["Name"] for dist in importlib.metadata.distributions())
     if unexpected:
-        raise SystemExit(f"Expected a runtime-only environment; found {sorted(unexpected)}")
+        raise SystemExit(f"Expected a runtime-only environment; found {unexpected}")
 
     # Import the actual entry points and service owners, including integrations
     # whose undeclared imports can be masked by a developer's environment.

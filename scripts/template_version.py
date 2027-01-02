@@ -39,6 +39,7 @@ DEFAULT_TEMPLATE_REPO = "https://github.com/enzimo/agentic_project_template"
 DEFAULT_TEMPLATE_BRANCH = "main"
 DEFAULT_CHECK_INTERVAL_HOURS = 48
 GIT_NETWORK_TIMEOUT_SECONDS = 15
+MERGE_FILE_MAX_CONFLICTS = 127
 
 TIER_MANAGED = "managed"
 TIER_HYBRID = "hybrid"
@@ -297,7 +298,6 @@ def run_git(
         raise TemplateVersionError(f"Failed to execute git: {exc}") from exc
 
     if check and proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
         raise subprocess.CalledProcessError(proc.returncode, ["git", *args], output=proc.stdout, stderr=proc.stderr)
     return proc
 
@@ -832,8 +832,14 @@ def merge_three_way(ours: bytes, base: bytes, theirs: bytes) -> tuple[bytes, boo
             stderr=subprocess.PIPE,
             check=False,
         )
-        if proc.returncode < 0:
-            raise TemplateVersionError(f"git merge-file failed: {proc.stderr.decode('utf-8', errors='replace')}")
+        # merge-file exits with the number of conflicts, at most 127. Any other status
+        # (255 in practice) is an error that leaves nothing on standard output, and
+        # reading it as "conflicts" would replace the local file with an empty one.
+        if not 0 <= proc.returncode <= MERGE_FILE_MAX_CONFLICTS:
+            raise TemplateVersionError(
+                f"git merge-file failed (exit status {proc.returncode}): "
+                f"{proc.stderr.decode('utf-8', errors='replace').strip()}"
+            )
         return proc.stdout, proc.returncode > 0
 
 

@@ -24,8 +24,12 @@ Modes:
   --staged         staged files and the email the next commit will use
                    (pre-commit hook)
   --message FILE   a commit message (commit-msg hook)
-  --pushed         commits a push would upload, read from the pre-push hook's
-                   standard input
+  --pushed         commits a push would upload. Git's pre-push hook names them
+                   on standard input. Run by hand, with nothing on standard
+                   input, it checks the commits on HEAD that no remote branch
+                   has, which is what pushing the current branch would upload
+  --commits REV... commits that git revisions select, such as
+                   origin/main..HEAD for a branch's own commits
 
 Needs only Python 3.9+ and Git, so it works in projects in any language.
 """
@@ -33,13 +37,16 @@ Needs only Python 3.9+ and Git, so it works in projects in any language.
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 RULES = 'See CONTRIBUTING.md, "Personal details".'
 EMAIL_HINT = (
@@ -131,6 +138,24 @@ HUNK_START = re.compile(r"@@ -\S+ \+(?P<line>\d+)")
 SCISSORS = "# ------------------------ >8 ------------------------"
 COMMIT_EMAIL = "commit email address"
 ALL_ZEROS = re.compile(r"0+")
+# Git stores a submodule as a commit id with this mode; it has no content here.
+SUBMODULE_MODE = "160000"
+# Text in these encodings is full of zero bytes, which otherwise mark a binary
+# file. The UTF-32 marks come first: the little-endian one starts like UTF-16's.
+WIDE_TEXT_MARKS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+# Git writes the pre-push lines the moment it starts the hook and then closes
+# the pipe. Input that has not started after this long is not coming: the
+# script was started by hand with standard input left open.
+PUSH_INPUT_WAIT_SECONDS = 5.0
+UNPUSHED_REVISIONS = ("HEAD", "--not", "--remotes")
+COMMITS_EXAMPLE = "--commits origin/main..HEAD"
+# Exit status when the check could not run, as opposed to 1 for findings.
+EXIT_COULD_NOT_CHECK = 2
 
 
 @dataclass(frozen=True)
@@ -249,6 +274,9 @@ def git(repo: Path, *args: str) -> bytes:
 
 
 def _text(content: bytes) -> str | None:
+    for mark, encoding in WIDE_TEXT_MARKS:
+        if content.startswith(mark):
+            return content.decode(encoding, errors="replace")
     if b"\0" in content:
         return None  # Binary file.
     return content.decode("utf-8", errors="replace")
@@ -267,7 +295,14 @@ def scan_tracked_files(repo: Path, allowlist: Allowlist) -> list[Finding]:
     findings = []
     for relative_path in filter(None, git(repo, "ls-files", "-z").decode().split("\0")):
         path = repo / relative_path
-        if _is_lock_file(relative_path) or not path.is_file():
+        if _is_lock_file(relative_path):
+            continue
+        if path.is_symlink():
+            # Git tracks the path a link points to, not the file behind it,
+            # which may be outside the repository and is not shared.
+            findings += scan_lines(relative_path, os.readlink(path), allowlist)
+            continue
+        if not path.is_file():
             continue  # Deleted in the working tree but not yet committed.
         text = _text(path.read_bytes())
         if text is not None:
@@ -276,13 +311,20 @@ def scan_tracked_files(repo: Path, allowlist: Allowlist) -> list[Finding]:
 
 
 def scan_staged_files(repo: Path, allowlist: Allowlist) -> list[Finding]:
-    # Read the staged version, which is what the commit will contain.
-    staged = git(repo, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR").decode()
+    # Read the staged version, which is what the commit will contain. Each
+    # entry is ":<old mode> <new mode> <old id> <new id> <status>" and then its
+    # path; without rename detection every entry has exactly one path. T is a
+    # file that became a link or the other way round: its content is new too.
+    staged = git(
+        repo, "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "--diff-filter=ACMT"
+    ).decode("utf-8", errors="replace")
+    fields = staged.split("\0")
     findings = []
-    for relative_path in filter(None, staged.split("\0")):
-        if _is_lock_file(relative_path):
+    for entry, relative_path in zip(fields[0::2], fields[1::2]):
+        _, new_mode, _, new_id, _ = entry.split()
+        if new_mode == SUBMODULE_MODE or _is_lock_file(relative_path):
             continue
-        text = _text(git(repo, "cat-file", "blob", f":{relative_path}"))
+        text = _text(git(repo, "cat-file", "blob", new_id))
         if text is not None:
             findings += scan_lines(f"{relative_path} (staged)", text, allowlist)
     return findings
@@ -300,6 +342,7 @@ def scan_next_commit_email(repo: Path) -> list[Finding]:
 
 
 def scan_message(text: str, allowlist: Allowlist, where: str = "commit message") -> list[Finding]:
+    """Check a message being written (commit-msg hook), leaving out what git will remove from it."""
     kept = []
     for line in text.splitlines():
         if line.startswith(SCISSORS):
@@ -322,14 +365,25 @@ def scan_commits(repo: Path, revisions: list[str], allowlist: Allowlist) -> list
         for role, email in (("author", author_email), ("committer", committer_email)):
             if not is_anonymized_email(email):
                 findings.append(Finding(f"{commit} {role}", COMMIT_EMAIL, email))
-        findings += scan_message(message, allowlist, f"{commit} message")
+        # A stored message has no comment lines left: git removed them when
+        # the commit was made, so a line that starts with "#" (as in
+        # `git commit -m "#12 ..."`) is part of the message.
+        findings += scan_lines(f"{commit} message", message, allowlist)
 
     # Merges are compared with their first parent so conflict resolutions are read too.
+    # The person's own git settings must not change what is read: log.showRoot=false
+    # hides everything the first commit added, quoted paths hide lock files, and
+    # diff.interHunkContext adds unchanged lines that shift the line numbers.
     patches = git(
         repo,
+        "-c",
+        "log.showRoot=true",
+        "-c",
+        "core.quotePath=false",
         "log",
         "--patch",
         "--unified=0",
+        "--inter-hunk-context=0",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -373,6 +427,73 @@ def pushed_tips(push_info: str) -> list[str]:
         if len(parts) == 4 and set(parts[1]) != {"0"}:  # All zeros: a branch deletion.
             tips.append(parts[1])
     return tips
+
+
+def read_push_input(stream: TextIO | None, wait_seconds: float | None = None) -> str | None:
+    """The pre-push hook's input, or None when nothing is feeding standard input.
+
+    Git always hands the hook a pipe, writes its lines at once and closes it,
+    so inside a push this returns exactly what git wrote. Started by hand,
+    standard input is a terminal or a pipe that nobody writes to, and reading
+    it to the end would wait forever without a word.
+    """
+    if stream is None or stream.closed:
+        return None
+    try:
+        if stream.isatty():
+            return None
+        descriptor = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return stream.read()  # An in-memory stream, which cannot block.
+
+    # A plain read cannot be given a time limit on every platform, so a helper
+    # thread reads and this one waits for the first bytes or the end of input.
+    chunks: list[bytes] = []
+    started = threading.Event()
+
+    def pump() -> None:
+        try:
+            while True:
+                chunk = os.read(descriptor, 65536)
+                chunks.append(chunk)
+                started.set()
+                if not chunk:
+                    return
+        except OSError:
+            started.set()
+
+    reader = threading.Thread(target=pump, name="pre-push-input", daemon=True)
+    reader.start()
+    if not started.wait(PUSH_INPUT_WAIT_SECONDS if wait_seconds is None else wait_seconds):
+        return None  # The daemon thread ends with the process.
+    reader.join()
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def scan_unpushed(repo: Path, allowlist: Allowlist, announce: bool) -> list[Finding]:
+    """Outside a push: check the commits on HEAD that no remote branch has.
+
+    These are what pushing the current branch would upload, by the same rule
+    the hook applies to the commits git names. It says so unless standard
+    input simply ended and there is nothing to check, which is also what the
+    hook sees when a push uploads nothing.
+    """
+    count = int(git(repo, "rev-list", "--count", *UNPUSHED_REVISIONS).decode()) if has_commits(repo) else 0
+    if count or announce:
+        print(
+            f"--pushed: no pre-push input on standard input, so checking what pushing the current branch "
+            f"would upload: {count} commit(s) on HEAD that no remote branch has. "
+            f"To check other commits, name them: {COMMITS_EXAMPLE}",
+            file=sys.stderr,
+        )
+    return scan_commits(repo, list(UNPUSHED_REVISIONS), allowlist) if count else []
+
+
+def scan_pushed(repo: Path, allowlist: Allowlist, push_input: str | None) -> list[Finding]:
+    if push_input is None or not push_input.strip():
+        return scan_unpushed(repo, allowlist, announce=push_input is None)
+    tips = pushed_tips(push_input)
+    return scan_commits(repo, [*tips, "--not", "--remotes"], allowlist) if tips else []
 
 
 def has_commits(repo: Path) -> bool:
@@ -475,7 +596,12 @@ def report(findings: list[Finding], redact: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Check that the repository carries no personal details.")
+    parser = argparse.ArgumentParser(
+        description="Check that the repository carries no personal details. "
+        "With no mode option: tracked files and every commit reachable from HEAD.",
+        epilog=f"Before pushing, check by hand with --staged, then --pushed (or {COMMITS_EXAMPLE}). "
+        "Exit status: 0 nothing found, 1 personal details found, 2 the check could not run.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--github-event",
@@ -484,14 +610,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     mode.add_argument("--staged", action="store_true", help="check staged files and the next commit's email")
     mode.add_argument("--message", metavar="FILE", type=Path, help="check a commit message file")
-    mode.add_argument("--pushed", action="store_true", help="check the commits a push would upload (pre-push input)")
+    mode.add_argument(
+        "--pushed",
+        action="store_true",
+        help="check the commits a push would upload. Git's pre-push hook names them on standard input "
+        '("<ref> <sha> <remote ref> <remote sha>" lines). Run by hand, with a terminal or nothing on '
+        "standard input, it does not wait: it checks the commits on HEAD that no remote branch has",
+    )
+    mode.add_argument(
+        "--commits",
+        metavar="REVISION",
+        nargs="+",
+        help="check the commits these git revisions select, as git log reads them: "
+        "origin/main..HEAD for a branch's own commits, or one commit as <sha>^!",
+    )
     parser.add_argument(
         "--redact",
         action="store_true",
         help="print where each detail is and its kind, but not the detail itself (for shared logs such as CI)",
     )
     args = parser.parse_args(argv)
+    if any(revision.startswith("-") for revision in args.commits or ()):
+        # Git would read it as an option of its own, such as --output=FILE.
+        parser.error(f"--commits takes revisions, not options (for example {COMMITS_EXAMPLE})")
 
+    try:
+        return check(args)
+    except subprocess.CalledProcessError as error:
+        # Git's own message says what is wrong (no identity set, not a
+        # repository, an unknown revision); a traceback would hide it.
+        print(f"Could not check: {' '.join(map(str, error.cmd))} failed (exit status {error.returncode}).", file=sys.stderr)
+        detail = (error.stderr or b"").decode("utf-8", errors="replace").strip()
+        if detail:
+            print(detail, file=sys.stderr)
+        return EXIT_COULD_NOT_CHECK
+
+
+def check(args: argparse.Namespace) -> int:
     repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
     try:
         allowlist = Allowlist.load(repo / ALLOWLIST_FILE)
@@ -506,8 +661,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.message is not None:
         findings = scan_message(args.message.read_text(encoding="utf-8", errors="replace"), allowlist)
     elif args.pushed:
-        tips = pushed_tips(sys.stdin.read())
-        findings = scan_commits(repo, [*tips, "--not", "--remotes"], allowlist) if tips else []
+        findings = scan_pushed(repo, allowlist, read_push_input(sys.stdin))
+    elif args.commits:
+        findings = scan_commits(repo, args.commits, allowlist)
     else:
         findings = scan_tracked_files(repo, allowlist)
         if has_commits(repo):

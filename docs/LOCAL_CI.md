@@ -136,8 +136,10 @@ Before pushing, run the tests the change affects and the static checks locally,
 as `AGENTS.md` asks; the git hooks in `.githooks` run the personal-details check
 before every commit and push, and `pre-push` also runs the runtime architecture
 boundary guard (`tests/test_runtime_architecture_boundaries.py`, ~25 s) using
-`.venv/bin/pytest` from the checkout or main repository (including git worktrees),
-printing a notice and skipping only when no `.venv` exists. A release candidate's run compares it with `main`:
+the `.venv` of the checkout or main repository (including git worktrees), an
+activated environment or `python3` on `PATH`, whichever
+`scripts/find_dev_python.sh` finds can run it first, printing a notice and
+skipping only when none can. A release candidate's run compares it with `main`:
 the personal-details scan reads the commits it adds, and the complexity report
 covers the functions it changes. The documentation workflow runs only for
 stable release tags and when started by hand (see the next section).

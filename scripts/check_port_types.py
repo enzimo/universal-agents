@@ -189,6 +189,14 @@ def _check_consumers(mypy_cmd: list[str]) -> int:
     assert consumers, "Port-consumer auto-discovery found zero modules"
     cmd = [*mypy_cmd, "--follow-imports=silent", "--no-error-summary", *consumers]
     res = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    if res.returncode not in (0, 1):
+        # mypy exits 0 when clean and 1 with type errors. Anything else means it did not
+        # finish (a crash, a bad option, a file that does not parse). Counting the errors
+        # it printed would then read as every baseline having shrunk and advise lowering them.
+        print(f"Port-consumer mypy run did not finish (exit status {res.returncode}):", file=sys.stderr)
+        sys.stderr.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        return res.returncode if res.returncode > 0 else 1
     actual_counts: dict[str, int] = {}
     errors_by_file: dict[str, list[str]] = {}
     for line in res.stdout.splitlines():
