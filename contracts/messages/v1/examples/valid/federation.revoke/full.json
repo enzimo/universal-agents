@@ -1,5 +1,5 @@
 {
-  "protocol": "1.8",
+  "protocol": "1.9",
   "kind": "federation.revoke",
   "message_id": "01928f3a-7b2c-7826-8000-000000000826",
   "idempotency_key": "federation.revoke:lVNpfFUs2ri30gx3VUbbwyVdpIY3Vn3xRVlVNVKY_3s",
@@ -28,5 +28,5 @@
     "reason": "Partnership concluded"
   },
   "body_digest": "SnKGXwLmZkooZZ5OT6oWmtWzlwjhr6PX4HBovUH6fJI",
-  "signature": "r05vEG47M5akry7wYAPh21Y7-hyqqL5PIty75NU1qnQsc0XXWAv3IX6rzQ9-aqTTG4yebiX35aiUW_yW8jREAg"
+  "signature": "VgzzV4dSEh5IkllPfYJ_J4NuA4PkNKHVHyKJwwYwftwLTSe_EgttIQHuwt594IhLIcSjv7zK09Zm-rDUL1jfBw"
 }

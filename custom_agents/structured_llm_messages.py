@@ -25,6 +25,7 @@ from custom_messages.enums import (
     TaskQueryReason,
 )
 
+from custom_messages.contracts import completion_checks_v1 as cc
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SecureCredentialFieldSpec,
@@ -1071,6 +1072,25 @@ DELEGATION_DECISIONS_AHEAD_DESCRIPTION = (
     "'forward_progress_to_person' (forward progress updates to the person), or "
     "'forward_steering_to_holders' (record steering forwarding ahead). Team lead only."
 )
+DELEGATION_COMPLETION_CHECKS_DESCRIPTION = (
+    "Optional checks (max 8): [{id, kind: file_nonempty|json_file, path, required_keys?}]."
+)
+
+
+def _validate_delegation_completion_checks(
+    raw_checks: Any, decisions_ahead: Any, manager_escalation: Any
+) -> Optional[list[cc.SupportedCompletionCheckV1]]:
+    validated = cc.validate_lead_completion_checks(raw_checks)
+    if not validated:
+        return None
+    if manager_escalation is not None:
+        raise ValueError("completion_checks cannot be combined with manager_escalation.")
+    if any(
+        e == "forward_result_to_person" or (isinstance(e, Mapping) and e.get("kind") == "forward_result_to_person")
+        for e in (decisions_ahead or ())
+    ):
+        raise ValueError(cc.COMPLETION_CHECKS_FORWARD_RESULT_CONFLICT)
+    return list(validated)
 
 
 def _validate_model_escalation_payload(
@@ -1142,6 +1162,7 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         default=None,
         description="Optional ISO-8601 UTC timestamp until which the target host is expected to be offline.",
     )
+    completion_checks: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=cc.MAX_COMPLETION_CHECKS, description=DELEGATION_COMPLETION_CHECKS_DESCRIPTION)
 
     @model_validator(mode="after")
     def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
@@ -1163,6 +1184,8 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         )
         if self.manager_escalation is not None:
             _validate_model_escalation_payload(self.manager_escalation, str(self.task.problem_statement or ""))
+        if self.completion_checks is not None:
+            _validate_delegation_completion_checks(self.completion_checks, self.decisions_ahead, self.manager_escalation)
         return self
 
     def to_runtime_action(self) -> "DelegateTaskAction":
@@ -1176,6 +1199,9 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             if self.decisions_ahead
             else None
         )
+        validated_checks = _validate_delegation_completion_checks(
+            self.completion_checks, normalized_decisions, self.manager_escalation
+        )
         return DelegateTaskAction(
             task=self.task.to_structured_task_payload(),
             target_named_agent_type=target_named_agent_type,
@@ -1187,6 +1213,7 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             deadline_at=self.deadline_at,
             deadline_rule=self.deadline_rule,
             expected_offline_until=self.expected_offline_until,
+            completion_checks=validated_checks,
         )
 
 
@@ -1206,6 +1233,7 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
     deadline_at: SkipJsonSchema[None] = None
     deadline_rule: SkipJsonSchema[None] = None
     expected_offline_until: SkipJsonSchema[None] = None
+    completion_checks: SkipJsonSchema[None] = None
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
@@ -1746,6 +1774,7 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
         default=None,
         description="Optional ISO-8601 UTC expected offline end time (delegate_task only).",
     )
+    completion_checks: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=cc.MAX_COMPLETION_CHECKS, description=DELEGATION_COMPLETION_CHECKS_DESCRIPTION + " Only for delegate_task.")
     forward_subtask: Optional[str] = Field(
         default=None,
         description="Completed subtask label (e.g. S1) to forward verbatim (task_response only).",
@@ -1760,6 +1789,8 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
     def validate_action_payload(self) -> "FireworksModelTurnAction":
         if self.attachment_ids is not None and self.action_type != "delegate_task":
             raise ValueError("attachment_ids may only be set when action_type is delegate_task.")
+        if self.completion_checks is not None and self.action_type != "delegate_task":
+            raise ValueError("completion_checks may only be set when action_type is delegate_task.")
         if (
             self.deadline_at is not None
             or self.deadline_rule is not None
@@ -1947,6 +1978,7 @@ class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
     deadline_at: SkipJsonSchema[None] = None
     deadline_rule: SkipJsonSchema[None] = None
     expected_offline_until: SkipJsonSchema[None] = None
+    completion_checks: SkipJsonSchema[None] = None
     forward_subtask: SkipJsonSchema[None] = None
     note: SkipJsonSchema[None] = None
 
@@ -2008,6 +2040,7 @@ class DelegateTaskAction(BaseModel):
         default=None,
         description="Optional ISO-8601 UTC timestamp until which the target host is expected to be offline.",
     )
+    completion_checks: Optional[List[cc.SupportedCompletionCheckV1]] = Field(default=None, description=DELEGATION_COMPLETION_CHECKS_DESCRIPTION)
 
     @model_validator(mode="after")
     def validate_delegate_task(self) -> "DelegateTaskAction":
@@ -2027,6 +2060,8 @@ class DelegateTaskAction(BaseModel):
             self.expected_offline_until,
             field_name="expected_offline_until",
         )
+        if self.completion_checks is not None:
+            self.completion_checks = _validate_delegation_completion_checks(self.completion_checks, self.decisions_ahead, self.manager_escalation)
         return self
 
 

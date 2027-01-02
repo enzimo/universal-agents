@@ -1,5 +1,5 @@
 {
-  "protocol": "1.8",
+  "protocol": "1.9",
   "kind": "delivery.refused",
   "message_id": "01928f3a-7b2c-711b-8000-00000000011b",
   "idempotency_key": "delivery.refused:x2DA0a4bu1vpyR_BWedoouFVMmJmhPu8i39RWXKIVfI",
@@ -31,5 +31,5 @@
     "current_custody_token": 4
   },
   "body_digest": "6Ztf-Ttm-VTiYgOmCX5qQzubxV-DPiFg6XbRhxz3NqU",
-  "signature": "TvYrT_16Ics91eNYCwpDtOwVv6FvfMC-6fu3e0yQl63iHIYArGIzAKkcpEmkeq0Ts5ANKg1OT0RjZxv3OPrUCw"
+  "signature": "fZKOIbQ4MWC3ZedG2J1PCjCJQ1oDeZ43wA3ATKNgx5ViRr2dgd66ct3wYCSo_2kjhXixeBpucWefnoSAkym5Ag"
 }

@@ -21,6 +21,7 @@ def task_request_transport_copy(task: Task) -> Task:
     transport_task.thoughts_info = None
     transport_task.answer = None
     transport_task.errors = None
+    transport_task.completion_check_outcomes = None
     return transport_task
 
 

@@ -1325,6 +1325,10 @@ class CustodyOperations:
                 result_body["steering_seen"] = late_body["steering_seen"].strip()
             if isinstance(late_body.get("coordination"), list) and late_body["coordination"]:
                 result_body["coordination"] = list(late_body["coordination"])
+            late_ans = outcome_copy.get("answer")
+            if outcome_copy.get("state") in {"completed", "partial"} and not (isinstance(late_ans, Mapping) and late_ans.get("forwarded_from_task_id")):
+                if checks := [dict(item) for item in (late_body.get("completion_checks") or ()) if isinstance(item, Mapping)]:
+                    result_body["completion_checks"] = checks
             if updated_row.requester_target == "edge" and updated_row.delivery_ref:
                 result_body["delivery_ref"] = updated_row.delivery_ref
             if updated_row.conversation_id:

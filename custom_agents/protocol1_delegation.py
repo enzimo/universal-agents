@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Mapping, Optional, Sequence, cast
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts import completion_checks_v1 as cc
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SignupAutomationRequest,
@@ -436,6 +437,7 @@ def build_delegated_task_request_body(
     deadline_rule: Optional[str] = None,
     expected_offline_until: Optional[datetime | str] = None,
     worker_handoff_packet: Optional[WorkerHandoffPacketV1 | Mapping[str, Any]] = None,
+    completion_checks: Optional[Sequence[cc.CompletionCheckV1]] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
 
@@ -549,6 +551,12 @@ def build_delegated_task_request_body(
                     f"does not match work.parent_task_id {expected_parent!r}."
                 )
             body["worker_handoff_packet"] = encoded_packet
+    if completion_checks:
+        if origin != "delegation":
+            raise ValueError(f"completion_checks are only allowed on origin 'delegation', got {origin!r}.")
+        if any(isinstance(e, Mapping) and e.get("kind") == "forward_result_to_person" for e in work.get("decisions_ahead") or ()):
+            raise ValueError(cc.COMPLETION_CHECKS_FORWARD_RESULT_CONFLICT)
+        body["completion_checks"] = cc.encode_completion_checks(completion_checks)
     return body
 
 
@@ -815,6 +823,7 @@ class DecodedDelegatedTaskResult:
     intent_version: Optional[int] = None
     steering_seen: Optional[str] = None
     coordination: tuple[dict[str, Any], ...] = ()
+    completion_check_outcomes: tuple[cc.CompletionCheckOutcomeV1, ...] = ()
 
 
 def decode_task_result_body_to_envelope(
@@ -847,8 +856,13 @@ def decode_task_result_body_to_envelope(
     errors: Optional[list[str]] = None
     task_failure: Optional[TaskFailureV1] = None
 
+    forwarded_from_task_id: Optional[str] = None
     if outcome_state in {"completed", "partial"}:
         ans = wire_optional(getattr(outcome, "answer", MISSING))
+        if isinstance(ans, (AnswerFile, AnswerText)):
+            raw_fwd = wire_optional(getattr(ans, "forwarded_from_task_id", MISSING))
+            if isinstance(raw_fwd, str) and raw_fwd.strip():
+                forwarded_from_task_id = raw_fwd.strip()
         if isinstance(ans, AnswerFile):
             answer_text_file = wire_dump(ans.text_file)
             answer_text = answer_text_override if answer_text_override is not None else (summary_str or "")
@@ -960,6 +974,13 @@ def decode_task_result_body_to_envelope(
                 )
             )
 
+    raw_check_outcomes = wire_optional(body.completion_checks)
+    decoded_check_outcomes = (
+        tuple(cc.outcome_from_mapping(wire_dump(item)) for item in raw_check_outcomes)
+        if raw_check_outcomes and outcome_state in {"completed", "partial"} and not forwarded_from_task_id
+        else None
+    )
+
     raw_conv = wire_optional(body.conversation_id)
     conv_str = raw_conv.strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
     task = Task(
@@ -967,11 +988,12 @@ def decode_task_result_body_to_envelope(
         task_type=MessageMetaType.RESPONSE,
         problem_statement="",
         task_state=[(progress_state, timestamp)],
-        answer=TaskAnswer(answer=answer_text, summary=summary_str or ""),
+        answer=TaskAnswer(answer=answer_text, summary=summary_str or "", forwarded_from_task_id=forwarded_from_task_id),
         errors=errors,
         failure=task_failure,
         attachments=decoded_attachments,
         execution_history=decoded_history,
+        completion_check_outcomes=list(decoded_check_outcomes) if decoded_check_outcomes else None,
     )
     envelope = MessageEnvelope(
         msg_content=task,
@@ -1010,6 +1032,7 @@ def decode_task_result_body_to_envelope(
         intent_version=decoded_intent_version,
         steering_seen=raw_steer_seen.strip() if isinstance(raw_steer_seen, str) and raw_steer_seen.strip() else None,
         coordination=decoded_coordination,
+        completion_check_outcomes=decoded_check_outcomes or (),
     )
 
 

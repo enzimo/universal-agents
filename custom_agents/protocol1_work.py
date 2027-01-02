@@ -75,6 +75,7 @@ from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
     decode_replied_message,
 )
+from custom_messages.contracts import completion_checks_v1 as cc
 from custom_messages.contracts.worker_handoff_v1 import (
     WorkerHandoffPacketV1,
     decode_worker_handoff_packet,
@@ -749,6 +750,15 @@ def decode_task_request_envelope(
                     f"worker_handoff_packet.parent_task_id {decoded_handoff_packet.parent_task_id!r} "
                     f"does not match work.parent_task_id {parent_task_id!r}"
                 )
+    decoded_completion_checks: Optional[list[cc.CompletionCheckV1]] = None
+    if (raw_checks := wire_optional(body.completion_checks)) is not None:
+        if origin != "delegation":
+            raise TaskRequestBindingError(f"completion_checks are forbidden on {origin!r} task.request frames")
+        if any(getattr(entry, "kind", None) == "forward_result_to_person" for entry in wire_optional(work.decisions_ahead) or ()):
+            raise TaskRequestBindingError(cc.COMPLETION_CHECKS_FORWARD_RESULT_CONFLICT)
+        decoded_completion_checks = cc.decode_completion_checks_from_wire(
+            [wire_dump(c) for c in raw_checks]
+        )
     task = Task(
         task_id=task_id,
         parent_task_id=parent_task_id,
@@ -758,6 +768,7 @@ def decode_task_request_envelope(
         knowledge_view=decoded_knowledge_view,
         referenced_conversations=decoded_referenced_conversations,
         worker_handoff_packet=decoded_handoff_packet,
+        completion_checks=decoded_completion_checks,
         attachments=decoded_attachments,
     )
     raw_schedule_id = getattr(task_context, "schedule_id", None) if task_context is not None else None
@@ -1096,6 +1107,11 @@ def build_task_result_body(
         body["assumptions"] = encoded_assumptions
     if coordination:
         body["coordination"] = [dict(item) for item in coordination]
+    forwarded = bool(getattr(task.answer, "forwarded_from_task_id", None))
+    if task.completion_check_outcomes and outcome.get("state") in {"completed", "partial"} and not forwarded:
+        body["completion_checks"] = [
+            o.model_dump(mode="json", exclude_none=True) for o in task.completion_check_outcomes
+        ]
     return body
 
 
@@ -4616,6 +4632,12 @@ class AgentProtocol1WorkBridge:
             if worker_handoff_packet is not None
             else (task.worker_handoff_packet if effective_parent_task_id and origin != "person_request" else None)
         )
+        outbound_completion_checks = None
+        if task.completion_checks and effective_parent_task_id:
+            if origin == "delegation":
+                outbound_completion_checks = task.completion_checks
+            else:
+                self._logger.warning("Omitting completion checks from task.request because origin is not 'delegation'. event=completion_checks_omitted_non_delegation_origin task_id=%s origin=%s", task.task_id, origin)
         body = build_delegated_task_request_body(
             task_id=task.task_id,
             target_kind=target_kind,
@@ -4643,6 +4665,7 @@ class AgentProtocol1WorkBridge:
             deadline_rule=deadline_rule,
             expected_offline_until=expected_offline_until,
             worker_handoff_packet=effective_handoff_packet,
+            completion_checks=outbound_completion_checks,
         )
         # C03: Persist requester-set deadline and expected_offline_until onto the S<n> stand-in.
         resolved_parent_tid = parent_task_id if parent_task_id is not None else task.parent_task_id

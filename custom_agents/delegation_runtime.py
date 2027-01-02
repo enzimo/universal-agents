@@ -619,6 +619,7 @@ async def _create_subtask_request(
     sub_task_to_create.task_type = MessageMetaType.REQUEST
     sub_task_to_create.answer = None
     sub_task_to_create.errors = None
+    sub_task_to_create.completion_check_outcomes = None
     try:
         sub_task_to_create.attachments = await _subtask_files(
             self, parent_task_info, attachment_ids, subtask_id=sub_task_to_create.task_id

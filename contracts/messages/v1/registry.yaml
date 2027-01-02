@@ -67,7 +67,7 @@
 #
 # Edit by hand, then run scripts/export_message_contract.py.
 
-protocol: "1.8"
+protocol: "1.9"
 signing_domain: universal-agents/message-frame/v1
 renew_key_proof_domain: universal-agents/host-renew-key-proof/v1
 state_signing_domain: universal-agents/state-record/v1
@@ -356,6 +356,12 @@ kinds:
     body_rules:
       - {unique: /body/referenced_conversations, by: conversation_id}
       - {forbids: /body/worker_handoff_packet, when: [{at: /body/work/origin, is: person_request}]}
+      - {unique: /body/completion_checks, by: id}
+      - {forbids: /body/completion_checks, when: [{at: /body/work/origin, is: person_request}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/work/origin, is: schedule_run}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/work/origin, is: system_work}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/work/origin, is: other_team}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/work/origin, is: outside_agent}]}
     senders: [gateway, lead_host, worker_host, scheduler, edge_adapter, team_services]
     senders_by_address:
       work.pool.{pool}: [gateway, lead_host, worker_host, scheduler, team_services]
@@ -385,6 +391,12 @@ kinds:
     body: bodies/task.result.schema.json
     body_rules:
       - {unique: /body/coordination, by: event}
+      - {unique: /body/completion_checks, by: id}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: failed}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: cancelled}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: paused}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: yielded}]}
+      - {forbids: /body/completion_checks, when: [{at: /body/outcome/state, is: rejected}]}
     senders: [worker_host, lead_host, edge_adapter, team_services]
     senders_by_address:
       work.edge.{edge}: [worker_host, lead_host, team_services]

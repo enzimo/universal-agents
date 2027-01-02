@@ -1,0 +1,14 @@
+{
+  "description": "Every completion check outcome in a task.result must have a unique id.",
+  "refusal": "invalid_body",
+  "at": "/body/completion_checks",
+  "base": "task.result/partial-with-completion-checks.json",
+  "changes": [
+    {
+      "set": "/body/completion_checks/1/id",
+      "to": "report_written"
+    }
+  ],
+  "context": {},
+  "frame_text": "{\"protocol\": \"1.9\", \"kind\": \"task.result\", \"message_id\": \"01928f3a-7b2c-7191-8000-000000000191\", \"idempotency_key\": \"task.result:kGZpVRIGthm-aw0J9oENE_NKbBfKVMUdQowmnjwrE0o\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"runtime\": \"worker-host-1\", \"agent\": \"researcher-2\", \"session\": \"s-researcher-2-1\", \"membership_epoch\": 3, \"revocation_epoch\": 1, \"key_id\": \"test-worker-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"target\": \"agent\", \"id\": \"lead\"}, \"subject\": \"ua.v1.team_example.worker-host-1.work.agent.lead\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-23T04:30:00.000Z\", \"algorithm\": \"ed25519\", \"body\": {\"task_id\": \"task_sub_checks_1\", \"sequence\": 4, \"summary\": \"Wrote the summary report; metrics JSON is missing required keys.\", \"completion_checks\": [{\"id\": \"report_written\", \"kind\": \"file_nonempty\", \"outcome\": \"passed\"}, {\"id\": \"report_written\", \"kind\": \"json_file\", \"outcome\": \"failed\", \"reason\": \"Missing required top-level key: categories.\"}, {\"id\": \"extra_notes\", \"kind\": \"file_nonempty\", \"outcome\": \"not_checked\", \"reason\": \"Worker does not have access to check this file.\"}], \"outcome\": {\"state\": \"partial\", \"custody_token\": 3, \"answer\": {\"form\": \"text\", \"text\": \"The summary report is written; metrics JSON still needs the categories key.\"}, \"missing\": \"Completion checks failed: metrics_json (Missing required top-level key: categories.).\"}}, \"body_digest\": \"nEzQviE_1lqVEAD3ubdqU0Xze0r_-T6sLdAsf8zIEh4\", \"signature\": \"31BdYQghGaQPbyK8E6L9tE3VwgrqIZQwS_hhMSva7ziSc5YvrrTivyLerolpdap_Sv9Wo49ywv3gkLRuoxkOAA\"}"
+}

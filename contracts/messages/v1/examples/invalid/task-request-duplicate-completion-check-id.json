@@ -1,0 +1,14 @@
+{
+  "description": "Every completion check in a task.request must have a unique id.",
+  "refusal": "invalid_body",
+  "at": "/body/completion_checks",
+  "base": "task.request/delegation-with-completion-checks.json",
+  "changes": [
+    {
+      "set": "/body/completion_checks/1/id",
+      "to": "report_written"
+    }
+  ],
+  "context": {},
+  "frame_text": "{\"protocol\": \"1.9\", \"kind\": \"task.request\", \"message_id\": \"01928f3a-7b2c-7190-8000-000000000190\", \"idempotency_key\": \"task.request:qThWTdwDzsxJ4EFEdK_doOscTiAiWZS40UVHAKUtysg\", \"issuer\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"runtime\": \"lead-host-1\", \"agent\": \"lead\", \"session\": \"s-lead-1\", \"membership_epoch\": 3, \"revocation_epoch\": 1, \"key_id\": \"test-lead-key-1\"}, \"audience\": {\"installation\": \"install_example\", \"team\": \"team_example\", \"target\": \"agent\", \"id\": \"researcher-2\"}, \"subject\": \"ua.v1.team_example.lead-host-1.work.agent.researcher-2\", \"issued_at\": \"2026-10-22T04:30:00.000Z\", \"expires_at\": \"2026-10-23T04:30:00.000Z\", \"algorithm\": \"ed25519\", \"body\": {\"task_id\": \"task_sub_checks_1\", \"target\": {\"kind\": \"agent\", \"id\": \"researcher-2\"}, \"work\": {\"origin\": \"delegation\", \"reply_to\": {\"target\": \"agent\", \"id\": \"lead\"}, \"root_task_id\": \"task_root_1\", \"parent_task_id\": \"task_root_1\", \"conversation_id\": \"conv_1\", \"topology\": \"hub_and_spoke\"}, \"instructions\": \"Write the summary report and metrics JSON.\", \"completion_checks\": [{\"id\": \"report_written\", \"kind\": \"file_nonempty\", \"path\": \"reports/summary.md\"}, {\"id\": \"report_written\", \"kind\": \"json_file\", \"path\": \"reports/metrics.json\", \"required_keys\": [\"total\", \"categories\"]}, {\"id\": \"extra_notes\", \"kind\": \"file_nonempty\", \"path\": \"reports/notes.md\"}]}, \"body_digest\": \"DpZEfSO4LZRXlWumRWpEkW6ohAINBgNyUHlpYSRUX64\", \"signature\": \"QSg_EShYNIeb4mpmTi7Eo3Gu4ki4BYH6-SwmXWPpXuc94KE2FxPVATwQjOLlrKQwGHFU3R47AklcTr2h4QFlCQ\"}"
+}

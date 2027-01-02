@@ -1768,6 +1768,26 @@ earlier if one fails in a way it must decide about.
 Administrators get an Inbox notice when Team Architect changes how many
 specialists may run, and when a capacity or provider problem keeps coming back.
 
+### File checks on delegated work
+
+When Team Architect delegates a task that must deliver a specific file, it can
+attach up to eight completion checks (`file_nonempty` to confirm the file
+exists and is not empty, or `json_file` to confirm valid JSON and optional
+top-level keys).
+
+Universal Agents' own code—never a model—runs these checks on the worker side
+only when the worker reports the task as finished, reading only files the
+worker already has permission to access for that task. Team Architect then
+sees each check as passed, failed, or not checked with a reason:
+
+- **Passed** proves only that the file exists and is non-empty or valid JSON,
+  not that the contents are right.
+- **Failed** turns the worker's result partial and names the failed checks so
+  Team Architect can review or follow up.
+- **Not checked** means code could not verify the file (for example, the
+  worker lacked file access, used an older version, or the task failed before
+  finishing).
+
 ## Channels and Proactive Messages
 
 The gateway can receive messages from CLI, Telegram, WhatsApp, Discord, Signal,
