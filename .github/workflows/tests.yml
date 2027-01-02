@@ -30,6 +30,15 @@ defaults:
     shell: rtk proxy bash --noprofile --norc -e -o pipefail {0}
 
 jobs:
+  nightly:
+    # Only a release candidate leaves out checks that passed on its commit at night.
+    # Skipped or failed, this has no output and every check below runs.
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/nightly-pass.yml
+    permissions:
+      actions: read
+      contents: read
+
   docs-image-build:
     # A cold build takes 26 minutes and only a release needs it, so a manual run
     # leaves it out unless asked.
@@ -62,7 +71,8 @@ jobs:
           docker run --rm --label "com.universalagents.ci.job=$UA_CI_ID" "ua-ci-rust:$UA_CI_ID" /src/target/release/ua-telemetry --version
 
   runtime-install:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
     timeout-minutes: 30
     steps:
@@ -90,7 +100,8 @@ jobs:
         run: .ci-runtime/bin/python scripts/verify_runtime_install.py
 
   fast:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
@@ -98,8 +109,9 @@ jobs:
       fail-fast: false
       matrix:
         # The upgrade tests repeat the fast ones on the previous minor version's
-        # databases, so a manual run leaves them out unless asked.
-        profile: ${{ fromJSON((github.event_name == 'push' || inputs.release_checks) && '["fast", "upgrade"]' || '["fast"]') }}
+        # databases, so a manual run leaves them out unless asked. The nightly checks
+        # never run them, so a release candidate always does.
+        profile: ${{ fromJSON(needs.nightly.outputs.passed == 'true' && '["upgrade"]' || (github.event_name == 'push' || inputs.release_checks) && '["fast", "upgrade"]' || '["fast"]') }}
     # Each profile gets its own budget: one suite plus setup and cleanup
     # took 63 minutes on the shared runner. Never run both within that budget.
     # Checks that do not depend on the database run once, in the fast profile.
@@ -178,7 +190,8 @@ jobs:
         run: echo "::warning::The skill-installation evidence archive could not be uploaded. See the upload step for the cause. Canary and test failures still fail this job."
 
   photon-sidecar:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
     timeout-minutes: 30
     steps:
@@ -201,7 +214,8 @@ jobs:
         run: npm test
 
   knowledge-ui:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
     timeout-minutes: 30
     steps:
@@ -227,7 +241,8 @@ jobs:
           test -z "$(git status --porcelain -- assistant_gateway/onboarding_web/assets/knowledge_app knowledge_ui/bundle-manifest.json)"
 
   nats-live:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
@@ -296,7 +311,8 @@ jobs:
           -o tmp_path_retention_policy=failed
 
   postgres-live:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
