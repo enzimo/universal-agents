@@ -69,6 +69,8 @@ ALLOWED_TURN_SIGNAL_BOOL_KEYS: frozenset[str] = frozenset(
 _HIGH_CONFIDENCE_SECRET_RE = re.compile(
     r"(?i)"
     r"\b(?:ghp|github_pat|glpat|xox[baprs]|stb|acu|aca)_[A-Za-z0-9_=-]{12,}\b"
+    r"|\bxox[baprs]-[A-Za-z0-9-]{12,}\b"
+    r"|\bsk_(?:live|test)_[A-Za-z0-9]{12,}\b"
     r"|\b[A-Za-z0-9_-]{32,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"
     r"|\bAIza[A-Za-z0-9_-]{30,}"
     r"|\bAKIA[0-9A-Z]{16}\b"
@@ -81,9 +83,9 @@ _HIGH_CONFIDENCE_SECRET_RE = re.compile(
 )
 # Provider API keys starting with sk- or xai-: require either a known key sub-prefix
 # (sk-ant-, sk-proj-, sk-or-, sk-live-, sk-test-) or credential-like characters
-# (digits or mixed case) so hyphenated English terms like "sk-learn-pipeline-tuning" pass.
+# (digits) so hyphenated English terms like "sk-learn-pipeline-tuning" pass.
 _SK_OR_XAI_SECRET_RE = re.compile(
-    r"\b(?:sk-(?:ant|proj|or|live|test)-[A-Za-z0-9_-]{10,}|(?:sk|xai)-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{16,})"
+    r"(?i)\b(?:sk-(?:ant|proj|or|live|test)-[A-Za-z0-9_-]{10,}|(?:sk|xai)-(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{16,})"
 )
 _DIGITS_ONLY_RE = re.compile(r"^[1-9][0-9]{0,11}$")
 _PATH_VALUE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
@@ -107,13 +109,30 @@ def contains_secret_pattern(raw_value: str) -> bool:
     return False
 
 
+_TRUTHY_SIGNAL_STRINGS = frozenset({"1", "true", "yes", "on"})
+_FALSY_SIGNAL_STRINGS = frozenset({"", "0", "false", "no", "off"})
+
+
+def _coerce_signal_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _TRUTHY_SIGNAL_STRINGS:
+            return True
+        if lowered in _FALSY_SIGNAL_STRINGS:
+            return False
+        return False
+    return bool(value)
+
+
 def sanitize_turn_signal_flags(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and sanitize turn-level triage signal flags to the closed schema."""
 
     sanitized: dict[str, Any] = {}
     for key in sorted(ALLOWED_TURN_SIGNAL_BOOL_KEYS):
         if key in raw:
-            sanitized[key] = bool(raw[key])
+            sanitized[key] = _coerce_signal_bool(raw[key])
     if "matched_active_topic_id" in raw:
         raw_topic = raw.get("matched_active_topic_id")
         if raw_topic is None or str(raw_topic).strip() == "":

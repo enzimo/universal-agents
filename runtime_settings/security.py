@@ -10,7 +10,7 @@ from pydantic import ValidationInfo, BaseModel, Field, field_validator, model_va
 from runtime_settings.code_sandbox_contract import CODE_SANDBOX_MODES, CODE_SANDBOX_REQUIRED
 from default_values import SECURITY_LAYER_DEFAULTS
 from runtime_settings.common import _normalized_optional_string
-from runtime_settings.values import parse_bool_env_value
+from runtime_settings.values import _parse_strict_int, parse_bool_env_value
 from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
 
 
@@ -104,11 +104,39 @@ class OpenShellSecuritySettings(BaseModel):
     @classmethod
     def _normalize_workspace_mount(cls, value: Any) -> str:
         rendered = str(value or "/workspace").strip()
-        if not rendered.startswith("/"):
+        if (
+            not rendered.startswith("/")
+            or ".." in Path(rendered).parts
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rendered)
+        ):
             raise ValueError(
-                "security_layer.openshell.workspace_mount must be an absolute sandbox path."
+                "security_layer.openshell.workspace_mount must be an absolute sandbox path without '..'."
             )
         return rendered.rstrip("/") or "/"
+
+    @field_validator("gateway_bind_port", mode="before")
+    @classmethod
+    def _normalize_gateway_bind_port(cls, value: Any) -> int:
+        parsed = _parse_strict_int(value, field_name="security_layer.openshell.gateway_bind_port")
+        if parsed < 1 or parsed > 65_535:
+            raise ValueError(
+                "security_layer.openshell.gateway_bind_port must be between 1 and 65535."
+            )
+        return parsed
+
+    @field_validator(
+        "gateway_ready_timeout_seconds",
+        "provision_timeout_seconds",
+        "readiness_timeout_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_positive_timeouts(cls, value: Any, info: ValidationInfo) -> int:
+        field_name = f"security_layer.openshell.{info.field_name}"
+        parsed = _parse_strict_int(value, field_name=field_name)
+        if parsed < 1:
+            raise ValueError(f"{field_name} must be positive.")
+        return parsed
 
 
 class CredentialStateBackendSettings(BaseModel):
@@ -268,10 +296,12 @@ class CredentialCatalogSettings(BaseModel):
         "openshell_binding_ttl_seconds", "collection_session_ttl_seconds", mode="before"
     )
     @classmethod
-    def _validate_positive_ttl(cls, value: Any) -> int:
+    def _validate_positive_ttl(cls, value: Any, info: ValidationInfo) -> int:
         try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
+            parsed = _parse_strict_int(
+                value, field_name=f"security_layer.credential_catalog.{info.field_name}"
+            )
+        except ValueError as exc:
             raise ValueError("credential catalog TTL values must be integers.") from exc
         if parsed < 1:
             raise ValueError("credential catalog TTL values must be positive.")
@@ -281,8 +311,10 @@ class CredentialCatalogSettings(BaseModel):
     @classmethod
     def _validate_non_negative_secret_cache_ttl(cls, value: Any) -> int:
         try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
+            parsed = _parse_strict_int(
+                value, field_name="security_layer.credential_catalog.secret_cache_ttl_seconds"
+            )
+        except ValueError as exc:
             raise ValueError(
                 "credential catalog secret cache TTL must be an integer."
             ) from exc
@@ -480,8 +512,8 @@ class SealboxSecuritySettings(BaseModel):
     @classmethod
     def _normalize_bind_port(cls, value: Any) -> int:
         try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
+            parsed = _parse_strict_int(value, field_name="security_layer.sealbox.bind_port")
+        except ValueError as exc:
             raise ValueError(
                 "security_layer.sealbox.bind_port must be an integer."
             ) from exc
@@ -526,8 +558,10 @@ class SealboxSecuritySettings(BaseModel):
     @classmethod
     def _normalize_ready_timeout(cls, value: Any) -> int:
         try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
+            parsed = _parse_strict_int(
+                value, field_name="security_layer.sealbox.ready_timeout_seconds"
+            )
+        except ValueError as exc:
             raise ValueError(
                 "security_layer.sealbox.ready_timeout_seconds must be an integer."
             ) from exc
@@ -702,8 +736,8 @@ class SecurityLayerSettings(BaseModel):
         if value in (None, ""):
             return None
         try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
+            parsed = _parse_strict_int(value, field_name="security_layer.broker_public_port")
+        except ValueError as exc:
             raise ValueError(
                 "security_layer.broker_public_port must be an integer."
             ) from exc
@@ -724,8 +758,8 @@ class SecurityLayerSettings(BaseModel):
         if value in (None, ""):
             return None
         try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
+            parsed = _parse_strict_int(value, field_name="security_layer.broker_bind_port")
+        except ValueError as exc:
             raise ValueError(
                 "security_layer.broker_bind_port must be an integer."
             ) from exc
@@ -733,6 +767,14 @@ class SecurityLayerSettings(BaseModel):
             raise ValueError(
                 "security_layer.broker_bind_port must be between 1 and 65535."
             )
+        return parsed
+
+    @field_validator("tool_setup_recheck_days", mode="before")
+    @classmethod
+    def _normalize_tool_setup_recheck_days(cls, value: Any) -> int:
+        parsed = _parse_strict_int(value, field_name="security_layer.tool_setup_recheck_days")
+        if parsed < 0:
+            raise ValueError("security_layer.tool_setup_recheck_days must be non-negative.")
         return parsed
 
     @field_validator("broker_credentials_dir", mode="before")
@@ -752,9 +794,23 @@ class SecurityLayerSettings(BaseModel):
         if normalized is None:
             return None
         parsed = urlparse(normalized)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ValueError(
                 "security_layer.bitwarden_server_url must be an absolute http(s) URL."
+            )
+        if parsed.username or parsed.password or "@" in parsed.netloc:
+            raise ValueError(
+                "security_layer.bitwarden_server_url must not contain embedded credentials."
+            )
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(
+                "security_layer.bitwarden_server_url has an invalid port."
+            ) from exc
+        if port is not None and (port < 1 or port > 65_535):
+            raise ValueError(
+                "security_layer.bitwarden_server_url port must be between 1 and 65535."
             )
         return normalized.rstrip("/")
 
@@ -778,4 +834,4 @@ def resolve_broker_credentials_dir(
 def security_layer_mode() -> str:
     """Active security-layer mode from environment, defaulting to broker."""
 
-    return os.getenv("SECURITY_LAYER_MODE", SECURITY_LAYER_MODE_BROKER).strip().lower()
+    return normalize_security_layer_mode(os.getenv("SECURITY_LAYER_MODE"))

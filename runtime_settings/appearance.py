@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any, Literal, cast
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from default_values import UI_DEFAULTS
+from runtime_settings.values import _parse_strict_int
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +94,8 @@ def retired_dark_keys(value: Any) -> list[str]:
 
 def _normalize_ranged_int(value: Any, *, field_name: str, bounds: tuple[int, int]) -> int:
     try:
-        parsed = int(value)
-    except (TypeError, ValueError) as exc:
+        parsed = _parse_strict_int(value, field_name=field_name)
+    except ValueError as exc:
         raise ValueError(f"{field_name} must be a whole number.") from exc
     low, high = bounds
     if parsed < low or parsed > high:
@@ -310,8 +311,10 @@ class OnboardingAppearanceSettings(BaseModel):
     @classmethod
     def _normalize_percent(cls, value: Any, info: Any) -> int:
         try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
+            parsed = _parse_strict_int(
+                value, field_name=f"ui.onboarding.appearance.{info.field_name}"
+            )
+        except ValueError as exc:
             raise ValueError(
                 f"ui.onboarding.appearance.{info.field_name} must be an integer percentage."
             ) from exc
@@ -324,7 +327,7 @@ class OnboardingAppearanceSettings(BaseModel):
     @field_validator("polygon_seed", mode="before")
     @classmethod
     def _normalize_polygon_seed(cls, value: Any) -> int:
-        parsed = int(value)
+        parsed = _parse_strict_int(value, field_name="ui.onboarding.appearance.polygon_seed")
         if parsed < 1 or parsed > 4_294_967_295:
             raise ValueError(
                 "ui.onboarding.appearance.polygon_seed must be between 1 and 4294967295."

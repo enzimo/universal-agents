@@ -102,7 +102,11 @@ def uses_local_nats_endpoint(config: GatewayInstanceConfig, env: Mapping[str, st
         endpoints = configured_servers or ([configured_url] if configured_url else [])
     for endpoint in endpoints:
         candidate = str(endpoint or "").strip()
-        parsed = urlsplit(candidate if "://" in candidate else f"nats://{candidate}")
+        try:
+            parsed = urlsplit(candidate if "://" in candidate else f"nats://{candidate}")
+            _ = parsed.port
+        except ValueError:
+            raise ValueError("NATS endpoint is missing a readable host.") from None
         if not (parsed.hostname or "").strip():
             raise ValueError("NATS endpoint is missing a readable host.")
     return bool(endpoints) and all(is_local_nats_endpoint(endpoint) for endpoint in endpoints)

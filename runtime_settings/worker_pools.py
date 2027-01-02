@@ -25,9 +25,10 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from default_values import AGENT_DEFAULTS
+from runtime_settings.values import _normalize_finite_float, _parse_strict_int
 
 _DEFAULTS = AGENT_DEFAULTS.worker_pools.value
 # Default failure-history lookback window (matching the hourly launch-rate
@@ -59,6 +60,20 @@ class ProviderLimitSettings(BaseModel):
         default=_DEFAULTS["provider_limit"]["review_window_minutes"], gt=0, le=1440
     )
 
+    @field_validator("cooldown_seconds", "max_cooldown_seconds", "review_window_minutes", mode="before")
+    @classmethod
+    def _validate_floats(cls, value: Any, info: Any) -> float:
+        return _normalize_finite_float(
+            value, field_name=f"agent.worker_pools.provider_limit.{info.field_name}"
+        )
+
+    @field_validator("max_retries", "review_events", mode="before")
+    @classmethod
+    def _validate_ints(cls, value: Any, info: Any) -> int:
+        return _parse_strict_int(
+            value, field_name=f"agent.worker_pools.provider_limit.{info.field_name}"
+        )
+
     @model_validator(mode="after")
     def _cooldowns(self) -> "ProviderLimitSettings":
         if self.max_cooldown_seconds < self.cooldown_seconds:
@@ -75,6 +90,18 @@ class ProgressNoticeSettings(BaseModel):
     interval_minutes: float = Field(
         default=_DEFAULTS["progress_notices"]["interval_minutes"], gt=0, le=1440
     )
+
+    @field_validator("min_tasks", mode="before")
+    @classmethod
+    def _validate_min_tasks(cls, value: Any) -> int:
+        return _parse_strict_int(value, field_name="agent.worker_pools.progress_notices.min_tasks")
+
+    @field_validator("interval_minutes", mode="before")
+    @classmethod
+    def _validate_interval_minutes(cls, value: Any) -> float:
+        return _normalize_finite_float(
+            value, field_name="agent.worker_pools.progress_notices.interval_minutes"
+        )
 
 
 class WorkerPoolsConfig(BaseModel):
@@ -124,6 +151,33 @@ class WorkerPoolsConfig(BaseModel):
     )
     provider_limit: ProviderLimitSettings = Field(default_factory=ProviderLimitSettings)
     progress_notices: ProgressNoticeSettings = Field(default_factory=ProgressNoticeSettings)
+
+    @field_validator(
+        "default_max_workers_per_type",
+        "max_workers_per_type_ceiling",
+        "max_total_workers_per_team",
+        "max_launches_per_type_per_hour",
+        "max_starts_per_pass",
+        "recurring_incident_count",
+        "max_retries_after_worker_loss",
+        mode="before",
+    )
+    @classmethod
+    def _validate_pool_ints(cls, value: Any, info: Any) -> int:
+        return _parse_strict_int(value, field_name=f"agent.worker_pools.{info.field_name}")
+
+    @field_validator(
+        "scale_up_wait_seconds",
+        "start_failure_backoff_seconds",
+        "start_failure_max_backoff_seconds",
+        "capacity_warning_ratio",
+        "review_repeat_after_minutes",
+        "recurring_incident_window_hours",
+        mode="before",
+    )
+    @classmethod
+    def _validate_pool_floats(cls, value: Any, info: Any) -> float:
+        return _normalize_finite_float(value, field_name=f"agent.worker_pools.{info.field_name}")
 
     @model_validator(mode="after")
     def _limits_nest(self) -> "WorkerPoolsConfig":
@@ -199,14 +253,14 @@ def move_worker_capacity_settings(document: dict[str, Any]) -> list[str]:
                 f"agent.schedule_workers.{key} removed (agent.worker_pools sets one pool size per type)"
             )
     team_limit = pools.get("max_total_workers_per_team")
-    if isinstance(team_limit, int):
+    if isinstance(team_limit, int) and not isinstance(team_limit, bool):
         # A team limit below the new per-type ceiling would fail validation.
         ceiling = pools.get("max_workers_per_type_ceiling", _DEFAULTS["max_workers_per_type_ceiling"])
-        if isinstance(ceiling, int) and ceiling > team_limit:
+        if isinstance(ceiling, int) and not isinstance(ceiling, bool) and ceiling > team_limit:
             pools["max_workers_per_type_ceiling"] = team_limit
             notes.append(f"agent.worker_pools.max_workers_per_type_ceiling set to {team_limit} (the team limit)")
         default = pools.get("default_max_workers_per_type", _DEFAULTS["default_max_workers_per_type"])
-        if isinstance(default, int) and default > team_limit:
+        if isinstance(default, int) and not isinstance(default, bool) and default > team_limit:
             pools["default_max_workers_per_type"] = team_limit
     if schedule_workers or "schedule_workers" in agent:
         agent["schedule_workers"] = schedule_workers

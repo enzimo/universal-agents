@@ -204,10 +204,15 @@ def _resolve_operator_target_task_id(rows, requested_task_id: str | None) -> str
             raise RuntimeError(f"Failed to parse runtime snapshot: {exc}") from exc
         if not isinstance(snapshot, dict):
             raise RuntimeError("Persisted runtime snapshot must be a JSON object.")
+        raw_tasks = snapshot.get("tasks")
+        if raw_tasks is None:
+            raw_tasks = []
+        if not isinstance(raw_tasks, list):
+            raise RuntimeError("Persisted runtime snapshot 'tasks' field must be a JSON array.")
         tasks_by_id = {
             item.get("task_id"): item
-            for item in snapshot.get("tasks", [])
-            if item.get("task_id")
+            for item in raw_tasks
+            if isinstance(item, dict) and item.get("task_id")
         }
         current_task_id = snapshot.get("current_in_progress_task_id")
         if current_task_id and current_task_id in tasks_by_id and current_task_id not in current_task_ids:
@@ -570,6 +575,8 @@ def _fail_latest_deferred_task(
     row = rows[0]
     try:
         restored = json.loads(row.messages_json)
+        if not isinstance(restored, list):
+            raise TypeError("deferred message snapshot must be a JSON array")
         envelopes = [MessageEnvelope.model_validate(item) for item in restored]
     except Exception as exc:
         raise RuntimeError(f"Failed to parse deferred message snapshot for owner_agent_id={owner_agent_id}: {exc}") from exc
@@ -687,9 +694,16 @@ def _fail_persisted_runtime_task(
     for row in rows:
         try:
             snapshot = json.loads(row.runtime_state_json)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, TypeError) as exc:
             raise RuntimeError(f"Failed to parse runtime snapshot for owner_agent_id={owner_agent_id}: {exc}") from exc
-        if any(item.get("task_id") == resolved_task_id for item in snapshot.get("tasks", [])):
+        if not isinstance(snapshot, dict):
+            raise RuntimeError("Persisted runtime snapshot must be a JSON object.")
+        raw_tasks = snapshot.get("tasks")
+        if raw_tasks is None:
+            raw_tasks = []
+        if not isinstance(raw_tasks, list):
+            raise RuntimeError("Persisted runtime snapshot 'tasks' field must be a JSON array.")
+        if any(isinstance(item, dict) and item.get("task_id") == resolved_task_id for item in raw_tasks):
             task_found = True
             break
 

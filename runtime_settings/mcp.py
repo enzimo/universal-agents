@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Final
 from pydantic import BaseModel, Field, field_validator, model_validator
+from runtime_settings.values import _parse_strict_int
 from ua_kernel.mcp_contracts import normalize_mcp_private_hosts
 
 RETIRED_LEGACY_SSE_SETTING: Final = ("mcp", "legacy_sse")
@@ -76,6 +77,19 @@ class MCPHostingSettings(BaseModel):
     port_range_start: int = Field(default=18700, ge=1024, le=65535)
     port_range_end: int = Field(default=18799, ge=1024, le=65535)
 
+    @field_validator("bind_host", mode="before")
+    @classmethod
+    def _normalize_bind_host(cls, value: Any) -> str:
+        normalized = str(value or "").strip()
+        if not normalized:
+            raise ValueError("mcp.hosting.bind_host must not be empty.")
+        return normalized
+
+    @field_validator("port_range_start", "port_range_end", mode="before")
+    @classmethod
+    def _validate_ports(cls, value: Any, info: Any) -> int:
+        return _parse_strict_int(value, field_name=f"mcp.hosting.{info.field_name}")
+
     @model_validator(mode="after")
     def _validate_port_range(self) -> "MCPHostingSettings":
         if self.port_range_end < self.port_range_start:
@@ -101,6 +115,11 @@ class MCPSettings(BaseModel):
         default_factory=MCPNetworkPolicySettings
     )
     hosting: MCPHostingSettings = Field(default_factory=MCPHostingSettings)
+
+    @field_validator("load_retry_window_minutes", mode="before")
+    @classmethod
+    def _validate_retry_window(cls, value: Any) -> int:
+        return _parse_strict_int(value, field_name="mcp.load_retry_window_minutes")
 
     @field_validator("protocol_adapter", mode="before")
     @classmethod

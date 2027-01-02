@@ -5,7 +5,7 @@ import ipaddress
 from typing import Any
 from pydantic import BaseModel, Field, field_validator, model_validator
 from default_values import EXECUTION_CONTROL_DEFAULTS
-from runtime_settings.values import _normalize_positive_float
+from runtime_settings.values import _normalize_positive_float, _parse_strict_int
 from custom_messages.contracts.execution_v1 import (
     ExecutionProfileV1,
     validate_ssh_host_syntax,
@@ -41,9 +41,10 @@ class ExecutionControlRunnerSettings(BaseModel):
     @field_validator("max_concurrent_jobs", "lease_ttl_seconds", mode="before")
     @classmethod
     def _normalize_positive_int(cls, value: Any, info: Any) -> int:
-        parsed = int(value)
+        field_name = f"execution_control.runner.{info.field_name}"
+        parsed = _parse_strict_int(value, field_name=field_name)
         if parsed <= 0:
-            raise ValueError(f"execution_control.runner.{info.field_name} must be > 0.")
+            raise ValueError(f"{field_name} must be > 0.")
         return parsed
 
 
@@ -55,7 +56,9 @@ class ExecutionArtifactStoreSettings(BaseModel):
     @field_validator("maximum_artifact_bytes", mode="before")
     @classmethod
     def _normalize_positive_int(cls, value: Any) -> int:
-        parsed = int(value)
+        parsed = _parse_strict_int(
+            value, field_name="execution_control.artifact_store.maximum_artifact_bytes"
+        )
         if parsed <= 0:
             raise ValueError(
                 "execution_control.artifact_store.maximum_artifact_bytes must be > 0."
@@ -110,25 +113,13 @@ class ExecutionSSHSettings(BaseModel):
     )
     @classmethod
     def _normalize_positive_int(cls, value: Any, info: Any) -> int:
-        if value is None or isinstance(value, (bool, float)):
-            raise ValueError(
-                f"execution_control.ssh.{info.field_name} must be a positive integer."
-            )
-        if isinstance(value, int):
-            parsed = value
-        elif isinstance(value, str):
-            stripped = value.strip()
-            if not stripped or not stripped.lstrip("+-").isdigit():
-                raise ValueError(
-                    f"execution_control.ssh.{info.field_name} must be a positive integer."
-                )
-            parsed = int(stripped)
-        else:
-            raise ValueError(
-                f"execution_control.ssh.{info.field_name} must be a positive integer."
-            )
+        field_name = f"execution_control.ssh.{info.field_name}"
+        try:
+            parsed = _parse_strict_int(value, field_name=field_name)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be a positive integer.") from exc
         if parsed <= 0:
-            raise ValueError(f"execution_control.ssh.{info.field_name} must be > 0.")
+            raise ValueError(f"{field_name} must be > 0.")
         return parsed
 
     @field_validator("allowed_cidrs", "denied_cidrs", mode="before")
@@ -216,6 +207,26 @@ class ExecutionSSHTargetSettings(BaseModel):
     )
     identity_file: str = Field(min_length=1, max_length=2048)
     known_hosts_file: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("port", mode="before")
+    @classmethod
+    def _validate_port(cls, value: Any) -> int:
+        return _parse_strict_int(value, field_name="execution_control.ssh.targets.port")
+
+    @field_validator(
+        "host_key_algorithm",
+        "credential_binding_id",
+        "identity_file",
+        "known_hosts_file",
+        mode="after",
+    )
+    @classmethod
+    def _validate_non_blank_no_control_chars(cls, value: str, info: Any) -> str:
+        if not value.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError(
+                f"execution_control.ssh.targets.{info.field_name} must be non-empty without control characters."
+            )
+        return value
 
     @field_validator("host", mode="after")
     @classmethod

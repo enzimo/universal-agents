@@ -30,7 +30,16 @@ def format_user_timestamp(
         return "Unavailable"
 
     display_timezone = resolve_user_timezone(timezone_name)
-    local_value = parsed.astimezone(display_timezone)
+    try:
+        local_value = parsed.astimezone(display_timezone)
+    except OverflowError:
+        LOGGER.warning(
+            "Could not convert timestamp into user timezone (out of range). "
+            "event=user_timestamp_conversion_overflow value=%r timezone=%r",
+            value,
+            display_timezone.key,
+        )
+        return "Unavailable"
     timezone_label = local_value.tzname() or display_timezone.key
     hour = local_value.hour % 12 or 12
     meridiem = "AM" if local_value.hour < 12 else "PM"
@@ -58,16 +67,25 @@ def format_user_date(
         return "Unavailable"
 
     resolved_timezone = display_timezone if display_timezone is not None else resolve_user_timezone(timezone_name)
-    local_value = parsed.astimezone(resolved_timezone)
+    try:
+        local_value = parsed.astimezone(resolved_timezone)
+    except OverflowError:
+        LOGGER.warning(
+            "Could not convert timestamp into user timezone (out of range). "
+            "event=user_timestamp_conversion_overflow value=%r timezone=%r",
+            value,
+            resolved_timezone.key,
+        )
+        return "Unavailable"
     return f"{local_value.strftime('%b')} {local_value.day}, {local_value.year}"
 
 
 def _parse_timestamp(value: datetime | str) -> datetime | None:
     if isinstance(value, datetime):
         parsed = value
-    else:
+    elif isinstance(value, str):
         rendered = value.strip()
-        if rendered.endswith("Z"):
+        if rendered.endswith(("Z", "z")):
             rendered = f"{rendered[:-1]}+00:00"
         try:
             parsed = datetime.fromisoformat(rendered)
@@ -78,7 +96,14 @@ def _parse_timestamp(value: datetime | str) -> datetime | None:
                 value,
             )
             return None
-    if parsed.tzinfo is None:
+    else:
+        LOGGER.warning(
+            "Could not render unsupported user-facing timestamp type. "
+            "event=user_timestamp_parse_failed value=%r",
+            value,
+        )
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
         LOGGER.warning(
             "Assuming UTC for a timezone-naive stored timestamp. "
             "event=user_timestamp_timezone_missing value=%r",
