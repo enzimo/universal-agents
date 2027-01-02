@@ -42,8 +42,12 @@ Both profiles share their test files between four pytest processes
 the host's 12 threads and had outgrown the 75 minutes. Whole files stay in one
 process, so module fixtures and tests that depend on their file's order behave
 as before. Memory sets the number of processes: each needs about 1.5 GB. The
-live NATS and PostgreSQL profiles still use one process, because their tests
-share one server.
+live NATS and PostgreSQL profiles run with three pytest processes (`--dist
+loadfile`): every live NATS test isolates streams via `OwnedStreams` or its own
+server, and each PostgreSQL worker receives its own database
+(`tests/postgres_worker_isolation.py`) against a throwaway in-memory server with
+crash-durability flushes disabled (`fsync=off`, `synchronous_commit=off`,
+`full_page_writes=off`, `autovacuum=off`, `max_connections=300`).
 
 The tests' temporary files are in memory (`.github/runner/with_memory_tmp.sh`, at
 most 2 GB), because the runners' disk is a hard drive. Measured on 2026-12-30 with
