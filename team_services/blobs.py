@@ -29,6 +29,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional
 
 from access_control.people_directory import PeopleDirectory, PersonNow
@@ -59,7 +60,9 @@ from custom_transport.protocol1.blobs import (
     validate_sha256,
     validate_team_id,
 )
+from custom_transport.protocol1.work_blobs import sha256_hex_from_b64url
 from default_values import AGENT_DEFAULTS
+from old_file_cleanup import remove_converted_document_cache, sweep_converted_documents
 from storage.blob_index_repository import (
     AllowedRequestHolderRole,
     BlobIndexRepository,
@@ -141,6 +144,7 @@ class BlobService:
         logger: Optional[logging.Logger] = None,
         orphan_grace_seconds: Optional[int] = None,
         clock_skew_seconds: Optional[int] = None,
+        converted_documents_dir: Optional[Path] = None,
     ) -> None:
         if retention_days < 1:
             raise ValueError(f"blob_retention_days must be at least 1, got {retention_days}")
@@ -157,6 +161,7 @@ class BlobService:
         self._clock_skew_seconds = (
             default_clock_skew_seconds() if clock_skew_seconds is None else int(clock_skew_seconds)
         )
+        self._converted_documents_dir = converted_documents_dir
         self._lock = asyncio.Lock()
 
     @property
@@ -277,6 +282,32 @@ class BlobService:
             expected_size=int(ref["size"]),
             max_bytes=max_bytes,
         )
+
+    async def exists(self, ref: Mapping[str, Any]) -> bool:
+        """Lightweight metadata check that ``ref`` is still live and matches its declared size."""
+
+        meta = await stat_blob(self._js, self._team_id, str(ref["sha256"]))
+        return meta is not None and not meta.deleted and meta.size == int(ref["size"])
+
+    def _evict_converted_cache_sync(self, sha256_b64: str) -> None:
+        if self._converted_documents_dir is None:
+            return
+        try:
+            hex_digest = sha256_hex_from_b64url(sha256_b64)
+            remove_converted_document_cache(self._converted_documents_dir, hex_digest)
+        except Exception as exc:
+            self._logger.warning(
+                "Could not evict converted-document cache for deleted blob. "
+                "event=blob_converted_cache_evict_failed team=%s sha256=%s error=%s",
+                self._team_id,
+                sha256_b64,
+                exc,
+            )
+
+    async def _evict_converted_cache(self, sha256_b64: str) -> None:
+        if self._converted_documents_dir is None:
+            return
+        await asyncio.to_thread(self._evict_converted_cache_sync, sha256_b64)
 
     async def attachment_owned_by(self, ref: Mapping[str, Any], *, person_ref: str) -> bool:
         """Whether ``ref`` names a stored blob of its size that ``person_ref`` registered.
@@ -624,6 +655,8 @@ class BlobService:
         if sweep.purged_chunk_subjects:
             pending_completed += await self.retry_pending_deletes()
         unindexed_deleted = await self._cleanup_unindexed_metadata(sweep.metadata_entries, now=now)
+        await self._sweep_deleted_converted_caches(sweep.metadata_entries)
+        await self._sweep_expired_converted_documents(now=now)
 
         return BlobMaintenanceReport(
             pending_deletes_completed=pending_completed,
@@ -633,6 +666,46 @@ class BlobService:
             orphan_chunks_purged=len(sweep.purged_chunk_subjects),
             unindexed_blobs_deleted=unindexed_deleted,
         )
+
+    async def _sweep_deleted_converted_caches(
+        self, entries: tuple[BlobMetadataEntry, ...]
+    ) -> None:
+        """Evict any lingering converted-document cache for blobs whose metadata is tombstoned."""
+
+        if self._converted_documents_dir is None:
+            return
+        deleted_shas = sorted(
+            {
+                entry.sha256
+                for entry in entries
+                if entry.team == self._team_id
+                and entry.sha256 is not None
+                and entry.metadata is not None
+                and entry.metadata.deleted
+            }
+        )
+        for sha256 in deleted_shas:
+            await self._evict_converted_cache(sha256)
+
+    def _sweep_expired_converted_documents_sync(self, moment: float) -> None:
+        if self._converted_documents_dir is None:
+            return
+        try:
+            sweep_converted_documents(self._converted_documents_dir, now=moment)
+        except Exception as exc:
+            self._logger.warning(
+                "Could not sweep expired converted-document caches or abandoned staging folders. "
+                "event=blob_converted_cache_sweep_failed team=%s error=%s",
+                self._team_id,
+                exc,
+            )
+
+    async def _sweep_expired_converted_documents(self, *, now: datetime) -> None:
+        """Prune expired converted-document caches and abandoned staging folders independent of the maintenance schedule."""
+
+        if self._converted_documents_dir is None:
+            return
+        await asyncio.to_thread(self._sweep_expired_converted_documents_sync, now.timestamp())
 
     # -- internal locked helpers -------------------------------------------------------------
 
@@ -787,6 +860,7 @@ class BlobService:
     ) -> Optional[RegisterResult]:
         if meta is None:
             await purge_blob_chunks_if_unreferenced(self._js, target_nuid)
+            await self._evict_converted_cache(sha256)
             await asyncio.to_thread(
                 self._repository.complete_pending_delete,
                 self._team_id,
@@ -799,6 +873,7 @@ class BlobService:
             if meta.nuid != target_nuid:
                 await purge_blob_chunks_if_unreferenced(self._js, meta.nuid)
             await purge_blob_metadata_keep_last(self._js, self._team_id, sha256)
+            await self._evict_converted_cache(sha256)
             await asyncio.to_thread(
                 self._repository.complete_pending_delete,
                 self._team_id,
@@ -827,11 +902,13 @@ class BlobService:
         meta: Optional[BlobMetadata],
     ) -> Optional[RegisterResult]:
         if meta is None:
+            await self._evict_converted_cache(sha256)
             await asyncio.to_thread(self._repository.complete_pending_delete, self._team_id, sha256)
             return RegisterResult(outcome="ok", present=False)
         if meta.deleted:
             await purge_blob_chunks_if_unreferenced(self._js, meta.nuid)
             await purge_blob_metadata_keep_last(self._js, self._team_id, sha256)
+            await self._evict_converted_cache(sha256)
             await asyncio.to_thread(self._repository.complete_pending_delete, self._team_id, sha256)
             return RegisterResult(outcome="ok", present=False)
         if (
@@ -872,6 +949,7 @@ class BlobService:
             return await self._finish_known_nuid_delete_locked(sha256, pending.target_nuid, meta)
 
         if meta is None:
+            await self._evict_converted_cache(sha256)
             await asyncio.to_thread(self._repository.complete_pending_delete, self._team_id, sha256)
             return False
 
@@ -891,6 +969,8 @@ class BlobService:
             # Either already absent, or a new upload replaced metadata with a fresh nuid:
             # purge only the old target_nuid's chunks (if unreferenced) and never touch newer live metadata.
             await purge_blob_chunks_if_unreferenced(self._js, target_nuid)
+            if meta is None or meta.deleted:
+                await self._evict_converted_cache(sha256)
             await asyncio.to_thread(
                 self._repository.complete_pending_delete,
                 self._team_id,
@@ -922,6 +1002,8 @@ class BlobService:
                 await purge_blob_chunks_if_unreferenced(self._js, target_nuid)
                 if latest is not None and latest.deleted and latest.nuid == target_nuid:
                     await purge_blob_metadata_keep_last(self._js, self._team_id, sha256)
+                if latest is None or latest.deleted:
+                    await self._evict_converted_cache(sha256)
                 await asyncio.to_thread(
                     self._repository.complete_pending_delete,
                     self._team_id,
@@ -931,6 +1013,7 @@ class BlobService:
                 return True
             raise
 
+        await self._evict_converted_cache(sha256)
         await asyncio.to_thread(
             self._repository.complete_pending_delete,
             self._team_id,
@@ -1009,6 +1092,8 @@ class BlobService:
                 expected_seq=latest.seq,
                 expected_nuid=latest.nuid,
             )
+            if res.deleted:
+                await self._evict_converted_cache(sha256)
             return res.deleted
         except BlobConcurrentWrite:
             return False

@@ -302,9 +302,10 @@ Docker). Every other location is derived from it:
 │   └── objective_execution_profiles/
 ├── dbs/                               task_history.db and other databases
 ├── state/                             runtime records: tool_results/, uploads/,
-│                                      published_sites/ (page records),
-│                                      attachment_copies/, model_failover/,
-│                                      diagnostics/, execution_artifacts/
+│                                      converted_documents/, published_sites/
+│                                      (page records), attachment_copies/,
+│                                      model_failover/, diagnostics/,
+│                                      execution_artifacts/
 ├── auth/                              model sign-in tokens (OpenAI Codex, xAI)
 ├── exports/                           team exports written by /upgrade
 ├── import/                            team exports copied in for onboarding's Import
@@ -401,6 +402,18 @@ ago (90 by default, about three months; at most 3650):
   each aged by when the folder itself last changed (a build changes its
   folder). A run or build folder is never deleted while it may still be in
   use, and never when it is less than two days old.
+- **Converted document caches** in `state/converted_documents/`: Markdown
+  cached when `inspect_user_attachment` converts a PDF or Office/OpenDocument
+  file inside the code sandbox so consecutive parts do not re-run the
+  converter. An uploaded file's cached copy is deleted immediately when the
+  upload itself is deleted; otherwise cached copies expire after at most 7 days
+  (or `tool_policy.output_retention_days` when shorter). Team services also
+  sweeps expired cached copies and any abandoned converter staging folders on
+  startup and periodically (as does the manager on startup), so converted
+  document caches still expire after at most 7 days and crashed conversions'
+  staging folders are cleaned up even when `output_retention_days` is 0, during
+  the 7-day grace period, or when the internal-improvement maintenance schedule
+  is turned off.
 
 ```yaml
 tool_policy:
@@ -452,9 +465,13 @@ Both clean-ups (scratch and saved tool outputs) run only with the
 internal-improvement maintenance schedule. They run even when the
 maintenance agent itself cannot start, but if
 `agent.schedule_maintenance.internal_improvement_review_interval_seconds` is
-0 the schedule is never set up and nothing is ever deleted: the manager says
-so in its log when it starts (`event=retention_cleanup_off`), and the Status
-page warning appears. A paused or turned-off schedule also stops them.
+0 the schedule is never set up and scratch files and saved tool outputs are
+never deleted: the manager says so in its log when it starts
+(`event=retention_cleanup_off`), and the Status page warning appears. A paused
+or turned-off schedule also stops them. Disposable converted document caches
+and abandoned converter staging folders are still swept independently by team
+services on startup and periodically (at the 7-day maximum) and at manager
+startup.
 
 ### Upload retention
 

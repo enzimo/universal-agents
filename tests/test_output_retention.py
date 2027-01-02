@@ -1162,3 +1162,234 @@ def test_conversation_offload_registers_conversation_artifact_kind_and_reports_u
     )
     assert _kind(real, OutputKind.CONVERSATION_ARTIFACTS).soft_deleted_items == 2
     assert _kind(real, OutputKind.TOOL_RESULTS).soft_deleted_items == 0
+
+
+def test_remove_converted_document_cache_removes_digest_without_following_links(tmp_path: Path) -> None:
+    from old_file_cleanup import remove_converted_document_cache
+
+    cache_root = tmp_path / "converted_documents"
+    digest = "a" * 64
+    other_digest = "b" * 64
+
+    # Missing root or missing digest succeeds cleanly.
+    assert remove_converted_document_cache(cache_root, digest) is True
+
+    # Removes the target digest folder and leaves sibling digests untouched.
+    target_file = _file(cache_root / digest / "v1.md", "converted text")
+    sibling_file = _file(cache_root / other_digest / "v1.md", "keep me")
+    assert remove_converted_document_cache(cache_root, digest.upper()) is True
+    assert not target_file.parent.exists()
+    assert sibling_file.read_text(encoding="utf-8") == "keep me"
+
+    # Never follows a symlink planted in place of a digest folder.
+    outside = tmp_path / "outside"
+    outside_file = _file(outside / "secret.txt", "do not delete")
+    os.symlink(outside, cache_root / digest)
+    assert remove_converted_document_cache(cache_root, digest) is False
+    assert outside_file.read_text(encoding="utf-8") == "do not delete"
+
+    # Rejects invalid or traversal digests.
+    for bad in ("", "../outside", "z" * 64, "a" * 63):
+        with pytest.raises(ValueError, match="Invalid SHA-256 hex digest"):
+            remove_converted_document_cache(cache_root, bad)
+
+
+def test_converted_document_cache_retention_uses_fixed_max_age_including_zero_days(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """Converted document caches expire after 7 days even when output_retention_days is 90 or 0."""
+
+    from old_file_cleanup import CONVERTED_DOCUMENTS_MAX_AGE_DAYS
+
+    old_8d = NOW - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 1) * SECONDS_PER_DAY
+    recent_2d = NOW - 2 * SECONDS_PER_DAY
+    mid_4d = NOW - 4 * SECONDS_PER_DAY
+
+    expired_cache = _file(layout.converted_documents_dir / ("a" * 64) / "v1.md", "old markdown", mtime=old_8d)
+    recent_cache = _file(layout.converted_documents_dir / ("b" * 64) / "v1.md", "fresh markdown", mtime=recent_2d)
+    mid_cache = _file(layout.converted_documents_dir / ("c" * 64) / "v1.md", "mid markdown", mtime=mid_4d)
+    outside = layout.root / "outside_secret.txt"
+    outside.write_text("keep", encoding="utf-8")
+    os.symlink(outside, layout.converted_documents_dir / "link_outside.md")
+
+    # With 90-day retention, converted documents older than 7 days are still removed.
+    res_90 = remove_old_outputs(layout, retention_days=90, conversation_records=store, now=NOW)
+    assert not expired_cache.exists() and not expired_cache.parent.exists()
+    assert recent_cache.is_file()
+    assert mid_cache.is_file()
+    assert outside.read_text(encoding="utf-8") == "keep"
+    conv_counts = _kind(res_90, OutputKind.CONVERTED_DOCUMENTS)
+    assert conv_counts.items_removed == 1
+    assert conv_counts.files_removed == 1
+    assert conv_counts.skipped >= 1
+
+    # With retention_days=3 (< 7), 4-day-old cache expires while 2-day-old stays.
+    res_3 = remove_old_outputs(layout, retention_days=3, conversation_records=store, now=NOW)
+    assert not mid_cache.exists() and not mid_cache.parent.exists()
+    assert recent_cache.is_file()
+    assert _kind(res_3, OutputKind.CONVERTED_DOCUMENTS).items_removed == 1
+
+    # With retention_days=0, other kinds are kept, but converted caches older than 7 days still expire.
+    kept_tool_result = _tool_result(layout, "task_keep", EXPIRED)
+    old_when_zero = _file(layout.converted_documents_dir / ("d" * 64) / "v1.md", "stale", mtime=old_8d)
+    res_0 = remove_old_outputs(layout, retention_days=0, conversation_records=store, now=NOW)
+    assert kept_tool_result.exists()
+    assert res_0.kinds == []
+    assert not old_when_zero.exists() and not old_when_zero.parent.exists()
+    assert recent_cache.is_file()
+
+
+def test_grace_week_deletes_expired_converted_documents_and_excludes_them_from_notice(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """During the 7-day grace week, expired converted caches are deleted right away while old tool results stay."""
+
+    from custom_agents.saved_output_retention import grace_notice, remove_old_outputs_and_record
+    from old_file_cleanup import CONVERTED_DOCUMENTS_MAX_AGE_DAYS
+
+    old_8d = NOW - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 1) * SECONDS_PER_DAY
+    expired_cache = _file(layout.converted_documents_dir / ("e" * 64) / "v1.md", "stale cache", mtime=old_8d)
+    fresh_cache = _file(
+        layout.converted_documents_dir / ("f" * 64) / "v1.md",
+        "fresh cache",
+        mtime=NOW - 2 * SECONDS_PER_DAY,
+    )
+    old_tool_result = _tool_result(layout, "task_grace_keep", EXPIRED)
+
+    notices: list[tuple[str, str]] = []
+    res = remove_old_outputs_and_record(
+        layout,
+        retention_days=90,
+        conversation_records=store,
+        now=NOW,
+        notify_grace=lambda r: notices.append(grace_notice(r)),
+    )
+
+    assert res.dry_run is True
+    assert not expired_cache.exists() and not expired_cache.parent.exists()
+    assert fresh_cache.is_file()
+    assert old_tool_result.exists()
+    assert all(kind.kind != OutputKind.CONVERTED_DOCUMENTS for kind in res.kinds)
+    assert len(notices) == 1
+    _title, summary = notices[0]
+    assert "about 1 items" in summary
+    assert "converted document caches" not in summary
+
+
+def test_converted_document_cleanup_failure_prevents_advancing_last_success_at_in_grace_and_zero_mode(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """A converted_documents prune failure must never advance last_success_at in dry-run or retention_days=0."""
+
+    from custom_agents.saved_output_retention import grace_notice, read_run_record, remove_old_outputs_and_record
+    from old_file_cleanup import CONVERTED_DOCUMENTS_MAX_AGE_DAYS
+
+    old_8d = NOW - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 1) * SECONDS_PER_DAY
+    blocked_dir = layout.converted_documents_dir / ("a" * 64)
+    blocked_file = _file(blocked_dir / "v1.md", "cannot remove", mtime=old_8d)
+    # Remove write+execute permission on the cache subfolder so unlink/open fails for non-root.
+    os.chmod(blocked_dir, 0o000)
+    try:
+        # 1. With retention_days=0, last_success_at must remain None on cleanup failure.
+        res_0 = remove_old_outputs_and_record(
+            layout,
+            retention_days=0,
+            conversation_records=store,
+            now=NOW,
+            notify_grace=lambda _r: None,
+        )
+        assert res_0.converted_documents_failed is True
+        record_0 = read_run_record(layout.output_retention_record_path)
+        assert record_0["last_success_at"] is None
+
+        # 2. During the 7-day grace week (dry_run=True), grace notice still omits converted_documents
+        #    AND last_success_at must still not advance!
+        _tool_result(layout, "task_grace_fail", EXPIRED)
+        notices: list[tuple[str, str]] = []
+        res_grace = remove_old_outputs_and_record(
+            layout,
+            retention_days=90,
+            conversation_records=store,
+            now=NOW + 60,
+            notify_grace=lambda r: notices.append(grace_notice(r)),
+        )
+        assert res_grace.dry_run is True
+        assert res_grace.converted_documents_failed is True
+        assert all(kind.kind != OutputKind.CONVERTED_DOCUMENTS for kind in res_grace.kinds)
+        assert len(notices) == 1
+        assert "converted document caches" not in notices[0][1]
+        record_grace = read_run_record(layout.output_retention_record_path)
+        assert record_grace["last_success_at"] is None
+    finally:
+        os.chmod(blocked_dir, 0o700)
+
+    # 3. Once permissions are restored, cleanup deletes the expired entry and advances last_success_at.
+    res_ok = remove_old_outputs_and_record(
+        layout,
+        retention_days=90,
+        conversation_records=store,
+        now=NOW + 120,
+        notify_grace=lambda _r: None,
+    )
+    assert res_ok.converted_documents_failed is False
+    assert not blocked_file.exists()
+    record_ok = read_run_record(layout.output_retention_record_path)
+    assert record_ok["last_success_at"] is not None
+
+
+def test_note_trusted_cleanups_at_start_sweeps_expired_converted_cache_when_maintenance_off(
+    layout: InstanceLayout,
+) -> None:
+    """Manager startup sweeps expired converted-document caches and abandoned staging even with maintenance off."""
+
+    import logging
+    import shutil
+    from types import SimpleNamespace
+
+    from custom_agents.internal_improvement_runtime import note_trusted_cleanups_at_start
+    from old_file_cleanup import (
+        CONVERSION_STAGING_LOCK_FILENAME,
+        CONVERSION_STAGING_PREFIX,
+        CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
+        converted_documents_staging_dir,
+        ensure_private_staging_dir,
+    )
+
+    now_ts = time.time()
+    expired_cache = _file(
+        layout.converted_documents_dir / ("c" * 64) / "v1.md",
+        "expired startup cache",
+        mtime=now_ts - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 2) * SECONDS_PER_DAY,
+    )
+    fresh_cache = _file(
+        layout.converted_documents_dir / ("d" * 64) / "v1.md",
+        "fresh startup cache",
+        mtime=now_ts - 1 * SECONDS_PER_DAY,
+    )
+    staging_root = ensure_private_staging_dir(
+        converted_documents_staging_dir(layout.converted_documents_dir)
+    )
+    abandoned = staging_root / f"{CONVERSION_STAGING_PREFIX}abandoned_startup"
+    (abandoned / "in").mkdir(parents=True, exist_ok=True)
+    (abandoned / "in" / "document.pdf").write_bytes(b"stale-staging")
+    (abandoned / CONVERSION_STAGING_LOCK_FILENAME).write_text("999999\n", encoding="utf-8")
+
+    lead = SimpleNamespace(
+        id="agent_lead",
+        team_id="team-1",
+        instance_root=str(layout.root),
+        workspace_dir=str(layout.workspaces_dir),
+        scratch_retention_days=0,
+        output_retention_days=0,
+        row_retention={},
+        schedule_maintenance={"internal_improvement_review_interval_seconds": 0},
+        logger=logging.getLogger("test.startup_converted_sweep"),
+    )
+
+    try:
+        note_trusted_cleanups_at_start(lead)
+        assert not expired_cache.exists() and not expired_cache.parent.exists()
+        assert fresh_cache.is_file()
+        assert not abandoned.exists()
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)

@@ -58,6 +58,7 @@ from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
 from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
 from default_values import AGENT_DEFAULTS, RETENTION_DEFAULTS, TOOL_POLICY_DEFAULTS
+from old_file_cleanup import CONVERTED_DOCUMENTS_MAX_AGE_DAYS, sweep_converted_documents
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.execution_retention import build_execution_retention_handlers
 from storage.manager_retention import build_manager_retention_handlers
@@ -704,6 +705,20 @@ def note_trusted_cleanups_at_start(agent: Any) -> None:
             agent.logger.exception(
                 "[%s] The record of the manager database row retention cleanup could not be started. "
                 "event=row_retention_record_failed",
+                agent.id,
+            )
+        try:
+            output_days_for_cache = int(getattr(agent, "output_retention_days", 0) or 0)
+            cache_days = (
+                CONVERTED_DOCUMENTS_MAX_AGE_DAYS
+                if output_days_for_cache <= 0
+                else min(output_days_for_cache, CONVERTED_DOCUMENTS_MAX_AGE_DAYS)
+            )
+            sweep_converted_documents(layout.converted_documents_dir, max_age_days=cache_days)
+        except Exception:
+            agent.logger.exception(
+                "[%s] Startup sweep of converted-document caches and staging folders failed. "
+                "event=converted_documents_startup_sweep_failed",
                 agent.id,
             )
     scratch_days = int(getattr(agent, "scratch_retention_days", 0) or 0)

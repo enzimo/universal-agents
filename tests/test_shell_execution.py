@@ -17,6 +17,8 @@ from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
 from tests.task_work_support import set_agent_ref
 from ua_kernel.instance_layout import InstanceLayout
 from custom_tools.shell_execution import (
+    ProcessRequest,
+    run_process,
     validate_environment_keys,
 )
 
@@ -138,3 +140,53 @@ def test_commands_never_get_the_agent_process_run_variables(monkeypatch) -> None
 
     assert not [key for key in env if key.startswith("UA_PROCESS_RUN_")]
     assert env["UA_KEPT_FOR_COMMANDS"] == "yes"
+
+
+def test_run_process_max_output_bytes_caps_streams_and_drains_cleanly(tmp_path: Path) -> None:
+    import sys
+
+    script = (
+        "import sys\n"
+        "sys.stdout.write('A' * 200_000)\n"
+        "sys.stderr.write('B' * 200_000)\n"
+    )
+    capped = run_process(
+        ProcessRequest(
+            argv=(sys.executable, "-c", script),
+            cwd=str(tmp_path),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=10.0,
+            max_output_bytes=1024,
+        )
+    )
+    assert capped.exit_code == 0
+    assert capped.termination_reason == "exited"
+    assert capped.output_truncated is True
+    assert capped.stdout == "A" * 1024
+    assert capped.stderr == "B" * 1024
+
+    exact = run_process(
+        ProcessRequest(
+            argv=(sys.executable, "-c", "import sys; sys.stdout.write('X' * 128); sys.stderr.write('Y' * 64)"),
+            cwd=str(tmp_path),
+            env={"PATH": "/usr/bin:/bin"},
+            timeout_seconds=10.0,
+            max_output_bytes=128,
+        )
+    )
+    assert exact.exit_code == 0
+    assert exact.output_truncated is False
+    assert exact.stdout == "X" * 128
+    assert exact.stderr == "Y" * 64
+
+    for bad in (0, -10, True, False):
+        with pytest.raises(ValueError, match="max_output_bytes"):
+            run_process(
+                ProcessRequest(
+                    argv=(sys.executable, "-c", "pass"),
+                    cwd=str(tmp_path),
+                    env={"PATH": "/usr/bin:/bin"},
+                    timeout_seconds=10.0,
+                    max_output_bytes=bad,  # type: ignore[arg-type]
+                )
+            )

@@ -107,7 +107,19 @@ Attachments section lists the files the task may use, newest first (at most
 20): its own and, unless it is delegated work, those sent earlier in the same
 conversation. A delegated task may use only the files its delegation gave it.
 `get_conversation_context_slice` shows each earlier turn's files. Open a file
-by `attachment_id` with `inspect_user_attachment` for bounded inspection. If
+by `attachment_id` with `inspect_user_attachment` for bounded reading in parts:
+text, PDF, Office, OpenDocument, RTF, and EPUB files return paged text or
+Markdown with `start_char`, `end_char`, `total_chars`, and `next_start_char`
+(pass `next_start_char` as `start_char` to continue reading), plus a short
+heading `outline` on the first part of long truncated files. Office,
+OpenDocument, RTF, EPUB, and PDF files are converted on demand with the bundled
+`anydoc` program inside the code sandbox and cached for repeated reads (PDF text
+has no page markers — printed page numbers, headers, and footers are kept as
+ordinary text and may be joined to nearby sentences — and scanned image-only
+PDFs are not OCRed). Images,
+audio, video, and other binary files return metadata only; pass
+`copy_to_workspace=true` with an `attachment_id` when shell or Python needs a
+copy in `uploads/`. If
 you need the model itself to directly examine an uploaded image or supported
 document (by `attachment_id`) or one in this task's folders (by path), use
 `load_local_media_for_model_context`; that tool inserts native content blocks

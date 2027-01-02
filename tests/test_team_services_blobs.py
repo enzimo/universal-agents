@@ -482,6 +482,71 @@ async def test_cr3_serialized_register_vs_delete_and_put_and_register(tmp_path: 
 
 
 @pytest.mark.asyncio
+async def test_blob_service_evicts_converted_document_cache_on_delete_and_maintain(
+    tmp_path: Path,
+) -> None:
+    """BlobService evicts converted-document caches on deletion, expiry, and tombstone sweeps."""
+
+    from custom_transport.protocol1.work_blobs import sha256_hex_from_b64url
+
+    js = FakeJetStream()
+    clock = _Clock()
+    storage = _storage(tmp_path)
+    repo = BlobIndexRepository(storage)
+    access = AccessRepository(storage)
+    access.record_person(_person(ALICE_ID, ALICE_REF))
+    access.record_person(_person(BOB_ID, BOB_REF))
+    people = PeopleDirectory(access, TEAM)
+    converted_dir = tmp_path / "converted_documents"
+    service = BlobService(
+        repository=repo,
+        people=people,
+        js=js,
+        team_id=TEAM,
+        retention_days=7,
+        clock=clock,
+        converted_documents_dir=converted_dir,
+    )
+
+    alice_ref = await service.put_and_register(
+        b"alice-doc-bytes", BlobOwner(request_id="req_a1", person_ref=ALICE_REF), media_type="application/pdf"
+    )
+    bob_ref = await service.put_and_register(
+        b"bob-doc-bytes", BlobOwner(request_id="req_b1", person_ref=BOB_REF), media_type="application/pdf"
+    )
+    alice_hex = sha256_hex_from_b64url(alice_ref["sha256"])
+    bob_hex = sha256_hex_from_b64url(bob_ref["sha256"])
+
+    # Populate cached Markdown for both blobs.
+    for digest_hex in (alice_hex, bob_hex):
+        cache_file = converted_dir / digest_hex / "v1.md"
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text("# Cached\n", encoding="utf-8")
+
+    # 1. Deleting Alice evicts Alice's converted cache while keeping Bob's live cache.
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.REMOVED))
+    del_res = await service.delete_person(ALICE_REF)
+    assert del_res.outcome == "ok" and del_res.blobs_deleted == 1
+    assert not (converted_dir / alice_hex).exists()
+    assert (converted_dir / bob_hex / "v1.md").is_file()
+
+    # 2. Simulate an agent crashing after writing a cache entry for Alice's already-deleted blob;
+    #    BlobService.maintain() sweeps tombstoned blobs' caches without touching Bob's live cache.
+    stray = converted_dir / alice_hex / "v1.md"
+    stray.parent.mkdir(parents=True, exist_ok=True)
+    stray.write_text("# Stray after crash\n", encoding="utf-8")
+    await service.maintain()
+    assert not (converted_dir / alice_hex).exists()
+    assert (converted_dir / bob_hex / "v1.md").is_file()
+
+    # 3. Expiring Bob's blob evicts Bob's converted cache as well.
+    clock.advance(days=8)
+    _owners, expired_deleted = await service.expire_blobs()
+    assert expired_deleted == 1
+    assert not (converted_dir / bob_hex).exists()
+
+
+@pytest.mark.asyncio
 async def test_delete_person_authorization_shared_blobs_and_idempotent_retry(tmp_path: Path) -> None:
     storage = _storage(tmp_path)
     access = AccessRepository(storage)
@@ -1457,3 +1522,202 @@ async def test_f16_f17_f18_prepare_cleans_departed_lock_rechecks_standing_and_re
     assert not repo.has_owners(TEAM, ref["sha256"])
     with pytest.raises(BlobDeleted):
         await get_blob(js, TEAM, ref["sha256"])
+
+
+@pytest.mark.asyncio
+async def test_team_operations_wires_converted_documents_dir_for_blob_deletion(
+    tmp_path: Path,
+) -> None:
+    """team_operations passes config.layout.converted_documents_dir to BlobService so blob deletion evicts cache."""
+
+    import hashlib
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from team_services.process import team_operations
+
+    cfg = GatewayInstanceConfig.create(
+        instance_name="blob_cache_wire",
+        instance_root=str(tmp_path / "instance"),
+        team_id=TEAM,
+        timezone="UTC",
+        display_name="Blob Cache Wire",
+        manager_agent_id="manager_1",
+        manager_storage_sqlite_path=str(tmp_path / "mgr.db"),
+        state_storage_sqlite_path=str(tmp_path / "gw.db"),
+        named_agent_type="TeamArchitect",
+    )
+    access = AccessRepository(cfg.manager_storage_settings)
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
+    js = FakeJetStream()
+    clock = _Clock()
+
+    families = team_operations(cfg, clock, js=js)
+    blob_family = next(f for f in families if "blobs.register" in f.handlers)
+    blob_ops = blob_family.handlers["blobs.register"].__self__  # type: ignore[attr-defined]
+    service: BlobService = blob_ops._service
+
+    payload = b"confidential-upload-bytes-for-cache-eviction"
+    sha_hex = hashlib.sha256(payload).hexdigest()
+    ref = await service.put_and_register(
+        payload,
+        BlobOwner(request_id="req_cache_evict", person_ref=ALICE_REF),
+        media_type="application/pdf",
+    )
+    assert ref["sha256"] == sha256_unpadded(payload)
+
+    cached_entry = cfg.layout.converted_documents_dir / sha_hex / "v1.md"
+    cached_entry.parent.mkdir(parents=True, exist_ok=True)
+    cached_entry.write_text("# Private converted document\n", encoding="utf-8")
+    assert cached_entry.is_file()
+
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
+    outcome = await service.delete_person(ALICE_REF)
+    assert outcome.outcome == "ok"
+    assert outcome.blobs_deleted == 1
+    assert not cached_entry.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_blob_stores_exists_checks_live_missing_wrong_size_and_deleted_on_fake_jetstream(
+    tmp_path: Path,
+) -> None:
+    """BlobService.exists, TeamServicesBlobStore.exists, and ClientBlobStore.exists on FakeJetStream."""
+
+    from custom_transport.protocol1.knowledge_blobs import ClientBlobStore, TeamServicesBlobStore
+
+    storage = _storage(tmp_path)
+    access = AccessRepository(storage)
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
+    js = FakeJetStream()
+    clock = _Clock()
+    service = BlobService(
+        repository=BlobIndexRepository(storage),
+        people=PeopleDirectory(access, TEAM),
+        js=js,
+        team_id=TEAM,
+        clock=clock,
+    )
+    ts_store = TeamServicesBlobStore(service)
+
+    async def _get_js() -> Any:
+        return js
+
+    async def _register(body: dict[str, Any]) -> dict[str, Any]:
+        owner_raw = body["owner"]
+        owner = (
+            BlobOwner(request_id=owner_raw["request_id"], person_ref=body.get("person"))
+            if owner_raw["type"] == "request"
+            else BlobOwner(agent_id=owner_raw["agent_id"], person_ref=body.get("person"))
+        )
+        res = await service.register(sha256=body["sha256"], size=int(body["size"]), owner=owner)
+        return {"outcome": res.outcome, "present": res.present, "message": res.message}
+
+    client_store = ClientBlobStore(
+        get_js=_get_js,
+        team=TEAM,
+        register=_register,
+        request_ids=lambda: "req-exists-1",
+    )
+
+    payload = b"real-jetstream-exists-check-payload"
+    ref = await client_store.put(
+        payload,
+        media_type="application/pdf",
+        owner=BlobOwner(request_id="req_exists_live", person_ref=ALICE_REF),
+    )
+    empty_ref = await client_store.put(
+        b"",
+        media_type="text/plain",
+        owner=BlobOwner(request_id="req_exists_empty", person_ref=ALICE_REF),
+    )
+    wrong_size_ref = {**ref, "size": len(payload) + 1}
+    missing_ref = {"sha256": sha256_unpadded(b"never-uploaded"), "size": 14}
+
+    for store in (service, ts_store, client_store):
+        assert await store.exists(ref) is True
+        assert await store.exists(empty_ref) is True
+        assert await store.exists(wrong_size_ref) is False
+        assert await store.exists(missing_ref) is False
+
+    # Tombstone/delete both blobs (including 0-byte blob whose tombstone also has size=0) -> False.
+    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
+    outcome = await service.delete_person(ALICE_REF)
+    assert outcome.blobs_deleted == 2
+
+    for store in (service, ts_store, client_store):
+        assert await store.exists(ref) is False
+        assert await store.exists(empty_ref) is False
+
+
+@pytest.mark.asyncio
+async def test_blob_service_maintain_sweeps_expired_caches_and_abandoned_staging_safely(
+    tmp_path: Path,
+) -> None:
+    """BlobService.maintain sweeps expired caches and abandoned staging folders without deleting live ones."""
+
+    import fcntl
+    import os
+    from old_file_cleanup import (
+        CONVERSION_STAGING_LOCK_FILENAME,
+        CONVERSION_STAGING_PREFIX,
+        CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
+        SECONDS_PER_DAY,
+        converted_documents_staging_dir,
+        ensure_private_staging_dir,
+    )
+
+    storage = _storage(tmp_path)
+    access = AccessRepository(storage)
+    js = FakeJetStream()
+    clock = _Clock()
+    converted_dir = tmp_path / "converted_documents"
+    service = BlobService(
+        repository=BlobIndexRepository(storage),
+        people=PeopleDirectory(access, TEAM),
+        js=js,
+        team_id=TEAM,
+        clock=clock,
+        converted_documents_dir=converted_dir,
+    )
+
+    now_ts = clock().timestamp()
+    expired_md = converted_dir / ("a" * 64) / "v1.md"
+    expired_md.parent.mkdir(parents=True, exist_ok=True)
+    expired_md.write_text("expired", encoding="utf-8")
+    old_mtime = now_ts - (CONVERTED_DOCUMENTS_MAX_AGE_DAYS + 2) * SECONDS_PER_DAY
+    os.utime(expired_md, (old_mtime, old_mtime))
+
+    fresh_md = converted_dir / ("b" * 64) / "v1.md"
+    fresh_md.parent.mkdir(parents=True, exist_ok=True)
+    fresh_md.write_text("fresh", encoding="utf-8")
+    fresh_mtime = now_ts - 2 * SECONDS_PER_DAY
+    os.utime(fresh_md, (fresh_mtime, fresh_mtime))
+
+    staging_root = ensure_private_staging_dir(converted_documents_staging_dir(converted_dir))
+    abandoned = staging_root / f"{CONVERSION_STAGING_PREFIX}abandoned"
+    (abandoned / "in").mkdir(parents=True, exist_ok=True)
+    (abandoned / "in" / "document.pdf").write_bytes(b"confidential")
+    (abandoned / CONVERSION_STAGING_LOCK_FILENAME).write_text("999999\n", encoding="utf-8")
+
+    live = staging_root / f"{CONVERSION_STAGING_PREFIX}live"
+    (live / "in").mkdir(parents=True, exist_ok=True)
+    (live / "in" / "document.pdf").write_bytes(b"in-flight")
+    lock_fd = os.open(
+        str(live / CONVERSION_STAGING_LOCK_FILENAME),
+        os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(lock_fd, f"{os.getpid()}\n".encode("ascii"))
+
+        await service.maintain()
+
+        assert not expired_md.exists() and not expired_md.parent.exists()
+        assert fresh_md.is_file()
+        assert not abandoned.exists()
+        assert live.is_dir() and (live / "in" / "document.pdf").is_file()
+    finally:
+        os.close(lock_fd)
+        import shutil
+
+        shutil.rmtree(staging_root, ignore_errors=True)

@@ -24,10 +24,14 @@ write. Three walks:
 
 from __future__ import annotations
 
-import logging
 import errno
+import fcntl
+import hashlib
+import logging
 import os
+import re
 import stat
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,6 +44,12 @@ from ua_kernel.safe_open import UnsafePath
 logger = logging.getLogger(__name__)
 
 SECONDS_PER_DAY = 24 * 60 * 60
+# Fixed maximum age (days) for disposable converted-document Markdown caches.
+CONVERTED_DOCUMENTS_MAX_AGE_DAYS = 7
+# Private staging root prefix and per-conversion lock file for sandboxed document conversion.
+CONVERSION_STAGING_PREFIX = "ua-anydoc-"
+CONVERSION_STAGING_LOCK_FILENAME = ".conversion.lock"
+CONVERSION_STAGING_GRACE_SECONDS = 60.0
 # Deeper folders are left alone (and logged); the cleaned trees are shallow.
 MAX_DEPTH = 32
 FOLDER_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -51,6 +61,7 @@ SKIPPED_CANNOT_REMOVE = "cannot_remove"
 SKIPPED_OUTSIDE_FOLDER = "outside_cleaned_folder"
 SKIPPED_PROTECTED_ARTIFACT = "protected_artifact"
 SKIP_SILENT_REASON = "managed"
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}\Z")
 
 
 @dataclass
@@ -378,6 +389,206 @@ def remove_artifact_output_path(
     return False, "outside"
 
 
+def remove_converted_document_cache(converted_dir: Path, sha256_hex: str) -> bool:
+    """Delete the cached converted-document folder for one SHA-256 digest without following links.
+
+    Returns ``True`` when the cache folder for ``sha256_hex`` is absent (either
+    deleted or already missing), and ``False`` when it could not be removed.
+    Raises ``ValueError`` if ``sha256_hex`` is not a 64-character hexadecimal digest.
+    """
+
+    digest = str(sha256_hex or "").strip().lower()
+    if not _SHA256_HEX.fullmatch(digest):
+        raise ValueError(f"Invalid SHA-256 hex digest for converted-document cache: {sha256_hex!r}")
+    counts = OldFilesRemoved()
+    try:
+        root_fd = safe_open.open_root(converted_dir)
+    except UnsafePath as exc:
+        cause = exc.__cause__ if isinstance(exc.__cause__, OSError) else exc
+        if cause.errno == errno.ENOENT or exc.reason == safe_open.REASON_NOT_FOUND:
+            return True
+        note_open_failure(counts, converted_dir, exc)
+        return False
+    try:
+        return remove_folder_tree(root_fd, digest, converted_dir / digest, counts)
+    finally:
+        os.close(root_fd)
+
+
+def converted_documents_staging_dir(
+    converted_dir: Path | None, *, base_tmp: Path | None = None
+) -> Path:
+    """Return the deterministic private staging root for sandboxed document conversions.
+
+    Lives under ``TMPDIR`` (outside the instance root so ``code_sandbox`` never
+    relaxes its ``is_instance_private`` guard) and is keyed by UID and the
+    resolved cache directory so every process of the same instance finds and
+    sweeps the same abandoned staging folders.
+    """
+
+    tmp_root = Path(os.path.realpath(str(base_tmp) if base_tmp is not None else tempfile.gettempdir()))
+    uid = os.getuid()
+    if converted_dir is None:
+        return tmp_root / f"ua-anydoc-staging-{uid}"
+    key = hashlib.sha256(os.path.realpath(str(converted_dir)).encode("utf-8")).hexdigest()[:12]
+    return tmp_root / f"ua-anydoc-staging-{uid}-{key}"
+
+
+def ensure_private_staging_dir(staging_dir: Path) -> Path:
+    """Create ``staging_dir`` (mode 0700) and verify it is a real, owner-private directory."""
+
+    try:
+        os.mkdir(staging_dir, 0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(staging_dir)
+    if not stat.S_ISDIR(info.st_mode):
+        raise PermissionError(f"Document conversion staging path is not a directory: {staging_dir}")
+    if info.st_uid != os.getuid():
+        raise PermissionError(f"Document conversion staging directory is owned by another user: {staging_dir}")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.chmod(staging_dir, 0o700)
+    return staging_dir
+
+
+def _try_lock_exclusive_now(fd: int) -> bool:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in {errno.EWOULDBLOCK, errno.EAGAIN}:
+            return False
+        raise
+    return True
+
+
+def _sweep_abandoned_staging_folder(
+    parent_fd: int,
+    name: str,
+    shown: Path,
+    *,
+    now: float,
+    grace_seconds: float,
+    counts: OldFilesRemoved,
+) -> None:
+    """Delete one ``ua-anydoc-*`` staging folder only when no live conversion holds its lock."""
+
+    try:
+        folder_fd = os.open(name, FOLDER_FLAGS, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        note_open_failure(counts, shown, exc)
+        return
+    try:
+        folder_info = os.fstat(folder_fd)
+        try:
+            lock_fd = os.open(
+                CONVERSION_STAGING_LOCK_FILENAME,
+                os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=folder_fd,
+            )
+        except FileNotFoundError:
+            # No lock file yet: leave fresh folders alone to avoid racing with startup,
+            # and remove older abandoned folders.
+            if folder_info.st_mtime < now - grace_seconds:
+                remove_folder_tree(parent_fd, name, shown, counts)
+            return
+        except OSError as exc:
+            note_open_failure(counts, shown / CONVERSION_STAGING_LOCK_FILENAME, exc)
+            return
+        try:
+            lock_info = os.fstat(lock_fd)
+            if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_nlink != 1:
+                note_skipped(counts, shown / CONVERSION_STAGING_LOCK_FILENAME, SKIPPED_NOT_FILE_OR_FOLDER)
+                return
+            if not _try_lock_exclusive_now(lock_fd):
+                return  # A live conversion currently holds this staging folder.
+            # If the owner wrote to the lock file, it finished initialization and exited
+            # (normally or via crash) without cleaning up, so it can be removed at once.
+            # An empty lock file still respects the grace window.
+            if lock_info.st_size > 0 or folder_info.st_mtime < now - grace_seconds:
+                remove_folder_tree(
+                    parent_fd,
+                    name,
+                    shown,
+                    counts,
+                    last=CONVERSION_STAGING_LOCK_FILENAME,
+                )
+        finally:
+            os.close(lock_fd)
+    finally:
+        os.close(folder_fd)
+
+
+def sweep_converted_documents(
+    converted_dir: Path,
+    *,
+    max_age_days: int = CONVERTED_DOCUMENTS_MAX_AGE_DAYS,
+    now: float | None = None,
+    staging_dir: Path | None = None,
+    staging_grace_seconds: float = CONVERSION_STAGING_GRACE_SECONDS,
+    counts: OldFilesRemoved | None = None,
+) -> OldFilesRemoved:
+    """Remove expired converted-document caches and abandoned converter staging folders.
+
+    Shared by ``team_services.blobs.BlobService.maintain``, manager startup, and
+    ``custom_agents.saved_output_retention`` so caches expire and crashed
+    conversion work folders are reclaimed even when the maintenance schedule is
+    turned off, without ever deleting a folder held by a live conversion.
+    """
+
+    moment = time.time() if now is None else now
+    result = OldFilesRemoved() if counts is None else counts
+    cutoff = retention_cutoff(max_age_days, moment)
+
+    try:
+        cache_root_fd = safe_open.open_root(converted_dir)
+    except UnsafePath as exc:
+        note_open_failure(result, converted_dir, exc)
+    else:
+        try:
+            remove_old_files(cache_root_fd, converted_dir, cutoff, result)
+        finally:
+            os.close(cache_root_fd)
+
+    resolved_staging = (
+        converted_documents_staging_dir(converted_dir)
+        if staging_dir is None
+        else staging_dir
+    )
+    try:
+        staging_root_fd = safe_open.open_root(resolved_staging)
+    except UnsafePath as exc:
+        note_open_failure(result, resolved_staging, exc)
+        return result
+    try:
+        root_info = os.fstat(staging_root_fd)
+        if root_info.st_uid != os.getuid():
+            note_skipped(result, resolved_staging, SKIPPED_CANNOT_OPEN, failed=True)
+            return result
+        for name in sorted(os.listdir(staging_root_fd)):
+            if not name.startswith(CONVERSION_STAGING_PREFIX):
+                continue
+            try:
+                entry_info = os.stat(name, dir_fd=staging_root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(entry_info.st_mode):
+                note_skipped(result, resolved_staging / name, SKIPPED_NOT_FILE_OR_FOLDER)
+                continue
+            _sweep_abandoned_staging_folder(
+                staging_root_fd,
+                name,
+                resolved_staging / name,
+                now=moment,
+                grace_seconds=staging_grace_seconds,
+                counts=result,
+            )
+    finally:
+        os.close(staging_root_fd)
+    return result
+
+
 def note_open_failure(counts: OldFilesRemoved, path: Path, exc: OSError) -> None:
     """Record expected missing/link races separately from errors that prevent a complete walk."""
 
@@ -461,6 +672,10 @@ def _remove_subfolder(
 
 
 __all__ = [
+    "CONVERSION_STAGING_GRACE_SECONDS",
+    "CONVERSION_STAGING_LOCK_FILENAME",
+    "CONVERSION_STAGING_PREFIX",
+    "CONVERTED_DOCUMENTS_MAX_AGE_DAYS",
     "FOLDER_FLAGS",
     "MAX_DEPTH",
     "SECONDS_PER_DAY",
@@ -470,13 +685,17 @@ __all__ = [
     "SKIPPED_PROTECTED_ARTIFACT",
     "SKIP_SILENT_REASON",
     "OldFilesRemoved",
+    "converted_documents_staging_dir",
+    "ensure_private_staging_dir",
     "note_protected_kept",
     "note_skipped",
     "note_open_failure",
     "remove_artifact_output_path",
+    "remove_converted_document_cache",
     "remove_file_if_old",
     "remove_folder_tree",
     "remove_listed_file",
     "remove_old_files",
     "retention_cutoff",
+    "sweep_converted_documents",
 ]

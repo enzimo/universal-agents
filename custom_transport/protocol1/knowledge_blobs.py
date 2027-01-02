@@ -90,6 +90,9 @@ class TeamServicesBlobStore:
     async def get(self, ref: Mapping[str, Any], *, max_bytes: Optional[int] = None) -> bytes:
         return bytes(await self._service.get(ref, max_bytes=max_bytes))
 
+    async def exists(self, ref: Mapping[str, Any]) -> bool:
+        return bool(await self._service.exists(ref))
+
 
 class ClientBlobStore:
     """Client-side ``BlobStore`` using ``blobs.register`` on ``svc.team`` plus ``put_blob``/``get_blob``."""
@@ -194,6 +197,21 @@ class ClientBlobStore:
             )
 
         return bytes(await self._run_js(_download_once()))
+
+    async def exists(self, ref: Mapping[str, Any]) -> bool:
+        """Lightweight metadata check that ``ref`` is still live and matches its declared size."""
+
+        from custom_transport.protocol1.blobs import stat_blob
+
+        expected_size = int(ref["size"])
+        sha256 = str(ref["sha256"])
+
+        async def _stat_once() -> bool:
+            js = await self._get_js()
+            meta = await stat_blob(js, self._team, sha256)
+            return meta is not None and not meta.deleted and meta.size == expected_size
+
+        return bool(await self._run_js(_stat_once()))
 
 
 def _require_store(blobs: Optional[BlobStore]) -> BlobStore:

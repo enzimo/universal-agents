@@ -552,6 +552,8 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_tools.code_sandbox": "DP7s",
     "custom_tools.code_sandbox_exec": "DP7s",
     "custom_tools.comms_tools": "DP7a",
+    "custom_tools.document_conversion": "DP7a",
+    "custom_tools.document_reading": "DP7a",
     "custom_tools.exa_tools": "DP7a",
     "custom_tools.file_access": "DP7s",
     "custom_tools.file_change_ledger": "DP7s",

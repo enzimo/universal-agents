@@ -187,6 +187,8 @@ BUILD_LOCK_FILENAME = ".build.lock"
 # A removed person's folder is moved here, outside workspaces/, so no agent
 # can reach it while it waits to be restored or purged.
 HELD_PEOPLE_DIRNAME = "held_people"
+# Cached Markdown conversions of documents read through inspect_user_attachment.
+CONVERTED_DOCUMENTS_DIRNAME = "converted_documents"
 # Keys typed during onboarding until the gateway hands them to the broker.
 ONBOARDING_ACCOUNT_KEYS_FILENAME = "onboarding_account_keys.json"
 # What the latest saved tool output cleanup did (custom_agents.saved_output_retention).
@@ -795,6 +797,16 @@ class InstanceLayout:
         task's attachment list and may copy it into the task's own folder."""
 
         return self.state_dir / "uploads"
+
+    @property
+    def converted_documents_dir(self) -> Path:
+        """Cached Markdown conversions of documents read through ``inspect_user_attachment``.
+
+        Keyed by the SHA-256 of the converted bytes and the converter binary hash.
+        Under ``state/`` so no agent tool or sandboxed code can reach or tamper with it.
+        """
+
+        return self.state_dir / CONVERTED_DOCUMENTS_DIRNAME
 
     @property
     def storage_levels_path(self) -> Path:

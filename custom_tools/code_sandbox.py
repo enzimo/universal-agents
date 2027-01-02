@@ -23,8 +23,11 @@ denied unless the agent and the person it works for hold internet access
 D14). Closing the network needs Landlock ABI 4 (Linux 6.7); without it a
 command that must stay off the network is refused rather than run with the
 network open. UDP is not covered. Internal services still require
-credentials that sandboxed code cannot read. OpenShell mode uses its own
-sandbox and does not use this module.
+credentials that sandboxed code cannot read. In OpenShell mode, agent-run
+shell and Python commands use the OpenShell sandbox rather than this module;
+host-side document conversion still runs through this module when Linux
+Landlock and seccomp socket filtering are available on the host (narrower
+than any agent code grant).
 
 ``required`` (the default) refuses to run a command when the sandbox cannot be
 applied. ``off`` runs every command unconfined and is logged as a warning. A
@@ -45,7 +48,7 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.code_sandbox_contract import (
@@ -166,59 +169,151 @@ def landlock_abi() -> int:
     return abi if abi > 0 else 0
 
 
-def socket_block_available() -> bool:
-    """Whether this host can apply the seccomp-bpf socket filter (blocking UDP, TCP, and other sockets).
+_SocketBlockState = Literal["available", "unavailable", "transient"]
 
-    Runs ``code_sandbox_exec.py --check-socket-block`` once per process so the
-    check works safely in multithreaded runtimes and proves the real filter
-    installs and rejects ``socket(AF_INET, SOCK_DGRAM)`` with ``EPERM``.
+
+def _probe_socket_block() -> _SocketBlockState:
+    """Probe whether this host can apply the seccomp-bpf socket filter.
+
+    Caches a definitive answer (available, or helper ran and exited 126 because
+    the filter is unsupported). Start errors, timeouts, and abnormal crashes
+    are logged and NOT cached so a transient host problem does not disable
+    sandboxing for the lifetime of the process.
     """
 
     global _socket_block_cache
     with _status_lock:
         if _socket_block_cache is not None:
-            return _socket_block_cache
+            return "available" if _socket_block_cache else "unavailable"
     if sys.platform != "linux" or platform.machine().lower() not in _SUPPORTED_MACHINES:
-        available = False
-    else:
-        try:
-            helper = _helper_path()
-            completed = subprocess.run(
-                [sys.executable, "-I", "-S", str(helper), "--check-socket-block"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            available = completed.returncode == 0
-        except (CodeSandboxUnavailable, OSError, subprocess.SubprocessError):
-            available = False
-    with _status_lock:
-        _socket_block_cache = available
-    return available
+        with _status_lock:
+            _socket_block_cache = False
+        return "unavailable"
+    try:
+        helper = _helper_path()
+        completed = subprocess.run(
+            [sys.executable, "-I", "-S", str(helper), "--check-socket-block"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (CodeSandboxUnavailable, OSError, subprocess.SubprocessError) as exc:
+        logger.warning(
+            "Seccomp socket filter check could not complete; not caching failure. "
+            "event=code_sandbox_socket_block_check_failed error=%s",
+            exc,
+        )
+        return "transient"
+    if completed.returncode == 0:
+        with _status_lock:
+            _socket_block_cache = True
+        return "available"
+    if completed.returncode == SANDBOX_FAILURE_EXIT_CODE:
+        with _status_lock:
+            _socket_block_cache = False
+        return "unavailable"
+    logger.warning(
+        "Seccomp socket filter check ended unexpectedly; not caching failure. "
+        "event=code_sandbox_socket_block_check_failed exit_code=%d",
+        completed.returncode,
+    )
+    return "transient"
+
+
+def socket_block_available() -> bool:
+    """Whether this host can apply the seccomp-bpf socket filter (blocking UDP, TCP, and other sockets).
+
+    Runs ``code_sandbox_exec.py --check-socket-block`` once per process (when
+    the helper runs to a definitive answer) so the check works safely in
+    multithreaded runtimes and proves the real filter installs and rejects
+    ``socket(AF_INET, SOCK_DGRAM)`` with ``EPERM``.
+    """
+
+    return _probe_socket_block() == "available"
+
+
+@dataclass(frozen=True)
+class SandboxRefusal:
+    """Why the strict Landlock + seccomp sandbox cannot run on this host."""
+
+    message: str
+    transient: bool = False
+
+
+def _strict_sandbox_refusal(
+    env: Mapping[str, str] | None,
+    *,
+    subject: str,
+    subject_clause: str,
+    next_step: str,
+) -> SandboxRefusal | None:
+    """Why the strict Landlock + seccomp sandbox cannot run here, or None when ready."""
+
+    status = code_sandbox_status(env)
+    if status.mode != CODE_SANDBOX_REQUIRED:
+        return SandboxRefusal(
+            message=(
+                f"{subject} need the code sandbox, and the operator turned it off "
+                f"(security_layer.code_execution.sandbox). {next_step}"
+            ),
+            transient=False,
+        )
+    if not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
+        return SandboxRefusal(
+            message=(
+                f"{subject} need a sandbox that also closes the network (Landlock ABI "
+                f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
+                f"{next_step}"
+            ),
+            transient=False,
+        )
+    sock_state = _probe_socket_block()
+    if sock_state == "transient":
+        return SandboxRefusal(
+            message=(
+                f"{subject} could not check the seccomp socket filter on this host right now "
+                f"(the check timed out or could not start); try again shortly. {next_step}"
+            ),
+            transient=True,
+        )
+    if sock_state != "available":
+        return SandboxRefusal(
+            message=(
+                f"{subject} need a seccomp socket filter so {subject_clause} cannot open UDP or other "
+                f"network sockets; this system cannot apply it. {next_step}"
+            ),
+            transient=False,
+        )
+    return None
 
 
 def tool_script_sandbox_refusal(env: Mapping[str, str] | None = None) -> str | None:
     """Why the sandbox cannot isolate a tool script here, or None when Landlock and seccomp socket blocking hold."""
 
-    status = code_sandbox_status(env)
-    if status.mode != CODE_SANDBOX_REQUIRED:
-        return (
-            "Tool scripts need the code sandbox, and the operator turned it off "
-            "(security_layer.code_execution.sandbox). Call the tools directly instead."
-        )
-    if not status.available or status.landlock_abi < NETWORK_LANDLOCK_ABI:
-        return (
-            "Tool scripts need a sandbox that also closes the network (Landlock ABI "
-            f"{NETWORK_LANDLOCK_ABI}, Linux 6.7 or later); this system has ABI {status.landlock_abi}. "
-            "Call the tools directly instead."
-        )
-    if not socket_block_available():
-        return (
-            "Tool scripts need a seccomp socket filter so scripts cannot open UDP or other "
-            "network sockets; this system cannot apply it. Call the tools directly instead."
-        )
-    return None
+    refusal = _strict_sandbox_refusal(
+        env,
+        subject="Tool scripts",
+        subject_clause="scripts",
+        next_step="Call the tools directly instead.",
+    )
+    return None if refusal is None else refusal.message
+
+
+def document_conversion_sandbox_refusal(
+    env: Mapping[str, str] | None = None,
+) -> SandboxRefusal | None:
+    """Why the sandbox cannot isolate document conversion here, or None when Landlock and seccomp socket blocking hold."""
+
+    return _strict_sandbox_refusal(
+        env,
+        subject="Document conversions",
+        subject_clause="converters",
+        next_step=(
+            "Use copy_to_workspace=true and the convert-documents-to-markdown skill if you have "
+            "shell access, or tell the person this host cannot convert the file."
+        ),
+    )
 
 
 def code_sandbox_status(env: Mapping[str, str] | None = None) -> CodeSandboxStatus:
@@ -394,6 +489,14 @@ def _without_symlink_paths(paths: Sequence[str], *, kind: str) -> list[str]:
     return kept
 
 
+def _validate_positive_limit(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def sandbox_policy(
     *,
     task_roots: Sequence[str],
@@ -403,6 +506,10 @@ def sandbox_policy(
     granted_read_roots: Sequence[str] = (),
     network: bool = False,
     block_sockets: bool = False,
+    max_file_bytes: int | None = None,
+    max_memory_bytes: int | None = None,
+    max_cpu_seconds: int | None = None,
+    parent_pid: int | None = None,
 ) -> dict[str, Any]:
     """Paths granted to one sandboxed command, and whether it may use the network.
 
@@ -417,8 +524,18 @@ def sandbox_policy(
     locations are checked for them, not the task's folders. Both ``task_roots``
     and ``granted_read_roots`` are checked independently for symbolic links and
     instance-private locations before they reach the Landlock launcher.
+    ``max_file_bytes`` (``RLIMIT_FSIZE``), ``max_memory_bytes``
+    (``RLIMIT_AS``), and ``max_cpu_seconds`` (``RLIMIT_CPU``) are optional
+    positive-integer kernel resource limits; when any is set,
+    ``code_sandbox_exec.py`` also sets ``RLIMIT_CORE`` to 0. When
+    ``parent_pid`` is set, the launcher requests ``PR_SET_PDEATHSIG`` with
+    ``SIGKILL`` so an orphaned child dies with its parent.
     """
 
+    validated_file_bytes = _validate_positive_limit(max_file_bytes, "max_file_bytes")
+    validated_memory_bytes = _validate_positive_limit(max_memory_bytes, "max_memory_bytes")
+    validated_cpu_seconds = _validate_positive_limit(max_cpu_seconds, "max_cpu_seconds")
+    validated_parent_pid = _validate_positive_limit(parent_pid, "parent_pid")
     instance_protected = _protected_roots(env, [])
     layout = _instance_layout(env)
     roots = _without_protected_parents(
@@ -453,6 +570,10 @@ def sandbox_policy(
         "device": device,
         "network": bool(network),
         **({"block_sockets": True} if block_sockets else {}),
+        **({"max_file_bytes": validated_file_bytes} if validated_file_bytes is not None else {}),
+        **({"max_memory_bytes": validated_memory_bytes} if validated_memory_bytes is not None else {}),
+        **({"max_cpu_seconds": validated_cpu_seconds} if validated_cpu_seconds is not None else {}),
+        **({"parent_pid": validated_parent_pid} if validated_parent_pid is not None else {}),
     }
 
 
@@ -501,6 +622,10 @@ def prepare_sandboxed_command(
     unconfined: bool = False,
     scratch_dir: str | None = None,
     block_sockets: bool = False,
+    max_file_bytes: int | None = None,
+    max_memory_bytes: int | None = None,
+    max_cpu_seconds: int | None = None,
+    parent_pid: int | None = None,
 ) -> SandboxedCommand:
     """Wrap one command in the sandbox, or return it unchanged when disabled.
 
@@ -516,6 +641,10 @@ def prepare_sandboxed_command(
     removes it.
     """
 
+    validated_file_bytes = _validate_positive_limit(max_file_bytes, "max_file_bytes")
+    validated_memory_bytes = _validate_positive_limit(max_memory_bytes, "max_memory_bytes")
+    validated_cpu_seconds = _validate_positive_limit(max_cpu_seconds, "max_cpu_seconds")
+    validated_parent_pid = _validate_positive_limit(parent_pid, "parent_pid")
     settings = os.environ if settings_env is None else settings_env
     if unconfined:
         return SandboxedCommand(argv=argv, env=dict(env), sandbox=CODE_SANDBOX_UNCONFINED)
@@ -536,11 +665,19 @@ def prepare_sandboxed_command(
             "internet access for this work, so code cannot run here: tell the person, who can lift "
             "the block, or ask the operator to run a newer kernel."
         )
-    if block_sockets and not socket_block_available():
-        raise CodeSandboxUnavailable(
-            "This system cannot apply the seccomp socket filter needed to block UDP and other "
-            "non-local sockets."
-        )
+    if block_sockets:
+        sock_state = _probe_socket_block()
+        if sock_state == "transient":
+            raise CodeSandboxUnavailable(
+                "Could not verify the seccomp socket filter on this host right now "
+                "(the check timed out or could not start); try again shortly.",
+                transient=True,
+            )
+        if sock_state != "available":
+            raise CodeSandboxUnavailable(
+                "This system cannot apply the seccomp socket filter needed to block UDP and other "
+                "non-local sockets."
+            )
     helper = _helper_path()
     owned = scratch_dir is None
     scratch_dir = tempfile.mkdtemp(prefix="ua-code-sandbox-") if scratch_dir is None else scratch_dir
@@ -554,6 +691,10 @@ def prepare_sandboxed_command(
             granted_read_roots=granted_read_roots,
             network=network,
             block_sockets=block_sockets,
+            max_file_bytes=validated_file_bytes,
+            max_memory_bytes=validated_memory_bytes,
+            max_cpu_seconds=validated_cpu_seconds,
+            parent_pid=validated_parent_pid,
         )
         child_env, dropped = _without_ungranted_path_variables(env, policy)
         if dropped:
@@ -649,9 +790,11 @@ __all__ = [
     "ENV_CODE_SANDBOX_MODE",
     "SANDBOX_FAILURE_EXIT_CODE",
     "SANDBOX_LINK_REFUSAL_PREFIX",
+    "SandboxRefusal",
     "SandboxedCommand",
     "code_sandbox_status",
     "configured_mode",
+    "document_conversion_sandbox_refusal",
     "landlock_abi",
     "log_code_sandbox_status_once",
     "prepare_sandboxed_command",

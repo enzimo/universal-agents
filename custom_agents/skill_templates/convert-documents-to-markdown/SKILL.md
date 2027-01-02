@@ -1,9 +1,32 @@
 ---
 name: convert-documents-to-markdown
-description: Converts local Word, PowerPoint, Excel, OpenDocument, RTF, EPUB, CSV, and text-based PDF files to GitHub-Flavored Markdown with the container-installed native AnyDoc CLI. Use when an agent needs readable Markdown from a supported local document without uploading it to an external service.
+description: Converts local Word, PowerPoint, Excel, OpenDocument, RTF, EPUB, CSV, and text-based PDF files to GitHub-Flavored Markdown with the native AnyDoc CLI when you need a saved .md file or shell conversion. Use inspect_user_attachment first to read attachments directly in parts.
 ---
 
 # Convert Documents to Markdown
+
+## Read Documents Directly First
+
+When you only need to read an attachment or a file in this task's folders
+(Word, PowerPoint, Excel, OpenDocument, RTF, EPUB, or text-based PDF), call
+`inspect_user_attachment` directly instead of copying and converting by hand.
+It runs the bundled `anydoc` program inside the code sandbox with no network,
+returns bounded Markdown in consecutive parts (`start_char`, `next_start_char`,
+totals, and a short heading `outline` on the first part of long documents), and
+reuses a cache across parts.
+
+Use this shell skill when you still need to run `anydoc` directly:
+
+- You need a persistent `.md` file saved in the workspace for scripts, editing,
+  or downstream tools.
+- You want a `.csv` converted to a Markdown table (`inspect_user_attachment`
+  returns `.csv` as plain text lines).
+- You need an explicit `--format` override for signature-less stdin input or a
+  file with a missing or wrong extension.
+- Direct host-side sandbox conversion is unavailable (for example, on a host
+  without Linux Landlock/seccomp): copy the upload with
+  `inspect_user_attachment(attachment_id=..., copy_to_workspace=true)` and run
+  `anydoc` inside the shell sandbox if permitted.
 
 Use the locally installed native `anydoc` executable. Keep document conversion
 inside the runtime; do not invoke `npx`, npm, PyPI, Cargo installers, or the

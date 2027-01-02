@@ -22,3 +22,7 @@ class CodeSandboxUnavailable(RuntimeError):
     """The sandbox is required but cannot be applied on this system."""
 
     reason_code = REASON_CODE_SANDBOX_UNAVAILABLE
+
+    def __init__(self, message: str, *, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = bool(transient)

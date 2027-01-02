@@ -55,9 +55,13 @@ automatically:
 - `scheduled-specialist-coverage` (attached to TeamArchitect) holds procedures
   for creating, editing, authorizing, and repairing recurring specialist
   schedules and runtime-managed timers.
-- `convert-documents-to-markdown` teaches agents to use the container-installed
-  native `anydoc` binary for local Office, OpenDocument, RTF, EPUB, CSV, and
-  text-based PDF conversion without an npm or hosted-service fallback.
+- `convert-documents-to-markdown` explains when to read documents directly in
+  parts through `inspect_user_attachment` (which converts Office, OpenDocument,
+  RTF, EPUB, and text-based PDF files inside the code sandbox automatically) and
+  how to run the native `anydoc` CLI in the shell when an agent needs a saved
+  `.md` file, a CSV-to-Markdown table, explicit `--format`/stdin overrides, or
+  shell conversion on hosts without direct Landlock sandboxing, without an npm
+  or hosted-service fallback.
 
 A skill can name the tool groups its procedure uses in its `SKILL.md`
 frontmatter, under the Agent Skills `metadata` map, as space-separated catalog

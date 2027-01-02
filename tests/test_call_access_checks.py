@@ -5376,3 +5376,94 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
     assert len(warnings) == 1
     assert "agent_id=agent-broken-lead" in warnings[0]
     assert "tool_use_id=tu-stored-1" in warnings[0]
+
+
+def test_inspect_user_attachment_invalid_start_char_preserves_one_time_folder_grant(
+    env: _HookTestEnv,
+) -> None:
+    """Invalid start_char and copy_to_workspace without attachment_id fail identically without spending a grant."""
+
+    agent = env.make_agent()
+    alice_home = env.layout.workspaces_dir / "users" / OWNER.person_id
+    alice_home.mkdir(parents=True, exist_ok=True)
+    inbox_file = env.data_dir / "paged_notes.txt"
+    inbox_file.write_text("alpha line\nbeta line\n", encoding="utf-8")
+
+    # Planner returns () for every invalid start_char (including bool/str/float) and
+    # for copy_to_workspace=True without a non-blank attachment_id.
+    for bad_start in (-5, True, False, "0", 0.0):
+        assert (
+            folder_checks_for_call(
+                agent,
+                OWNER.person_id,
+                "inspect_user_attachment",
+                {"attachment_id": "att-1", "copy_to_workspace": True, "start_char": bad_start},
+            )
+            == ()
+        )
+        assert (
+            folder_checks_for_call(
+                agent,
+                OWNER.person_id,
+                "inspect_user_attachment",
+                {"path": str(inbox_file), "start_char": bad_start},
+            )
+            == ()
+        )
+    for blank_att in ("", "   "):
+        assert (
+            folder_checks_for_call(
+                agent,
+                OWNER.person_id,
+                "inspect_user_attachment",
+                {"attachment_id": blank_att, "path": str(inbox_file), "copy_to_workspace": True},
+            )
+            == ()
+        )
+
+    g_inbox = env.grant_folder(agent, "data/inbox", level=AccessLevel.READ, uses=1)
+    folder_access.forget_kept_answers()
+
+    # Every invalid start_char (including True/False/"0"/0.0 that Pydantic int would coerce)
+    # must fail through a real Strands Agent without spending the 1-use grant.
+    for idx, bad_start in enumerate((-5, True, False, "0", 0.0)):
+        tool_use_id = f"insp-bad-start-{idx}"
+        _, bad_steps = _run_strands_agent(
+            agent,
+            [inspect_user_attachment],
+            [[("inspect_user_attachment", tool_use_id, {"path": str(inbox_file), "start_char": bad_start})]],
+        )
+        assert bad_steps[0][tool_use_id]["status"] == "error", (bad_start, bad_steps[0][tool_use_id])
+        bad_text = _result_text(bad_steps[0][tool_use_id])
+        assert "start_char must be a non-negative integer." in bad_text
+        assert env.repo.get(g_inbox.grant_id).uses_remaining == 1
+
+    # copy_to_workspace=True without a real attachment_id must also fail before touching file_access.
+    for idx, blank_att in enumerate(("", "   ")):
+        tool_use_id = f"insp-bad-copy-{idx}"
+        _, copy_steps = _run_strands_agent(
+            agent,
+            [inspect_user_attachment],
+            [
+                [
+                    (
+                        "inspect_user_attachment",
+                        tool_use_id,
+                        {"attachment_id": blank_att, "path": str(inbox_file), "copy_to_workspace": True},
+                    )
+                ]
+            ],
+        )
+        assert copy_steps[0][tool_use_id]["status"] == "error", copy_steps[0][tool_use_id]
+        assert "copy_to_workspace needs an attachment_id." in _result_text(copy_steps[0][tool_use_id])
+        assert env.repo.get(g_inbox.grant_id).uses_remaining == 1
+
+    # Corrected call with start_char=0 succeeds and spends the still-available one-time grant.
+    _, ok_steps = _run_strands_agent(
+        agent,
+        [inspect_user_attachment],
+        [[("inspect_user_attachment", "insp-good-start", {"path": str(inbox_file), "start_char": 0})]],
+    )
+    assert ok_steps[0]["insp-good-start"]["status"] == "success", _result_text(ok_steps[0]["insp-good-start"])
+    assert "alpha line" in _result_text(ok_steps[0]["insp-good-start"])
+    assert env.repo.get(g_inbox.grant_id).uses_remaining == 0

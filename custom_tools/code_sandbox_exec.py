@@ -16,14 +16,22 @@ Usage: code_sandbox_exec.py <policy-json> <command> [args...]
 ``policy-json`` holds ``read`` (read and execute), ``write`` (full access),
 and ``device`` (read/write existing device files) path lists, ``network``:
 when false, TCP connect and bind are denied (Landlock ABI 4 and later; the
-launcher refuses to start such a command on an older kernel), and optional
-``block_sockets``: when true (used by ``run_tool_script``), also installs a
-Linux seccomp-bpf filter that denies ``socket``, ``socketpair``, and
-``io_uring_setup`` (blocking UDP, TCP, raw, and other sockets even through
-``ctypes``) as well as non-native syscall ABIs and, on x86_64, every x32-ABI
-call (x32 calls carry the native audit arch with bit ``0x40000000`` set in the
-call number, so they would otherwise slip past the per-call checks; libseccomp
-and Docker's default profile deny them the same way). Every rule path
+launcher refuses to start such a command on an older kernel), optional
+``block_sockets``: when true (used by ``run_tool_script`` and document
+conversion), also installs a Linux seccomp-bpf filter that denies ``socket``,
+``socketpair``, and ``io_uring_setup`` (blocking UDP, TCP, raw, and other
+sockets even through ``ctypes``) as well as non-native syscall ABIs and, on
+x86_64, every x32-ABI call (x32 calls carry the native audit arch with bit
+``0x40000000`` set in the call number, so they would otherwise slip past the
+per-call checks; libseccomp and Docker's default profile deny them the same
+way), optional positive-integer resource limits ``max_file_bytes``
+(``RLIMIT_FSIZE``, restoring ``SIGXFSZ`` to ``SIG_DFL``),
+``max_memory_bytes`` (``RLIMIT_AS``), and ``max_cpu_seconds`` (``RLIMIT_CPU``,
+restoring ``SIGXCPU`` to ``SIG_DFL``) — whenever any resource limit is set,
+``RLIMIT_CORE`` is set to 0 so a terminated child cannot dump document bytes to
+disk — and optional ``parent_pid``: when set, installs ``PR_SET_PDEATHSIG``
+with ``SIGKILL`` and exits immediately if the parent process already died, so
+an orphaned child dies with its parent. Every rule path
 is walked from ``/`` one component at a time with ``O_PATH | O_CLOEXEC |
 O_NOFOLLOW`` and checked with ``fstat``: missing paths are skipped, and any
 symbolic link (final or intermediate) is refused with status 126 before the
@@ -41,6 +49,8 @@ import errno
 import json
 import os
 import platform
+import resource
+import signal
 import socket
 import stat
 import struct
@@ -53,6 +63,7 @@ _SYS_LANDLOCK_ADD_RULE = 445
 _SYS_LANDLOCK_RESTRICT_SELF = 446
 _LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
 _LANDLOCK_RULE_PATH_BENEATH = 1
+_PR_SET_PDEATHSIG = 1
 _PR_SET_SECCOMP = 22
 _PR_SET_NO_NEW_PRIVS = 38
 _SECCOMP_MODE_FILTER = 2
@@ -109,6 +120,9 @@ _FILE_RIGHTS = _EXECUTE | _WRITE_FILE | _READ_FILE | _TRUNCATE | _IOCTL_DEV
 
 SANDBOX_FAILURE_EXIT_CODE = 126
 SANDBOX_LINK_REFUSAL_PREFIX = "code sandbox: refusing path with symbolic link: "
+# Extra headroom above the soft RLIMIT_CPU limit so Linux delivers SIGXCPU first
+# (instead of immediate SIGKILL when soft == hard) while keeping a hard kill backstop.
+_CPU_HARD_LIMIT_GRACE_SECONDS = 5
 
 
 def _fail(message: str) -> NoReturn:
@@ -375,6 +389,73 @@ def _restrict_self(libc: ctypes.CDLL, ruleset_fd: int) -> None:
     os.close(ruleset_fd)
 
 
+def _parse_positive_limit(policy: dict[str, Any], key: str) -> int | None:
+    raw = policy.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        _fail(f"invalid {key} limit: {raw!r}")
+    return raw
+
+
+def _set_rlimit_capped(
+    limit_kind: int,
+    requested: int,
+    label: str,
+    *,
+    hard_extra: int = 0,
+) -> None:
+    try:
+        _, cur_hard = resource.getrlimit(limit_kind)
+        soft = requested if cur_hard == resource.RLIM_INFINITY else min(requested, cur_hard)
+        hard_target = soft + hard_extra
+        hard = hard_target if cur_hard == resource.RLIM_INFINITY else min(hard_target, cur_hard)
+        resource.setrlimit(limit_kind, (soft, hard))
+    except (OSError, ValueError) as exc:
+        _fail(f"could not apply {label} limit: {exc}")
+
+
+def _apply_parent_death_signal(libc: ctypes.CDLL, expected_parent_pid: int | None) -> None:
+    """Arrange for the kernel to send SIGKILL when the spawning parent dies."""
+
+    if expected_parent_pid is None:
+        return
+    if libc.prctl(_PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0) != 0:
+        _fail(f"could not set parent-death signal (errno {ctypes.get_errno()})")
+    if os.getppid() != expected_parent_pid:
+        _fail("parent process exited before sandbox exec")
+
+
+def _apply_resource_limits(
+    max_file_bytes: int | None,
+    max_memory_bytes: int | None,
+    max_cpu_seconds: int | None = None,
+) -> None:
+    """Apply optional file-size, address-space, and CPU-time limits and disable core dumps before exec."""
+
+    if max_file_bytes is None and max_memory_bytes is None and max_cpu_seconds is None:
+        return
+    # Disable core dumps so SIGXFSZ, SIGXCPU, or an allocation abort cannot write document bytes to disk.
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (OSError, ValueError) as exc:
+        _fail(f"could not disable core dumps: {exc}")
+    if max_file_bytes is not None:
+        _set_rlimit_capped(resource.RLIMIT_FSIZE, max_file_bytes, "max_file_bytes")
+        # Python ignores SIGXFSZ by default; restore default action so the child stops immediately.
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    if max_memory_bytes is not None:
+        _set_rlimit_capped(resource.RLIMIT_AS, max_memory_bytes, "max_memory_bytes")
+    if max_cpu_seconds is not None:
+        _set_rlimit_capped(
+            resource.RLIMIT_CPU,
+            max_cpu_seconds,
+            "max_cpu_seconds",
+            hard_extra=_CPU_HARD_LIMIT_GRACE_SECONDS,
+        )
+        signal.signal(signal.SIGXCPU, signal.SIG_DFL)
+
+
 def _main(argv: list[str]) -> None:
     if len(argv) == 2 and argv[1] == CHECK_SOCKET_BLOCK_ARG:
         _check_socket_block(ctypes.CDLL(None, use_errno=True))
@@ -385,14 +466,20 @@ def _main(argv: list[str]) -> None:
         policy = json.loads(argv[1])
     except json.JSONDecodeError as exc:
         _fail(f"invalid policy: {exc}")
+    max_file_bytes = _parse_positive_limit(policy, "max_file_bytes")
+    max_memory_bytes = _parse_positive_limit(policy, "max_memory_bytes")
+    max_cpu_seconds = _parse_positive_limit(policy, "max_cpu_seconds")
+    parent_pid = _parse_positive_limit(policy, "parent_pid")
     command = argv[2:]
     libc = ctypes.CDLL(None, use_errno=True)
+    _apply_parent_death_signal(libc, parent_pid)
     ruleset_fd, handled = _create_ruleset(libc, network=bool(policy.get("network", False)))
     for path, rights in _policy_grants(policy, handled):
         _add_rule(libc, ruleset_fd, path, rights & handled)
     _restrict_self(libc, ruleset_fd)
     if policy.get("block_sockets"):
         _apply_socket_block(libc)
+    _apply_resource_limits(max_file_bytes, max_memory_bytes, max_cpu_seconds)
     try:
         os.execvp(command[0], command)
     except OSError as exc:

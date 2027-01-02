@@ -9,10 +9,18 @@
 //! [pdf-inspector]: https://github.com/firecrawl/pdf-inspector
 
 use crate::error::ConvertError;
-use pdf_inspector::PdfError;
+use pdf_inspector::{MarkdownOptions, PdfError, PdfOptions};
 
 pub fn to_markdown(bytes: &[u8]) -> Result<String, ConvertError> {
-    let result = pdf_inspector::process_pdf_mem(bytes).map_err(map_error)?;
+    // Disable pdf-inspector's heuristic page-number and header/footer stripping
+    // so text blocks starting with "Page N ..." or short multi-page layouts
+    // never lose body text silently.
+    let options = PdfOptions::new().markdown(MarkdownOptions {
+        remove_page_numbers: false,
+        strip_headers_footers: false,
+        ..MarkdownOptions::default()
+    });
+    let result = pdf_inspector::process_pdf_mem_with_options(bytes, options).map_err(map_error)?;
     if !result.pages_needing_ocr.is_empty() {
         log::warn!(
             "{} of {} pages need OCR and were not extracted",
