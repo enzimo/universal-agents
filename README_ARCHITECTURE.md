@@ -1815,6 +1815,44 @@ plus task history:
     verified person (`custom_tools.providers._user_scope`) and refuses system or
     unverified tasks, and calls are refused when the requested bank is disabled
     or not hydrated for the calling agent (`enabled` / `hydrate_into_context`).
+  - **Sensitive memories and who reads the chat.** A personal fact and a Dream
+    topic are each `sensitive`, `ordinary` or not reviewed
+    (`ua_kernel/memory_sensitivity.py` holds the vocabulary, the rules for
+    changing a mark and the prompt wording). Prompts show `[sensitive]` beside
+    everything that is not `ordinary`, with one rule under `## User Memory`, and
+    `render_current_request_context` adds who reads the reply. Why a mark and a
+    rule rather than leaving sensitive facts out: in tests an agent that could
+    not see a limit broke it, and one that saw the mark, the chat line and the
+    rule kept to it without giving the reason (`ua-architecture`,
+    `research/2027-01-01-memory-use`). It is a rule for the model, not an access
+    control.
+    - *Chat:* each channel adapter sets `ChannelInboundMessage.private_chat`; it
+      travels as `work.private_chat` (protocol 1.9, only when true) into
+      `GatewayContext.private_chat`. Missing counts as a group, and so does a
+      page opened on another chat's session. Scheduled runs are told the chat is
+      unknown, because the gateway may redirect a result to the person's default
+      chat when it delivers it.
+    - *Marks:* agents propose them with `memory(action="create", sensitivity=...)`
+      and `memory_marks` (`custom_agents/memory_marks.py`), people set them in
+      Settings, with `/usermem mark`, or by telling the team lead
+      (`person_said`, refused outside the person's own message, and for
+      `ordinary` when the task read outside content). The stores enforce that an
+      agent's replace or undo never changes the person's mark. A mark is a field
+      of the fact, so changing it is an ordinary replace with an event and a new
+      version. New fact text, or a new decision or open loop in a topic an agent
+      called `ordinary`, sends the memory back to review.
+    - *Review:* Dream sorts topics without a model, so it cannot judge them.
+      Each of a person's memory review runs counts what has no mark and asks
+      MemReviewAgent to mark it.
+    - *Telling the person:* `tell_person_about_marks` sends one
+      `memories_marked_sensitive` Inbox notice for what agents marked since the
+      last one, and stores `sensitivity_told_at_utc` with each memory, so a
+      notice that failed is sent by a later run.
+    - *Prompt cache:* a memory that becomes sensitive rebuilds the frozen
+      Layer 2 snapshot, so no older unmarked line stays beside the marked one;
+      the other direction is an ordinary delta.
+    - *Not covered:* earlier-thread hints, running work, and personal knowledge
+      pages carry no mark.
   - **Version-bound derived summaries and background summarizing.**
     `pinned_memory_facts_active` stores derived summary and attempt columns
     (`summary_text`, `summary_source_sha256`, `summary_attempt_sha256`,
