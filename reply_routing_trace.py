@@ -8,6 +8,14 @@ from typing import Any
 _TRUTHY_STRINGS = {"1", "true", "yes", "on"}
 
 
+def _parse_trace_flag(raw_value: Any) -> bool:
+    if isinstance(raw_value, bool):
+        return raw_value
+    if raw_value is None:
+        return False
+    return str(raw_value).strip().lower() in _TRUTHY_STRINGS
+
+
 def is_reply_routing_trace_enabled(debug_config: Any) -> bool:
     """Return whether reply-routing trace logging is enabled in agent debug config."""
 
@@ -16,12 +24,8 @@ def is_reply_routing_trace_enabled(debug_config: Any) -> bool:
 
     raw_config = debug_config.get("reply_routing_trace")
     if isinstance(raw_config, dict):
-        return bool(raw_config.get("enabled", False))
-    if isinstance(raw_config, bool):
-        return raw_config
-    if raw_config is None:
-        return False
-    return str(raw_config).strip().lower() in _TRUTHY_STRINGS
+        return _parse_trace_flag(raw_config.get("enabled", False))
+    return _parse_trace_flag(raw_config)
 
 
 def compact_gateway_context(gateway_context: Any) -> dict[str, Any]:

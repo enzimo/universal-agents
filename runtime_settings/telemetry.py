@@ -14,7 +14,7 @@ from ua_kernel.storage_backends import (
 from default_values import ACTIVITY_COLLECTOR_DEFAULTS, OTEL_DEFAULTS, RETENTION_DEFAULTS, STORAGE_DEFAULTS
 from env_secrets import get_env_with_file_fallback
 from runtime_settings.common import _normalized_optional_string
-from runtime_settings.values import _normalize_positive_float
+from runtime_settings.values import _normalize_positive_float, _parse_strict_int
 
 if TYPE_CHECKING:
     from storage.config import StorageSettings
@@ -131,12 +131,7 @@ class ActivityCollectorSettings(BaseModel):
     @field_validator("bind_port", mode="before")
     @classmethod
     def _normalize_bind_port(_cls, value: Any) -> int:
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "activity_collector.bind_port must be an integer."
-            ) from exc
+        parsed = _parse_strict_int(value, field_name="activity_collector.bind_port")
         if parsed < 1 or parsed > 65_535:
             raise ValueError(
                 "activity_collector.bind_port must be between 1 and 65535."
@@ -164,12 +159,9 @@ class ActivityCollectorSettings(BaseModel):
     )
     @classmethod
     def _normalize_int_settings(_cls, value: Any, info: Any) -> int:
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"activity_collector.{info.field_name} must be an integer."
-            ) from exc
+        parsed = _parse_strict_int(
+            value, field_name=f"activity_collector.{info.field_name}"
+        )
         if parsed < 1:
             raise ValueError(
                 f"activity_collector.{info.field_name} must be greater than 0."

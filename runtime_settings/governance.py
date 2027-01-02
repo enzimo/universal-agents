@@ -26,6 +26,7 @@ from custom_messages.contracts.authorization_presentation_mode import (
 from default_values import AUTHORIZATION_DEFAULTS, RETENTION_DEFAULTS, TOOL_POLICY_DEFAULTS
 from runtime_settings.access_workflows import MOVED_WORKFLOW_KEYS
 from runtime_settings.common import _normalized_optional_string
+from runtime_settings.values import _parse_strict_int
 
 # Ten years; larger numbers are almost certainly typing mistakes (and a period
 # that reaches before the year 1 cannot be turned into a date). 0 keeps files.
@@ -45,6 +46,15 @@ class ToolPolicySettings(BaseModel):
     output_retention_days: int = Field(
         default=TOOL_POLICY_DEFAULTS.output_retention_days.value, ge=0, le=MAX_RETENTION_DAYS
     )
+
+    @field_validator("scratch_retention_days", "output_retention_days", mode="before")
+    @classmethod
+    def _validate_retention_days(cls, value: Any, info: Any) -> int:
+        field_name = f"tool_policy.{info.field_name}"
+        parsed = _parse_strict_int(value, field_name=field_name)
+        if parsed < 0 or parsed > MAX_RETENTION_DAYS:
+            raise ValueError(f"{field_name} must be between 0 and {MAX_RETENTION_DAYS}.")
+        return parsed
 
 
 class RowRetentionSettings(BaseModel):
@@ -70,6 +80,21 @@ class RowRetentionSettings(BaseModel):
         ge=0,
         le=MAX_RETENTION_DAYS,
     )
+
+    @field_validator(
+        "quiet_scheduled_runs_days",
+        "audit_history_days",
+        "activity_events_days",
+        "execution_records_days",
+        mode="before",
+    )
+    @classmethod
+    def _validate_row_retention_days(cls, value: Any, info: Any) -> int:
+        field_name = f"retention.{info.field_name}"
+        parsed = _parse_strict_int(value, field_name=field_name)
+        if parsed < 0 or parsed > MAX_RETENTION_DAYS:
+            raise ValueError(f"{field_name} must be between 0 and {MAX_RETENTION_DAYS}.")
+        return parsed
 
 
 class AuthorizationPresentationSettings(BaseModel):

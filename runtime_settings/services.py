@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from default_values import WEB_SERVICES_DEFAULTS
-from runtime_settings.values import _normalize_positive_float
+from runtime_settings.values import _normalize_positive_float, _parse_strict_int
 
 
 def _normalize_internal_service_base_url(
@@ -17,8 +17,14 @@ def _normalize_internal_service_base_url(
     parsed = urlparse(normalized)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"{field_name} must be an absolute http(s) URL.")
-    if parsed.username or parsed.password:
+    if parsed.username or parsed.password or "@" in parsed.netloc:
         raise ValueError(f"{field_name} must not contain embedded credentials.")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_name} has an invalid port.") from exc
+    if port is not None and (port < 1 or port > 65_535):
+        raise ValueError(f"{field_name} port must be between 1 and 65535.")
     if parsed.query or parsed.fragment:
         raise ValueError(f"{field_name} must not contain a query or fragment.")
     return normalized
@@ -207,7 +213,9 @@ class SearXNGServiceSettings(BaseModel):
     @field_validator("default_num_results", mode="before")
     @classmethod
     def _normalize_default_num_results(cls, value: Any) -> int:
-        parsed = int(value)
+        parsed = _parse_strict_int(
+            value, field_name="web_services.searxng.default_num_results"
+        )
         if parsed < 1 or parsed > 30:
             raise ValueError(
                 "web_services.searxng.default_num_results must be between 1 and 30."

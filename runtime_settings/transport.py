@@ -19,7 +19,13 @@ from default_values import (
     QUEUE_SENDERS_AT_CAP,
     TRANSPORT_DEFAULTS,
 )
-from runtime_settings.values import MAX_INT64, whole_number
+from runtime_settings.values import (
+    MAX_INT64,
+    _normalize_finite_float,
+    _normalize_positive_float,
+    _parse_strict_int,
+    whole_number,
+)
 from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 from ua_kernel.nats_endpoints import (
     is_local_nats_endpoint,
@@ -115,7 +121,7 @@ def reject_plaintext_remote_nats_env_vars(env: Mapping[str, str] | None = None) 
     source = os.environ if env is None else env
     raw_url = str(source.get("NATS_URL") or "").strip()
     if raw_url:
-        validate_nats_endpoints_tls_policy((raw_url,), setting_name="NATS_URL")
+        validate_nats_endpoints_tls_policy(split_nats_servers(raw_url), setting_name="NATS_URL")
     raw_servers = str(source.get("NATS_SERVERS") or "").strip()
     if raw_servers:
         validate_nats_endpoints_tls_policy(split_nats_servers(raw_servers), setting_name="NATS_SERVERS")
@@ -125,14 +131,27 @@ def reject_plaintext_remote_nats_config(config: Mapping[str, Any]) -> None:
     """Refuse startup when transport.nats_url or transport.nats_servers names a plaintext non-loopback endpoint."""
 
     transport = config.get("transport")
-    if not isinstance(transport, Mapping):
+    if transport is None:
         return
+    if not isinstance(transport, Mapping):
+        raise ValueError("transport must be a mapping.")
     raw_url = transport.get("nats_url")
-    if isinstance(raw_url, str) and raw_url.strip():
-        validate_nats_endpoints_tls_policy((raw_url.strip(),), setting_name="transport.nats_url")
+    if raw_url is not None:
+        if not isinstance(raw_url, str):
+            raise ValueError("transport.nats_url must be a string.")
+        if raw_url.strip():
+            validate_nats_endpoints_tls_policy(
+                split_nats_servers(raw_url), setting_name="transport.nats_url"
+            )
     raw_servers = transport.get("nats_servers")
-    if isinstance(raw_servers, (list, tuple)):
-        endpoints = [entry.strip() for entry in raw_servers if isinstance(entry, str) and entry.strip()]
+    if raw_servers is not None:
+        if not isinstance(raw_servers, (list, tuple)):
+            raise ValueError("transport.nats_servers must be a list of NATS URLs.")
+        endpoints: list[str] = []
+        for entry in raw_servers:
+            if not isinstance(entry, str):
+                raise ValueError("transport.nats_servers entries must be strings.")
+            endpoints.extend(split_nats_servers(entry))
         if endpoints:
             validate_nats_endpoints_tls_policy(endpoints, setting_name="transport.nats_servers")
 
@@ -520,10 +539,12 @@ class NatsTlsSettings(BaseModel):
 
     @field_validator("ca_cert_path", "client_cert_path", "client_key_path", mode="before")
     @classmethod
-    def _normalize_optional_path(cls, value: Any) -> Optional[str]:
+    def _normalize_optional_path(cls, value: Any, info: Any) -> Optional[str]:
         if value is None:
             return None
-        text = str(value).strip()
+        if not isinstance(value, str):
+            raise ValueError(f"transport.tls.{info.field_name} must be a string path.")
+        text = value.strip()
         return text or None
 
     @model_validator(mode="after")
@@ -570,6 +591,35 @@ class TransportSettings(BaseModel):
 
         return whole_number(value, name="transport.replicas", least=1, most=MAX_JETSTREAM_REPLICAS)
 
+    @field_validator("ack_wait_seconds", "process_consumer_inactive_threshold_seconds", mode="before")
+    @classmethod
+    def _validate_positive_seconds(cls, value: Any, info: Any) -> float:
+        return _normalize_positive_float(value, field_name=f"transport.{info.field_name}")
+
+    @field_validator("duplicate_window_seconds", mode="before")
+    @classmethod
+    def _validate_duplicate_window_seconds(cls, value: Any) -> float:
+        return _normalize_finite_float(
+            value, field_name="transport.duplicate_window_seconds", ge=0
+        )
+
+    @field_validator("work_max_age_seconds", mode="before")
+    @classmethod
+    def _validate_work_max_age_seconds(cls, value: Any) -> Optional[float]:
+        if value in (None, ""):
+            return None
+        return _normalize_finite_float(
+            value, field_name="transport.work_max_age_seconds", ge=0
+        )
+
+    @field_validator("max_deliver", mode="before")
+    @classmethod
+    def _validate_max_deliver(cls, value: Any) -> int:
+        parsed = _parse_strict_int(value, field_name="transport.max_deliver")
+        if parsed != -1 and parsed < 1:
+            raise ValueError("transport.max_deliver must be -1 (unlimited) or >= 1.")
+        return parsed
+
     @field_validator("type")
     @classmethod
     def _validate_type(cls, value: str) -> str:
@@ -581,9 +631,13 @@ class TransportSettings(BaseModel):
     @model_validator(mode="after")
     def _validate_remote_tls_policy(self) -> "TransportSettings":
         if self.nats_url and self.nats_url.strip():
-            validate_nats_endpoints_tls_policy((self.nats_url.strip(),), setting_name="transport.nats_url")
+            validate_nats_endpoints_tls_policy(
+                split_nats_servers(self.nats_url), setting_name="transport.nats_url"
+            )
         if self.nats_servers:
-            validate_nats_endpoints_tls_policy(self.nats_servers, setting_name="transport.nats_servers")
+            expanded = [item for entry in self.nats_servers for item in split_nats_servers(entry)]
+            if expanded:
+                validate_nats_endpoints_tls_policy(expanded, setting_name="transport.nats_servers")
         return self
 
 

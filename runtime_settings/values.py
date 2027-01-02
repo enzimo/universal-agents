@@ -3,20 +3,54 @@
 from __future__ import annotations
 import copy
 import math
+import re
 from typing import Any, Optional, Dict
 from default_values import AUTHORIZATION_DEFAULTS
 
+_STRICT_INT_RE = re.compile(r"^[+-]?[0-9]+$")
 
-def _normalize_positive_float(value: Any, *, field_name: str) -> float:
+
+def _normalize_finite_float(
+    value: Any,
+    *,
+    field_name: str,
+    gt: Optional[float] = None,
+    ge: Optional[float] = None,
+    le: Optional[float] = None,
+) -> float:
     if isinstance(value, bool):
         raise ValueError(f"{field_name} must be a number.")
     try:
         parsed = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{field_name} must be a number.") from exc
-    if not math.isfinite(parsed) or parsed <= 0:
-        raise ValueError(f"{field_name} must be a finite number greater than 0.")
+    if not math.isfinite(parsed):
+        raise ValueError(f"{field_name} must be a finite number.")
+    if gt is not None and parsed <= gt:
+        raise ValueError(f"{field_name} must be a finite number greater than {gt:g}.")
+    if ge is not None and parsed < ge:
+        raise ValueError(f"{field_name} must be a finite number at least {ge:g}.")
+    if le is not None and parsed > le:
+        raise ValueError(f"{field_name} must be a finite number at most {le:g}.")
     return parsed
+
+
+def _normalize_positive_float(value: Any, *, field_name: str) -> float:
+    return _normalize_finite_float(value, field_name=field_name, gt=0)
+
+
+def _parse_strict_int(value: Any, *, field_name: str) -> int:
+    """Parse an exact integer (int or ASCII integer string), rejecting bools and floats."""
+
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if _STRICT_INT_RE.fullmatch(stripped):
+            return int(stripped)
+    raise ValueError(f"{field_name} must be an integer.")
 
 
 # The largest value NATS takes for a stream's byte limit or message counts (signed 64-bit).
@@ -51,10 +85,7 @@ def _normalize_positive_int(
     min_value: int = 1,
     max_value: Optional[int] = None,
 ) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field_name} must be an integer.") from exc
+    parsed = _parse_strict_int(value, field_name=field_name)
     if parsed < min_value:
         if min_value == 1:
             raise ValueError(f"{field_name} must be greater than 0.")

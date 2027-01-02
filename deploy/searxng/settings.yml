@@ -12,4 +12,6 @@ server:
   # The container overrides this placeholder from SEARXNG_SECRET at runtime.
   secret_key: "ultrasecretkey"
   limiter: false
-  image_proxy: true
+  # Agent clients consume JSON search results; keep the image proxy off so
+  # SearXNG cannot be used as an HTTP proxy into external or internal networks.
+  image_proxy: false

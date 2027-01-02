@@ -12,6 +12,11 @@ from ua_kernel.model_request_options import (
 )
 from default_values import EMBEDDING_DEFAULTS, LLM_DEFAULTS
 from runtime_settings.common import _merge_missing_defaults, _normalized_optional_string
+from runtime_settings.values import (
+    _normalize_finite_float,
+    _normalize_positive_float,
+    _parse_strict_int,
+)
 
 
 class OpenAICodexModelDiscoverySettings(BaseModel):
@@ -35,7 +40,10 @@ class OpenAICodexModelDiscoverySettings(BaseModel):
     def _normalize_cache_ttl_seconds(cls, value: Any) -> int:
         if value in (None, ""):
             return 3600
-        return max(0, int(value))
+        return max(
+            0,
+            _parse_strict_int(value, field_name="openai_codex.model_discovery.cache_ttl_seconds"),
+        )
 
 
 class OpenAICodexSettings(BaseModel):
@@ -62,14 +70,19 @@ class OpenAICodexSettings(BaseModel):
     def _normalize_refresh_skew_seconds(cls, value: Any) -> int:
         if value in (None, ""):
             return 120
-        return max(0, int(value))
+        return max(
+            0, _parse_strict_int(value, field_name="openai_codex.refresh_skew_seconds")
+        )
 
     @field_validator("refresh_timeout_seconds", mode="before")
     @classmethod
     def _normalize_refresh_timeout_seconds(cls, value: Any) -> float:
         if value in (None, ""):
             return 20.0
-        return max(5.0, float(value))
+        parsed = _normalize_finite_float(
+            value, field_name="openai_codex.refresh_timeout_seconds"
+        )
+        return max(5.0, parsed)
 
 
 class XAIOAuthSettings(BaseModel):
@@ -98,10 +111,18 @@ class XAIOAuthSettings(BaseModel):
             raise ValueError(
                 "xai_oauth.base_url must use HTTPS on x.ai or an x.ai subdomain."
             )
-        if parsed.username or parsed.password:
+        if parsed.username or parsed.password or "@" in parsed.netloc:
             raise ValueError(
                 "xai_oauth.base_url must not contain embedded credentials."
             )
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("xai_oauth.base_url has an invalid port.") from exc
+        if port is not None and (port < 1 or port > 65_535):
+            raise ValueError("xai_oauth.base_url port must be between 1 and 65535.")
+        if parsed.query or parsed.fragment:
+            raise ValueError("xai_oauth.base_url must not contain a query or fragment.")
         return normalized
 
     @field_validator("auth_store_path", mode="before")
@@ -114,14 +135,19 @@ class XAIOAuthSettings(BaseModel):
     def _normalize_refresh_skew_seconds(cls, value: Any) -> int:
         if value in (None, ""):
             return int(LLM_DEFAULTS.xai_oauth.value["refresh_skew_seconds"])
-        return max(0, int(value))
+        return max(
+            0, _parse_strict_int(value, field_name="xai_oauth.refresh_skew_seconds")
+        )
 
     @field_validator("refresh_timeout_seconds", mode="before")
     @classmethod
     def _normalize_refresh_timeout_seconds(cls, value: Any) -> float:
         if value in (None, ""):
             return float(LLM_DEFAULTS.xai_oauth.value["refresh_timeout_seconds"])
-        return max(5.0, float(value))
+        parsed = _normalize_finite_float(
+            value, field_name="xai_oauth.refresh_timeout_seconds"
+        )
+        return max(5.0, parsed)
 
 
 class PromptCachingSettings(BaseModel):
@@ -203,9 +229,7 @@ class System1Settings(BaseModel):
     def _normalize_timeout_ms(cls, value: Any) -> int:
         if value in (None, ""):
             return int(LLM_DEFAULTS.system1.value["timeout_ms"])
-        if isinstance(value, bool):
-            raise ValueError("llm.system1.timeout_ms must be an integer.")
-        parsed = int(value)
+        parsed = _parse_strict_int(value, field_name="llm.system1.timeout_ms")
         if not (SYSTEM1_TIMEOUT_MS_MIN <= parsed <= SYSTEM1_TIMEOUT_MS_MAX):
             raise ValueError(
                 f"llm.system1.timeout_ms must be between {SYSTEM1_TIMEOUT_MS_MIN} "
@@ -218,9 +242,7 @@ class System1Settings(BaseModel):
     def _normalize_post_turn_timeout_ms(cls, value: Any) -> int:
         if value in (None, ""):
             return int(LLM_DEFAULTS.system1.value["post_turn_timeout_ms"])
-        if isinstance(value, bool):
-            raise ValueError("llm.system1.post_turn_timeout_ms must be an integer.")
-        parsed = int(value)
+        parsed = _parse_strict_int(value, field_name="llm.system1.post_turn_timeout_ms")
         if not (
             SYSTEM1_POST_TURN_TIMEOUT_MS_MIN
             <= parsed
@@ -238,9 +260,9 @@ class System1Settings(BaseModel):
     def _normalize_worker_compression_timeout_ms(cls, value: Any) -> int:
         if value in (None, ""):
             return int(LLM_DEFAULTS.system1.value["worker_compression_timeout_ms"])
-        if isinstance(value, bool):
-            raise ValueError("llm.system1.worker_compression_timeout_ms must be an integer.")
-        parsed = int(value)
+        parsed = _parse_strict_int(
+            value, field_name="llm.system1.worker_compression_timeout_ms"
+        )
         if not (
             SYSTEM1_WORKER_COMPRESSION_TIMEOUT_MS_MIN
             <= parsed
@@ -315,31 +337,43 @@ class AgentTypeLLMOverrideSettings(BaseModel):
             copy.deepcopy(LLM_DEFAULTS.failover.value),
         )
 
-    @field_validator("reasoning_trace_retention_messages")
+    @field_validator("temperature", mode="before")
     @classmethod
-    def _validate_reasoning_trace_retention_messages(
-        cls, value: Optional[int]
+    def _validate_temperature(cls, value: Any) -> Optional[float]:
+        if value in (None, ""):
+            return None
+        return _normalize_finite_float(value, field_name="temperature")
+
+    @field_validator(
+        "context_window_tokens",
+        "max_output_tokens",
+        "reasoning_trace_retention_messages",
+        mode="before",
+    )
+    @classmethod
+    def _validate_optional_positive_ints(
+        cls, value: Any, info: ValidationInfo
     ) -> Optional[int]:
-        if value is not None and value < 1:
-            raise ValueError(
-                "reasoning_trace_retention_messages must be >= 1 when provided."
-            )
-        return value
+        if value in (None, ""):
+            return None
+        parsed = _parse_strict_int(value, field_name=str(info.field_name))
+        if parsed < 1:
+            raise ValueError(f"{info.field_name} must be >= 1 when provided.")
+        return parsed
 
     @field_validator(
         "request_timeout_seconds",
         "stream_idle_timeout_seconds",
         "model_call_timeout_seconds",
+        mode="before",
     )
     @classmethod
     def _validate_positive_timeouts(
-        cls, value: Optional[float], info: ValidationInfo
+        cls, value: Any, info: ValidationInfo
     ) -> Optional[float]:
-        if value is not None and value <= 0:
-            raise ValueError(
-                f"{info.field_name} must be greater than 0 when provided."
-            )
-        return value
+        if value in (None, ""):
+            return None
+        return _normalize_positive_float(value, field_name=str(info.field_name))
 
 
 class InstanceEmbeddingSettings(BaseModel):
@@ -376,14 +410,17 @@ class InstanceEmbeddingSettings(BaseModel):
     def _normalize_dimensions(cls, value: Any) -> Optional[int]:
         if value in (None, ""):
             return None
-        return int(value)
+        parsed = _parse_strict_int(value, field_name="embedding.dimensions")
+        if parsed < 1:
+            raise ValueError("embedding.dimensions must be >= 1 when provided.")
+        return parsed
 
     @field_validator("timeout_seconds", mode="before")
     @classmethod
     def _normalize_timeout_seconds(cls, value: Any) -> Optional[float]:
         if value in (None, ""):
             return None
-        return float(value)
+        return _normalize_positive_float(value, field_name="embedding.timeout_seconds")
 
 
 class InstanceLLMSettings(BaseModel):
@@ -464,7 +501,7 @@ class InstanceLLMSettings(BaseModel):
     def _normalize_temperature(cls, value: Any) -> Optional[float]:
         if value in (None, ""):
             return None
-        return float(value)
+        return _normalize_finite_float(value, field_name="llm.temperature")
 
     @field_validator(
         "context_window_tokens",
@@ -473,21 +510,15 @@ class InstanceLLMSettings(BaseModel):
         mode="before",
     )
     @classmethod
-    def _normalize_optional_ints(cls, value: Any) -> Optional[int]:
+    def _normalize_optional_ints(
+        cls, value: Any, info: ValidationInfo
+    ) -> Optional[int]:
         if value in (None, ""):
             return None
-        return int(value)
-
-    @field_validator("reasoning_trace_retention_messages")
-    @classmethod
-    def _validate_reasoning_trace_retention_messages(
-        cls, value: Optional[int]
-    ) -> Optional[int]:
-        if value is not None and value < 1:
-            raise ValueError(
-                "reasoning_trace_retention_messages must be >= 1 when provided."
-            )
-        return value
+        parsed = _parse_strict_int(value, field_name=f"llm.{info.field_name}")
+        if parsed < 1:
+            raise ValueError(f"{info.field_name} must be >= 1 when provided.")
+        return parsed
 
     @field_validator(
         "request_timeout_seconds",
@@ -499,12 +530,7 @@ class InstanceLLMSettings(BaseModel):
     def _normalize_positive_timeouts(cls, value: Any, info: ValidationInfo) -> float:
         if value in (None, ""):
             return float(getattr(LLM_DEFAULTS, str(info.field_name)).value)
-        normalized = float(value)
-        if normalized <= 0:
-            raise ValueError(
-                f"{info.field_name} must be greater than 0 when provided."
-            )
-        return normalized
+        return _normalize_positive_float(value, field_name=str(info.field_name))
 
     @model_validator(mode="after")
     def _validate_reasoning_summary_transport(self) -> "InstanceLLMSettings":

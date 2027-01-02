@@ -5,6 +5,7 @@ from typing import Any, Optional
 from pydantic import BaseModel, field_validator
 from default_values import VOICE_DEFAULTS
 from runtime_settings.common import _normalized_optional_string
+from runtime_settings.values import _normalize_positive_float, _parse_strict_int
 
 
 class VoiceSettings(BaseModel):
@@ -62,16 +63,13 @@ class VoiceSettings(BaseModel):
         "connect_timeout_seconds", "request_timeout_seconds", mode="before"
     )
     @classmethod
-    def _normalize_timeout(cls, value: Any) -> float:
-        parsed = float(value)
-        if parsed <= 0:
-            raise ValueError("voice timeouts must be greater than zero.")
-        return parsed
+    def _normalize_timeout(cls, value: Any, info: Any) -> float:
+        return _normalize_positive_float(value, field_name=f"voice.{info.field_name}")
 
     @field_validator("tts_sample_rate", mode="before")
     @classmethod
     def _validate_tts_sample_rate(cls, value: Any) -> int:
-        parsed = int(value)
+        parsed = _parse_strict_int(value, field_name="voice.tts_sample_rate")
         if parsed not in {8000, 16000, 22050, 24000, 44100, 48000}:
             raise ValueError(
                 "voice.tts_sample_rate must be one of 8000, 16000, 22050, 24000, 44100, or 48000."
@@ -81,9 +79,9 @@ class VoiceSettings(BaseModel):
     @field_validator("tts_bit_rate", mode="before")
     @classmethod
     def _normalize_optional_int(cls, value: Any) -> Optional[int]:
-        if value is None or str(value).strip() == "":
+        if value is None or (isinstance(value, str) and value.strip() == ""):
             return None
-        parsed = int(value)
+        parsed = _parse_strict_int(value, field_name="voice.tts_bit_rate")
         if parsed <= 0:
             raise ValueError("voice.tts_bit_rate must be greater than zero when set.")
         return parsed

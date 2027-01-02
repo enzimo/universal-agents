@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, field_validator
 from ua_kernel.skill_urls import normalize_external_skill_repository_urls
 from default_values import WORKSPACE_DEFAULTS
 from runtime_settings.skill_assessment import SkillSemanticReviewSettings
+from runtime_settings.values import _parse_strict_int
 
 
 class WorkspaceSkillInstallationSettings(BaseModel):
@@ -29,16 +30,18 @@ class WorkspaceSkillInstallationSettings(BaseModel):
     @classmethod
     def _normalize_scanner_executable(cls, value: Any) -> str:
         normalized = str(value or "").strip()
-        if not normalized:
+        if not normalized or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized):
             raise ValueError(
-                "workspace.skill_installation.scanner_executable must not be empty"
+                "workspace.skill_installation.scanner_executable must not be empty or contain control characters"
             )
         return normalized
 
     @field_validator("scanner_timeout_seconds", mode="before")
     @classmethod
     def _validate_scanner_timeout(cls, value: Any) -> int:
-        parsed = int(value)
+        parsed = _parse_strict_int(
+            value, field_name="workspace.skill_installation.scanner_timeout_seconds"
+        )
         if parsed < 10 or parsed > 900:
             raise ValueError(
                 "workspace.skill_installation.scanner_timeout_seconds must be between 10 and 900"
@@ -48,7 +51,9 @@ class WorkspaceSkillInstallationSettings(BaseModel):
     @field_validator("safe_max_score", mode="before")
     @classmethod
     def _validate_safe_max_score(cls, value: Any) -> int:
-        parsed = int(value)
+        parsed = _parse_strict_int(
+            value, field_name="workspace.skill_installation.safe_max_score"
+        )
         if parsed < 0 or parsed > 20:
             raise ValueError(
                 "workspace.skill_installation.safe_max_score must be between 0 and 20"
@@ -58,7 +63,9 @@ class WorkspaceSkillInstallationSettings(BaseModel):
     @field_validator("plan_ttl_seconds", mode="before")
     @classmethod
     def _validate_plan_ttl(cls, value: Any) -> int:
-        parsed = int(value)
+        parsed = _parse_strict_int(
+            value, field_name="workspace.skill_installation.plan_ttl_seconds"
+        )
         if parsed < 60 or parsed > 86400:
             raise ValueError(
                 "workspace.skill_installation.plan_ttl_seconds must be between 60 and 86400"
@@ -68,7 +75,9 @@ class WorkspaceSkillInstallationSettings(BaseModel):
     @field_validator("max_repository_bytes", mode="before")
     @classmethod
     def _validate_repository_limit(cls, value: Any) -> int:
-        parsed = int(value)
+        parsed = _parse_strict_int(
+            value, field_name="workspace.skill_installation.max_repository_bytes"
+        )
         if parsed < 1024 * 1024 or parsed > 1024 * 1024 * 1024:
             raise ValueError(
                 "workspace.skill_installation.max_repository_bytes must be between 1 MiB and 1 GiB"

@@ -38,6 +38,7 @@ from runtime_settings.transport import (
     reject_plaintext_remote_nats_config,
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
+    split_nats_servers,
 )
 from runtime_settings.interactive_apps import (
     default_photon_app_config,
@@ -191,14 +192,12 @@ def _apply_env_overrides(
     config["transport"]["type"] = TRANSPORT_DEFAULTS.type.value
     if not ignore_nats_env:
         if env_value := os.getenv("NATS_URL"):
-            config["transport"]["nats_url"] = env_value
-            config["transport"]["nats_servers"] = [env_value]
+            endpoints = split_nats_servers(env_value)
+            if endpoints:
+                config["transport"]["nats_url"] = endpoints[0]
+                config["transport"]["nats_servers"] = endpoints
         if env_value := os.getenv("NATS_SERVERS"):
-            config["transport"]["nats_servers"] = [
-                item.strip()
-                for item in os.getenv("NATS_SERVERS", "").split(",")
-                if item.strip()
-            ]
+            config["transport"]["nats_servers"] = split_nats_servers(env_value)
     if env_value := os.getenv("NATS_NAME"):
         config["transport"]["nats_name"] = env_value
     if env_value := os.getenv("NATS_SUBJECT_PREFIX"):
@@ -410,9 +409,10 @@ def _apply_env_overrides(
     if env_value := os.getenv(
         "SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_FALLBACK_TO_FILES"
     ):
-        credential_state_backend["fallback_to_files"] = os.getenv(
-            "SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_FALLBACK_TO_FILES", ""
-        ).strip().lower() in {"1", "true", "yes", "on"}
+        credential_state_backend["fallback_to_files"] = parse_bool_env_value(
+            "SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_FALLBACK_TO_FILES",
+            env_value,
+        )
     if credential_state_backend:
         config["security_layer"]["credential_state_backend"] = credential_state_backend
     credential_catalog = dict(config["security_layer"].get("credential_catalog") or {})
@@ -450,12 +450,7 @@ def _apply_env_overrides(
         if raw_value is None or raw_value == "":
             continue
         if config_key in {"enabled", "manage_service", "auto_initialize"}:
-            sealbox[config_key] = raw_value.strip().lower() in {
-                "1",
-                "true",
-                "yes",
-                "on",
-            }
+            sealbox[config_key] = parse_bool_env_value(env_key, raw_value)
         else:
             sealbox[config_key] = raw_value
     if sealbox:
@@ -566,33 +561,22 @@ def _apply_env_overrides(
     if env_value := os.getenv("ACTIVITY_COLLECTOR_MAX_BUFFERED_EVENTS"):
         config["activity_collector"]["max_buffered_events"] = int(env_value)
     if env_value := os.getenv("ACTIVITY_COLLECTOR_DROP_WHEN_UNAVAILABLE"):
-        config["activity_collector"]["drop_when_unavailable"] = (
-            env_value.strip().lower() in {"1", "true", "yes", "on"}
+        config["activity_collector"]["drop_when_unavailable"] = parse_bool_env_value(
+            "ACTIVITY_COLLECTOR_DROP_WHEN_UNAVAILABLE", env_value
         )
     if env_value := os.getenv("ACTIVITY_COLLECTOR_INGEST_TOKEN_ENV_VAR"):
         config["activity_collector"]["ingest_token_env_var"] = env_value
 
     if env_value := os.getenv("OTEL_ENABLED"):
-        config["otel"]["enabled"] = env_value.strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
+        config["otel"]["enabled"] = parse_bool_env_value("OTEL_ENABLED", env_value)
     if env_value := os.getenv("OTEL_ENABLE_TRACES"):
-        config["otel"]["enable_traces"] = env_value.strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
+        config["otel"]["enable_traces"] = parse_bool_env_value(
+            "OTEL_ENABLE_TRACES", env_value
+        )
     if env_value := os.getenv("OTEL_ENABLE_METRICS"):
-        config["otel"]["enable_metrics"] = env_value.strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
+        config["otel"]["enable_metrics"] = parse_bool_env_value(
+            "OTEL_ENABLE_METRICS", env_value
+        )
     if env_value := os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"):
         config["otel"]["otlp_endpoint"] = env_value
     if env_value := os.getenv("OTEL_SERVICE_NAME"):
