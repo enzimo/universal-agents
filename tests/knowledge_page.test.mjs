@@ -391,7 +391,7 @@ test("a personal page says who may hear about it, and the person decides with on
   await openDeploys(f);
   assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-mark").length, 0);
 
-  await openDeploys(f, { space: "personal", sensitivity: "sensitive", marked_by: "agent" });
+  await openDeploys(f, { space: "personal", sensitivity: "sensitive", marked_by: "agent", record_digest: "0f1e" });
   const row = byClass(f.nodes["knowledge-viewer"], "knowledge-mark")[0];
   assert.match(row.textContent, /Sensitive · suggested/);
   assert.deepEqual(buttonLabels(row), ["Keep sensitive", "Fine to mention"]);
@@ -399,7 +399,7 @@ test("a personal page says who may hear about it, and the person decides with on
   const request = await answer(f.requests, `${KNOWLEDGE_API}/pages/personal/deploys/mark`, jsonResponse({
     status: "ok", page: detail({ space: "personal", sensitivity: "ordinary", marked_by: "person" }),
   }));
-  assert.deepEqual(request.body, { session_key: "sess_1", sensitivity: "ordinary", base_revision: 2 });
+  assert.deepEqual(request.body, { session_key: "sess_1", sensitivity: "ordinary", record_digest: "0f1e" });
   assert.match(f.nodes["knowledge-viewer"].textContent, /Fine to mention in groups/);
 
   await openDeploys(f, { space: "personal", status: "archived" });

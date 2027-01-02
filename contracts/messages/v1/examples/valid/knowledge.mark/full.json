@@ -47,9 +47,9 @@
     "request_id": "kb_archive_full_mark",
     "space": "personal",
     "page": "house-sale",
-    "seen_version": "3",
-    "sensitivity": "sensitive"
+    "sensitivity": "sensitive",
+    "record_digest": "0f1e2d3c4b5a6978"
   },
-  "body_digest": "WgocUfwRPmd-ftTGGyrM933642SjrQcksauIPPT43_Y",
-  "signature": "0PsDciLY7hESSVnkBDtRnr_kpIqjzU2P7__0Uh0iFFk1lB7cJ6iyvVrmT-p7tUmP0KgejuR6uWc0Io-W8O2wCQ"
+  "body_digest": "A8tmCzH7pOi7VFxb5c5UZD3xfVNBdaojReDCx6vRj5I",
+  "signature": "fdY2Vclwl3_BusdLvpRhf0Ad1_RrYzf64A3frf-m9uEQ8ix_66JsZi9GcclSy68_Z0D2RRWO0oAoGCVRC-vOAg"
 }

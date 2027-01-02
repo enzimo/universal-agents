@@ -145,7 +145,7 @@ def _revert_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
 def _mark_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
     if payload.space != "personal" or payload.sensitivity is None:
         raise KnowledgeRequestNotSent("Only your personal pages can be marked, as sensitive or as fine to mention.")
-    return {**_page_of(payload), "seen_version": str(payload.base_revision), "sensitivity": payload.sensitivity}
+    return {**_page_of(payload), "record_digest": payload.record_digest, "sensitivity": payload.sensitivity}
 
 
 def _publish_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
@@ -279,6 +279,7 @@ class _Views:
             created_at_utc=page["created_at"],
             frozen_until_utc=page.get("frozen_until", ""),
             shown_revision=int(page.get("shown_revision", 0)),
+            record_digest=page.get("record_digest", ""),
             last_editor=self.editor(shown_by),
             backlinks=[self.summary(linked) for linked in page["backlinks"]],
             open_notes=[self.note(note) for note in page["open_notes"]],

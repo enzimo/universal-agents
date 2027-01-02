@@ -616,6 +616,8 @@ class KnowledgeCommandPayload(BaseModel):
     note: str = Field(default="", max_length=50000)
     # mark: what the person decided about one of their personal pages.
     sensitivity: Optional[Literal["sensitive", "ordinary"]] = None
+    # mark: the page as the person was shown it (``KnowledgePageDetailPayload.record_digest``).
+    record_digest: str = Field(default="", max_length=64)
     # The person saw the review flags and chose to save anyway.
     confirm_review: bool = False
     contribution_id: str = Field(default="", max_length=240)
@@ -695,6 +697,8 @@ class KnowledgePageDetailPayload(KnowledgePageSummaryPayload):
     open_notes: List[KnowledgeNotePayload] = Field(default_factory=list)
     # The person's own pending proposals for this page.
     pending_contributions: int = Field(default=0, ge=0)
+    # The page's current text and open notes, to send back when marking it; personal pages only.
+    record_digest: str = ""
     # Where the ``[[links]]`` in the shown text lead.
     links: List[KnowledgeLinkPayload] = Field(default_factory=list)
     # The merged page's name the request used when it led here (``team/old-name``).

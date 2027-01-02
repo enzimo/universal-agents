@@ -1864,9 +1864,10 @@ plus task history:
       The catalog, search results, page reads and backlinks show it. New text or
       a new note sends an `ordinary` page back to review unless the person both
       marked it and wrote the text, and a merged page keeps the more careful mark.
-      Agents name the `record_digest` they listed (revision and open notes) and
-      people the revision they were shown, so nobody marks text they have not
-      seen. People mark a page in both Knowledge views (`knowledge.mark`,
+      Restoring an earlier revision and saving an Ask conversation again count as
+      text agents wrote. A mark names the `record_digest` the agent listed or the
+      person was shown (revision and open notes), so nobody marks text they have
+      not seen. A topic's name is labelled when it holds a sensitive page. People mark a page in both Knowledge views (`knowledge.mark`,
       protocol 1.11, gateway only). Team pages have no mark: the team reads them.
     - *Not covered:* earlier-thread hints and running work carry no mark.
   - **Version-bound derived summaries and background summarizing.**

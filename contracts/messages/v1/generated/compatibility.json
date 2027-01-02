@@ -6,7 +6,7 @@
     "minors": "any; a newer minor's unknown optional fields are ignored"
   },
   "authority_token_domain": "universal-agents/authority-token/v1",
-  "contract_sha256": "eb0be87960fd74b062ce3abcef9ef2abe7abbdd8d0c51b7878c7ea6961c1bcd7",
+  "contract_sha256": "0170e24e1b44f8c79822c1d014184513fbe3e4e98cc068098e29d4882e4a8b83",
   "kinds": [
     "access.decision",
     "access.request",

@@ -1283,10 +1283,10 @@ export function createKnowledgeApiClient({
         "The page was not archived.",
         { signal },
       ),
-    markPage: (space, slug, { sensitivity, base_revision }, { signal } = {}) =>
+    markPage: (space, slug, { sensitivity, record_digest }, { signal } = {}) =>
       postJson(
         encodePagePath(space, slug, "/mark"),
-        { sensitivity, base_revision },
+        { sensitivity, record_digest },
         "The page was not marked.",
         { signal },
       ),

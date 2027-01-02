@@ -268,6 +268,8 @@ def _read_payload(view: PageView) -> dict[str, Any]:
         payload.update(
             {
                 "viewing_revision": shown.revision,
+                # The mark was decided about the current text, not about this earlier one.
+                **({"sensitive": True} if view.page.space is KnowledgeSpace.PERSONAL else {}),
                 "title": shown.title,
                 "summary": shown.summary,
                 "tags": list(shown.tags),
@@ -385,7 +387,8 @@ def knowledge_history(page: str, limit: int = 10) -> str | dict[str, Any]:
         return {
             "ok": True,
             "page": current.reference(),
-            **({"sensitive": current.sensitive} if current.space is KnowledgeSpace.PERSONAL else {}),
+            # Change summaries describe earlier texts, which the page's mark says nothing about.
+            **({"sensitive": True} if current.space is KnowledgeSpace.PERSONAL else {}),
             "current_revision": current.revision,
             "revisions": [
                 {

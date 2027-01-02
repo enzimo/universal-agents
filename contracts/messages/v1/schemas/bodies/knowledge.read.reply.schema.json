@@ -267,6 +267,11 @@
                 "agent"
               ],
               "description": "Who set the mark; sent together with sensitivity."
+            },
+            "record_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{16}$",
+              "description": "What a knowledge.mark of this personal page answers: its current text and open notes. Left out for team pages."
             }
           },
           "required": [

@@ -15,10 +15,11 @@ from types import SimpleNamespace
 import pytest
 
 from custom_agents import memory_marks as marks_runtime
-from custom_agents.context_engine.kb_catalog import load_knowledge_catalog_snapshot
+from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig, load_knowledge_catalog_snapshot
 from custom_agents.context_engine.layer2_snapshot import (
     _diff_against_effective,
     build_layer2_snapshot_document,
+    render_context_deltas,
     render_layer2_snapshot,
 )
 from custom_agents.context_engine.dream_context import build_dream_topic_map_snapshot
@@ -33,7 +34,7 @@ from storage.knowledge_repository import MARK_EXCERPT_CHARS, create_knowledge_re
 from tests.knowledge_support import BACKENDS, NOW, TEAM, knowledge_storage, person
 from tests.knowledge_support import agent as agent_actor
 from tests.test_memory_sensitivity import _notices
-from tests.test_dream_topic_repository import _seed_topic_for_test
+from tests.test_dream_topic_repository import TEAM as TOPIC_TEAM, _seed_topic_for_test
 from tests.test_memory_tools import agent, call  # noqa: F401 - the shared agent fixture
 from tests.test_strands_user_scope_tools import _signed_task_contexts  # noqa: F401 - signing keys
 from tests.test_team_knowledge import team  # noqa: F401 - the gateway and team services on one store
@@ -64,8 +65,18 @@ def _key(name="house-sale", space=KnowledgeSpace.PERSONAL) -> PageKey:
     return PageKey(TEAM, space, "ann" if space is KnowledgeSpace.PERSONAL else "", name)
 
 
-def _set(store, value, by="agent", name="house-sale", **seen):
-    return store.set_page_sensitivity(_key(name), value, set_by=by, now=NOW, **seen)
+def _set(store, value, by="agent", name="house-sale", seen=None):
+    """Mark the page as it is now, or as it was when ``seen`` was listed."""
+
+    page = store.get_page(_key(name))
+    return store.set_page_sensitivity(
+        _key(name), value, set_by=by, now=NOW, record_digest=seen or store.page_mark_digest(page)
+    )
+
+
+def _person_marks(service, value, name="house-sale"):
+    digest = service.mark_digest(service.read(ANN, f"personal/{name}").page)
+    return service.mark(ANN, f"personal/{name}", value, record_digest=digest)
 
 
 def _mark(store, name="house-sale"):
@@ -115,31 +126,65 @@ def test_an_agent_never_changes_the_persons_mark_or_calls_a_sensitive_page_ordin
     _set(store, "sensitive")
     with pytest.raises(PersonChoseMarkError):
         _set(store, "ordinary")
-    assert service.mark(ANN, "personal/house-sale", "ordinary", base_revision=1).sensitivity_set_by == "person"
+    assert _person_marks(service, "ordinary").sensitivity_set_by == "person"
     with pytest.raises(PersonChoseMarkError, match="The person marked it ordinary"):
         _set(store, "sensitive")
     with pytest.raises(KnowledgeError):
-        service.mark(HELPER, "personal/house-sale", "sensitive", base_revision=1)
+        service.mark(HELPER, "personal/house-sale", "sensitive", record_digest="x")
     assert _mark(store) == ("ordinary", "person")
 
 
-def test_nobody_marks_text_they_have_not_seen(store, service) -> None:
-    _write(service, ANN)
+@pytest.mark.parametrize("change", ["note", "text"])
+def test_nobody_marks_a_text_or_note_they_have_not_seen(store, service, change) -> None:
+    page = _write(service, ANN)
     [listed] = store.list_personal_page_marks(team_id=TEAM, owner_person_id="ann")
-    service.add_note(HELPER, "personal/house-sale", "The buyer is a colleague.")
-    with pytest.raises(KnowledgeError) as noted:
-        _set(store, "ordinary", record_digest=listed.record_digest)
-    _write(service, HELPER, body="Sold.", base=1)
-    with pytest.raises(KnowledgeError) as edited:
-        service.mark(ANN, "personal/house-sale", "ordinary", base_revision=1)
-    assert noted.value.code == edited.value.code == CODE_CONFLICT and _mark(store) == (None, None)
+    shown = service.mark_digest(page)
+    assert listed.record_digest == shown
+    if change == "note":
+        service.add_note(HELPER, "personal/house-sale", "Ann sells because of the divorce.")
+    else:
+        _write(service, HELPER, body="Sold.", base=1)
+    for mark in (lambda: _set(store, "ordinary", seen=shown),
+                 lambda: service.mark(ANN, "personal/house-sale", "ordinary", record_digest=shown)):
+        with pytest.raises(KnowledgeError) as refused:
+            mark()
+        assert refused.value.code == CODE_CONFLICT
+    assert _mark(store) == (None, None)
+
+
+def test_a_page_open_under_its_old_name_cannot_mark_the_page_it_was_merged_into(store, service) -> None:
+    _write(service, ANN, "diagnosis", "Coeliac.")
+    _write(service, ANN, "recipes", "Pasta.")
+    recipes = _write(service, ANN, "recipes", "Pasta again.", base=1)
+    shown = service.mark_digest(recipes)
+    _set(store, "sensitive", name="diagnosis")
+    service.merge(ANN, "personal/recipes", "personal/diagnosis", DraftInput(body="Both."), base_revision=1, source_revision=2)
+    with pytest.raises(KnowledgeError) as refused:
+        service.mark(ANN, "personal/recipes", "ordinary", record_digest=shown)
+    assert refused.value.code == CODE_CONFLICT and _mark(store, "diagnosis") == ("sensitive", "agent")
+
+
+def test_text_agents_wrote_is_reviewed_again_when_the_person_stores_it(store, service) -> None:
+    from tests.test_knowledge_service_ask_conversations import _saved_draft
+
+    _write(service, HELPER, "work", "Ann was sacked.")
+    _write(service, ANN, "work", "Clean.", base=1)
+    _person_marks(service, "ordinary", "work")
+    service.revert(ANN, "personal/work", to_revision=1, base_revision=2, reason="Back")
+    assert _mark(store, "work") == (None, None)
+
+    name = "ask-20261217-2100-a1b2c3"
+    service.save_ask_conversation(ANN, name, _saved_draft())
+    _person_marks(service, "ordinary", name)
+    service.save_ask_conversation(ANN, name, _saved_draft(body_text="## Assistant\n\nAbout your diagnosis.\n", message_count=4))
+    assert _mark(store, name) == (None, None)
 
 
 def test_team_pages_have_no_mark(store, service) -> None:
     page = _write(service, ANN, "deploys", space="team")
     assert page.sensitive is False
     with pytest.raises(KnowledgeError) as refused:
-        service.mark(ANN, "team/deploys", "sensitive", base_revision=1)
+        service.mark(ANN, "team/deploys", "sensitive", record_digest=service.mark_digest(page))
     assert refused.value.code == CODE_INVALID
 
 
@@ -189,18 +234,22 @@ def test_a_store_from_an_earlier_release_gains_the_mark_and_keeps_its_pages(tmp_
 # -- what prompts and tools show ------------------------------------------------------
 
 
-def _prompt(store, *, topics=()):
+def _prompt(store, *, topics=(), **config):
     return build_layer2_snapshot_document(
         agent_type="TeamArchitect", owner_canonical_user_id="ann", display_timezone="UTC", sections={},
-        kb_catalog=load_knowledge_catalog_snapshot(knowledge_repository=store, team_id=TEAM, verified_person="ann"),
+        kb_catalog=load_knowledge_catalog_snapshot(knowledge_repository=store, team_id=TEAM, verified_person="ann",
+                                                   config=KnowledgeCatalogConfig(**config)),
         dream_topic_map=build_dream_topic_map_snapshot(topics=topics, active_decisions_by_topic={}),
     )
 
 
-def _diff(old, new):
+def _diff(old, new, store=None, topics=None):
     return _diff_against_effective(
         base_snapshot=old, deltas=[], live_snapshot=new, bank_status={}, kb_catalog_status="loaded",
-        dream_topic_map_status="loaded",
+        dream_topic_map_status="loaded", live_owner="ann",
+        check_removed_kb_pages=store and (lambda ids: store.get_pages_status_by_ids(team_id=TEAM, page_ids=ids)),
+        check_removed_dream_topics=topics
+        and (lambda ids: topics.get_topic_statuses(team_id=TOPIC_TEAM, owner_scope_key="ann", topic_ids=ids)),
     )
 
 
@@ -235,6 +284,45 @@ def test_a_topic_brings_the_rule_too_when_the_person_has_no_facts(tmp_path) -> N
     assert _diff(bare, with_topic)[0] == "dream_topic_marked_sensitive"
 
 
+def test_a_page_no_longer_listed_loses_its_unmarked_line_when_it_becomes_sensitive(store, service) -> None:
+    for name in ("clinic", "another"):
+        _write(service, ANN, name)
+        _set(store, "ordinary", name=name)
+    frozen = _prompt(store)
+    listed_less = _prompt(store, max_expanded_pages=1)  # only "another" still fits
+    assert _diff(frozen, listed_less, store) == (None, [])
+    _set(store, "sensitive", "person", "clinic")
+    assert _diff(frozen, _prompt(store, max_expanded_pages=1), store)[0] is not None
+
+
+def test_a_topic_no_longer_listed_loses_its_unmarked_line_when_it_becomes_sensitive(tmp_path) -> None:
+    with knowledge_storage("sqlite", tmp_path) as settings:
+        store, topics = create_knowledge_repository(settings), create_dream_topic_repository(settings)
+        topic = _seed_topic_for_test(settings, tmp_path / "art", topics, owner="ann", title="House sale")
+
+        def mark(value, by):
+            return topics.set_topic_sensitivity(
+                team_id=TOPIC_TEAM, owner_scope_key="ann", topic_id=topic.topic_id, sensitivity=value, set_by=by
+            )
+
+        frozen, without = _prompt(store, topics=[mark("ordinary", "agent")]), _prompt(store)
+        assert _diff(frozen, without, topics=topics) == (None, [])
+        mark("sensitive", "person")
+        assert _diff(frozen, without, topics=topics)[0] == "dream_topic_marked_sensitive"
+
+
+def test_a_topic_name_is_marked_while_it_holds_a_sensitive_page(store, service) -> None:
+    _write(service, ANN, "plans", title="Plans", topic_path="personal/ivf-treatment")
+    marked = _prompt(store)
+    assert "- [sensitive] personal/ivf-treatment (1 page)" in render_layer2_snapshot(marked)
+    _set(store, "ordinary", "person", "plans")
+    ordinary = _prompt(store)
+    assert "- personal/ivf-treatment (1 page)" in render_layer2_snapshot(ordinary)
+    assert _diff(ordinary, marked)[0] == "kb_topic_marked_sensitive"
+    reason, changes = _diff(marked, ordinary)
+    assert reason is None and "[sensitive]" not in render_context_deltas([{"rev": 1, "changes": changes}])
+
+
 def test_knowledge_tools_say_which_personal_pages_are_sensitive(store, service, monkeypatch) -> None:
     _write(service, ANN, "deploys", space="team")
     _write(service, ANN, body="See [[team/deploys]].")
@@ -245,6 +333,12 @@ def test_knowledge_tools_say_which_personal_pages_are_sensitive(store, service, 
     assert found == {"personal/house-sale": True, "team/deploys": None}
     assert json.loads(knowledge_tools.knowledge_read("personal/house-sale"))["sensitive"] is True
     assert json.loads(knowledge_tools.knowledge_history("personal/house-sale"))["sensitive"] is True
+    _write(service, ANN, body="Nothing private.", base=1)
+    _set(store, "ordinary")
+    assert json.loads(knowledge_tools.knowledge_read("personal/house-sale"))["sensitive"] is False
+    assert json.loads(knowledge_tools.knowledge_read("personal/house-sale", revision=1))["sensitive"] is True
+    _write(service, ANN, body="See [[team/deploys]].", base=2)
+    _set(store, "sensitive", "person")
     assert json.loads(knowledge_tools.knowledge_read("team/deploys"))["linked_from"] == ["personal/house-sale [sensitive]"]
 
 
@@ -290,6 +384,16 @@ def test_the_review_lists_marks_and_tells_pages_once(lead) -> None:
     stale = call(memory_marks, action="mark", marks=[
         {"page": "personal/recipes", "record_digest": pages["personal/recipes"]["record_digest"], "sensitivity": "sensitive"}])
     assert stale["results"][0]["error_code"] == "changed_since_read" and "1" in marks_runtime.review_marks_instruction(lead, "usr_a")
+
+
+def test_the_review_says_when_it_shows_only_part_of_a_page(lead) -> None:
+    from dataclasses import replace
+
+    _page_for(lead, "garden")
+    service = KnowledgeService(lead.stores.knowledge_repository, settings=KnowledgeSettings())
+    assert call(memory_marks, action="list")["pages"][0]["shortened"] is False
+    service.add_note(replace(person("usr_a"), team_id=lead.team_id), "personal/garden", "Roses need pruning. " * 15 + "I have HIV.")
+    assert call(memory_marks, action="list")["pages"][0]["shortened"] is True
 
 
 def test_bad_page_marks_are_explained_and_others_still_apply(lead) -> None:
@@ -339,16 +443,19 @@ def test_pages_are_left_alone_while_the_knowledge_base_is_off(lead) -> None:
 async def test_a_person_marks_their_own_page_from_the_knowledge_page(team) -> None:  # noqa: F811
     saved = (await team.write("alice", "personal", title="Travel", body="Window seats.")).result.page
     assert (saved.sensitivity, saved.marked_by) == ("", "")
-    marked = await team.send("alice", action=A.MARK, space="personal", page="travel", sensitivity="ordinary", base_revision=1)
+    def mark(person_id, value, digest, space="personal"):
+        return team.send(person_id, action=A.MARK, space=space, page="travel", sensitivity=value, record_digest=digest)
+
+    marked = await mark("alice", "ordinary", saved.record_digest)
     assert marked.success and (marked.result.page.sensitivity, marked.result.page.marked_by) == ("ordinary", "person")
     assert marked.result.page.revision == 1
     listed = await team.send("alice", action=A.LIST, space="personal")
     assert listed.result.pages[0].sensitivity == "ordinary"
 
     await team.write("alice", "personal", page="travel", base_revision=1, body="Aisle seats.")
-    stale = await team.send("alice", action=A.MARK, space="personal", page="travel", sensitivity="sensitive", base_revision=1)
-    other = await team.send("bob", action=A.MARK, space="personal", page="travel", sensitivity="sensitive", base_revision=2)
-    shared = await team.send("alice", action=A.MARK, space="team", page="travel", sensitivity="sensitive", base_revision=1)
+    stale = await mark("alice", "sensitive", saved.record_digest)
+    other = await mark("bob", "sensitive", saved.record_digest)
+    shared = await mark("alice", "sensitive", saved.record_digest, space="team")
     assert (stale.error_code, other.error_code, shared.error_code) == ("conflict", "not_found", "invalid_request")
     assert (await team.send("alice", action=A.READ, space="personal", page="travel")).result.page.sensitivity == "ordinary"
 
@@ -362,7 +469,7 @@ def test_marks_travel_and_older_exports_arrive_unmarked(store, service) -> None:
     from ua_kernel.transfer.format import SectionDocumentV1
 
     _write(service, ANN)
-    service.mark(ANN, "personal/house-sale", "ordinary", base_revision=1)
+    _person_marks(service, "ordinary")
     [row] = store.export_rows("knowledge_pages")
     assert (row["sensitivity"], row["sensitivity_set_by"]) == ("ordinary", "person")
     assert _row_problem(KnowledgeTable.PAGE, row) == ""

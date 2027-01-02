@@ -425,14 +425,14 @@ def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(back
         assert [h.page.slug for h in sub_hits] == ["deploy-runbook"]
 
         # Unbounded GROUP BY counts and deterministic non-recency catalog entries enforce per-person isolation.
-        alice_counts = dict(((sp, tp), cnt) for sp, tp, cnt in store.count_catalog_topics(team_id=team_id, reader_person_id="alice"))
+        alice_counts = dict(((sp, tp), cnt) for sp, tp, cnt, _sensitive in store.count_catalog_topics(team_id=team_id, reader_person_id="alice"))
         assert alice_counts == {
             ("personal", "personal/travel"): 1,
             ("team", "team/eng"): 1,
             ("team", "team/eng/deploy"): 1,
             ("team", "team/engineering"): 1,
         }
-        sys_counts = dict(((sp, tp), cnt) for sp, tp, cnt in store.count_catalog_topics(team_id=team_id, reader_person_id=""))
+        sys_counts = dict(((sp, tp), cnt) for sp, tp, cnt, _sensitive in store.count_catalog_topics(team_id=team_id, reader_person_id=""))
         assert ("personal", "personal/travel") not in sys_counts
         assert sum(sys_counts.values()) == 3
 
@@ -445,8 +445,8 @@ def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(back
         ]
         statuses = store.get_pages_status_by_ids(team_id=team_id, page_ids=[p_eng.page_id, p_alice.page_id, "missing"])
         assert statuses == {
-            p_eng.page_id: ("active", "team", ""),
-            p_alice.page_id: ("active", "personal", "alice"),
+            p_eng.page_id: ("active", "team", "", False),
+            p_alice.page_id: ("active", "personal", "alice", True),
         }
 
         # Archiving Alice's ordinary personal page invalidates Alice's Layer-2 snapshot only (not Bob's).

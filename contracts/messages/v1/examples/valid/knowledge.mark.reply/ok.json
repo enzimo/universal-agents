@@ -122,10 +122,11 @@
       ],
       "type": "inline",
       "sensitivity": "sensitive",
-      "marked_by": "person"
+      "marked_by": "person",
+      "record_digest": "0f1e2d3c4b5a6978"
     }
   },
   "causation_id": "01928f3a-7b2c-7473-8000-000000000473",
-  "body_digest": "KJs-KRGHZ2yphr9Ex83tPxlqUn-M12FdY8iMpq2OcGQ",
-  "signature": "SDAE_QAGEHMmojE2aI2StNc5wZ2SFECY4Mxbe9vYvWWehJ0SHFdakkyb0wDV5twZR3cw9N_PJVytkx92J8QJDg"
+  "body_digest": "sj9LWSRVAnjKDf4Sx1GQteXbfY0qk8rUwBDteiU3Ow8",
+  "signature": "Sq03wJW_FGhJK8TnDbYwChEOGQq8h3vgGtZWTnLaKcZyGq1IboDBM5IC-rZhMZ7KKzONgA0IHntHBx3mcujEAw"
 }

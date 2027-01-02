@@ -1048,7 +1048,7 @@ export function KnowledgeApp({
     try {
       const res = await apiClient.markPage(targetSpace, page.page, {
         sensitivity: choice.sensitivity,
-        base_revision: page.revision,
+        record_digest: page.record_digest,
       });
       if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
       if (res?.page) setPage(preserveRedirectedFrom(res.page, page));

@@ -1002,7 +1002,7 @@ export function createKnowledgePage({
   function markPage(page, choice, isCurrent, triggerButton, row) {
     const done = client.beginAction(triggerButton, "Saving…", row);
     return post(pagePath(page.space, page.page, "/mark"),
-      { sensitivity: choice.sensitivity, base_revision: page.revision }, MARK_FAILED)
+      { sensitivity: choice.sensitivity, record_digest: page.record_digest }, MARK_FAILED)
       .then(payload => { if (isCurrent()) showPage(payload.page, choice.done, { focusStatus: true }); })
       .catch(error => { if (isCurrent()) changeFailed(error, MARK_FAILED); })
       .finally(done);

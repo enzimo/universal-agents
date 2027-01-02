@@ -16,8 +16,10 @@
       "minLength": 1,
       "maxLength": 240
     },
-    "seen_version": {
-      "$ref": "../common.schema.json#/$defs/record_version"
+    "record_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$",
+      "description": "The record_digest of the page detail the person was shown: its text and open notes."
     },
     "sensitivity": {
       "$ref": "../common.schema.json#/$defs/memory_sensitivity"
@@ -27,7 +29,7 @@
     "request_id",
     "space",
     "page",
-    "seen_version",
+    "record_digest",
     "sensitivity"
   ],
   "additionalProperties": false

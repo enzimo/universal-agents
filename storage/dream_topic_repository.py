@@ -41,6 +41,7 @@ import unicodedata
 
 from id_generation import new_id
 from ua_kernel.memory_sensitivity import (
+    shown_as_sensitive,
     ORDINARY,
     SENSITIVE,
     SET_BY_AGENT,
@@ -2522,8 +2523,8 @@ class DreamTopicRepository(DualBackendStore):
         owner_scope_key: str,
         topic_ids: Sequence[str],
         scope_kind: str = SCOPE_KIND_PERSONAL,
-    ) -> dict[str, tuple[str, bool]]:
-        """Return ``{topic_id: (status, external_content_tainted)}`` for Layer-2 rebake checks."""
+    ) -> dict[str, tuple[str, bool, bool]]:
+        """Return ``{topic_id: (status, external_content_tainted, sensitive)}`` for Layer-2 rebake checks."""
 
         clean_team, clean_scope, clean_owner = require_personal_scope(
             team_id, owner_scope_key, scope_kind=scope_kind
@@ -2536,7 +2537,7 @@ class DreamTopicRepository(DualBackendStore):
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT topic_id, status, external_content_tainted
+                SELECT topic_id, status, external_content_tainted, sensitivity
                 FROM dream_topic_threads
                 WHERE team_id = {b} AND scope_kind = {b} AND owner_scope_key = {b}
                   AND topic_id IN ({marks})
@@ -2544,7 +2545,9 @@ class DreamTopicRepository(DualBackendStore):
                 (clean_team, clean_scope, clean_owner, *clean_ids),
             ).fetchall()
         return {
-            str(r["topic_id"]): (str(r["status"]), bool(r["external_content_tainted"]))
+            str(r["topic_id"]): (
+                str(r["status"]), bool(r["external_content_tainted"]), shown_as_sensitive(r["sensitivity"] or None)
+            )
             for r in rows
         }
 

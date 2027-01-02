@@ -155,6 +155,8 @@ class PersonalPageMark:
     slug: str
     title: str
     summary: str
+    tags: tuple[str, ...]
+    topic_path: str
     excerpt: str
     shortened: bool
     open_notes: tuple[str, ...]

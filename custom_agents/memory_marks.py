@@ -224,10 +224,14 @@ def list_marks(agent: Any, person_id: str) -> dict[str, Any]:
                 "record_digest": page.record_digest,
                 "title": _short(page.title, _SHOWN_TEXT_CHARS),
                 "summary": _short(page.summary, _SHOWN_TEXT_CHARS),
+                "topic_path": page.topic_path,
+                "tags": list(page.tags),
                 "text": _short(page.excerpt, _SHOWN_PAGE_CHARS),
                 "notes": [_short(note, _SHOWN_TEXT_CHARS) for note in page.open_notes],
                 # There is more than this to read before calling the page ordinary.
-                "shortened": page.shortened,
+                "shortened": page.shortened or any(
+                    len(text) > _SHOWN_TEXT_CHARS for text in (page.title, page.summary, *page.open_notes)
+                ),
                 "sensitivity": page.sensitivity,
                 "marked_by": page.sensitivity_set_by,
             }

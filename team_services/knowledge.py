@@ -1021,7 +1021,7 @@ def _mark(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
     body = cast(KnowledgeMarkBody, request.body)
     request.service.mark(
-        request.actor, request.reference, body.sensitivity, base_revision=_version(body.seen_version),
+        request.actor, request.reference, body.sensitivity, record_digest=body.record_digest,
         command_outcome=outcome,
     )
 
@@ -1209,6 +1209,8 @@ def _detail(
     }
     if page.frozen_until_utc:
         detail["frozen_until"] = _timestamp(page.frozen_until_utc)
+    if page.space is KnowledgeSpace.PERSONAL:
+        detail["record_digest"] = request.service.mark_digest(page)
     if shown is not None:
         detail["shown_revision"] = shown.revision
         detail["shown_by"] = _revision_editor(request, shown)

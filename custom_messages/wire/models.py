@@ -2997,6 +2997,7 @@ class PageInline(WireModel):
     redirected_from: Union[Annotated[str, StringConstraints(min_length=1, max_length=256)], MISSING] = Field(default=MISSING)
     sensitivity: Union[MemorySensitivity, MISSING] = Field(default=MISSING)
     marked_by: Union[Literal['person', 'agent'], MISSING] = Field(default=MISSING)
+    record_digest: Union[Annotated[str, StringConstraints(pattern='^[0-9a-f]{16}$')], MISSING] = Field(default=MISSING)
 
 
 class PageBlob(WireModel):
@@ -3256,7 +3257,7 @@ class KnowledgeMarkBody(WireModel):
     request_id: RecordId
     space: Literal['personal']
     page: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    seen_version: RecordVersion
+    record_digest: Annotated[str, StringConstraints(pattern='^[0-9a-f]{16}$')]
     sensitivity: MemorySensitivity
 
 
