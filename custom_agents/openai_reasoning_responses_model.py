@@ -377,6 +377,23 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                                     "data": delta,
                                 }
                             )
+                    elif event_type in ("response.refusal.delta", "response.refusal.done"):
+                        if stop_reason is None:
+                            stop_reason = "content_filter"
+                        delta = getattr(event, "delta", None)
+                        if isinstance(delta, str) and delta:
+                            chunks, data_type = self._stream_switch_content(
+                                "text", data_type
+                            )
+                            for chunk in chunks:
+                                yield chunk
+                            yield self._format_chunk(
+                                {
+                                    "chunk_type": "content_delta",
+                                    "data_type": "text",
+                                    "data": delta,
+                                }
+                            )
                     elif event_type == "response.output_text.annotation.added":
                         annotation = getattr(event, "annotation", None)
                         if annotation and annotation.get("type") == "url_citation":
@@ -445,11 +462,11 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                         incomplete_details = getattr(
                             terminal_response, "incomplete_details", None
                         )
-                        if (
-                            getattr(incomplete_details, "reason", None)
-                            == "max_output_tokens"
-                        ):
+                        incomplete_reason = getattr(incomplete_details, "reason", None)
+                        if incomplete_reason == "max_output_tokens":
                             stop_reason = "length"
+                        elif incomplete_reason == "content_filter":
+                            stop_reason = "content_filter"
                         break
                     elif event_type == "response.completed":
                         terminal_response = getattr(event, "response", None)
@@ -502,13 +519,12 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                     {"chunk_type": "content_stop", "data_type": "tool"}
                 )
 
-            finish_reason = (
-                "tool_calls"
-                if tool_calls
-                else "length"
-                if stop_reason == "length"
-                else "stop"
-            )
+            if stop_reason in ("length", "content_filter"):
+                finish_reason = stop_reason
+            elif tool_calls:
+                finish_reason = "tool_calls"
+            else:
+                finish_reason = "stop"
             yield self._format_chunk(
                 {"chunk_type": "message_stop", "data": finish_reason}
             )

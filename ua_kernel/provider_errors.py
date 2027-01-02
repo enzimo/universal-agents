@@ -32,12 +32,38 @@ PROVIDER_TIMEOUT_USER_MESSAGE = (
     "model was available. Please try again."
 )
 
+PROVIDER_BILLING_EXHAUSTED_USER_MESSAGE = (
+    "The model provider refused this request because the account's credit or "
+    "quota is exhausted. Contact your administrator or switch models."
+)
+
+PROVIDER_CONTENT_FILTERED_USER_MESSAGE = (
+    "The model provider stopped this response because of its content or safety "
+    "filter. Try rephrasing the request or switching models."
+)
+
 
 class ProviderTimeoutError(RuntimeError):
     """A provider timeout remained after configured failover was unavailable."""
 
     def __init__(self) -> None:
         super().__init__(PROVIDER_TIMEOUT_USER_MESSAGE)
+
+
+class ModelContentFilteredError(RuntimeError):
+    """The provider stopped generation because of a safety or content filter."""
+
+    def __init__(
+        self,
+        *,
+        stop_reason: str,
+        provider: Optional[str] = None,
+        model_id: Optional[str] = None,
+    ) -> None:
+        self.stop_reason = stop_reason
+        self.provider = provider
+        self.model_id = model_id
+        super().__init__(PROVIDER_CONTENT_FILTERED_USER_MESSAGE)
 
 
 MODEL_STREAM_IDLE_LIMIT = "idle"
@@ -95,13 +121,19 @@ class ProviderErrorClassification:
     key_rejected: bool
     failover_eligible: bool
     status_code: int | None
+    billing_exhausted: bool = False
+    connection_dropped: bool = False
+    content_filtered: bool = False
 
+
+_OVERLOAD_TYPE_MARKERS = ("overloadederror",)
 
 _OVERLOAD_MARKERS = (
     "engine is currently overloaded",
     "currently overloaded",
     "overloaded. please try again later",
     "provider overloaded",
+    "overloaded_error",
     "throttling_error",
     "throttl",
     "ratelimiterror",
@@ -111,12 +143,52 @@ _OVERLOAD_MARKERS = (
     "provider is busy",
     "temporarily unavailable",
     "service unavailable",
+    "bad gateway",
     "error code: 429",
     "status code: 429",
     "code': '429",
     '"code": "429',
+    "error code: 502",
+    "status code: 502",
+    "code': '502",
+    '"code": "502',
     "error code: 503",
     "status code: 503",
+    "error code: 529",
+    "status code: 529",
+    "code': '529",
+    '"code": "529',
+)
+
+_OVERLOAD_STATUS_CODES = frozenset({429, 502, 503, 529})
+
+_BILLING_EXHAUSTED_TEXT_MARKERS = (
+    "insufficient_quota",
+    "exceeded your current quota",
+    "credit balance is too low",
+    "billing hard limit",
+    "billing_not_active",
+    "account is out of credits",
+    "out of credits",
+    "payment required",
+    "error code: 402",
+    "status code: 402",
+    "code': '402",
+    '"code": "402',
+)
+
+_CONNECTION_DROP_TYPE_MARKERS = (
+    "remoteprotocolerror",
+    "readerror",
+    "incompleteread",
+    "connectionreseterror",
+)
+
+_CONNECTION_DROP_TEXT_MARKERS = (
+    "incomplete chunked read",
+    "peer closed connection",
+    "connection reset by peer",
+    "server disconnected",
 )
 
 _CONNECTIVITY_TYPE_MARKERS = (
@@ -251,12 +323,33 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
 
     entries = tuple((type(current).__name__.lower(), str(current).lower()) for current in chain)
     status_code = _status_code_from_chain(chain)
+    content_filtered = any(isinstance(current, ModelContentFilteredError) for current in chain)
     connectivity = _matches_chain(
         entries,
         text_markers=_CONNECTIVITY_TEXT_MARKERS,
         type_markers=_CONNECTIVITY_TYPE_MARKERS,
     )
-    overload = (not connectivity) and _matches_chain(entries, text_markers=_OVERLOAD_MARKERS)
+    billing_exhausted = (not connectivity) and (
+        status_code == 402
+        or _matches_chain(entries, text_markers=_BILLING_EXHAUSTED_TEXT_MARKERS)
+    )
+    connection_dropped = (not connectivity) and _matches_chain(
+        entries,
+        text_markers=_CONNECTION_DROP_TEXT_MARKERS,
+        type_markers=_CONNECTION_DROP_TYPE_MARKERS,
+    )
+    overload = (
+        (not connectivity)
+        and (not billing_exhausted)
+        and (
+            status_code in _OVERLOAD_STATUS_CODES
+            or _matches_chain(
+                entries,
+                text_markers=_OVERLOAD_MARKERS,
+                type_markers=_OVERLOAD_TYPE_MARKERS,
+            )
+        )
+    )
     timeout = _timeout_from_chain(chain, entries)
     key_rejected = status_code == 401 or _matches_chain(
         entries,
@@ -267,6 +360,10 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
         overload
         or connectivity
         or timeout
+        or billing_exhausted
+        or connection_dropped
+        or content_filtered
+        or status_code == 500
         or _matches_chain(entries, text_markers=_FAILOVER_ONLY_MARKERS)
     )
     return ProviderErrorClassification(
@@ -277,6 +374,9 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
         key_rejected=key_rejected,
         failover_eligible=failover_eligible,
         status_code=status_code,
+        billing_exhausted=billing_exhausted,
+        connection_dropped=connection_dropped,
+        content_filtered=content_filtered,
     )
 
 
@@ -284,7 +384,10 @@ __all__ = [
     "MODEL_STREAM_CALL_LIMIT",
     "MODEL_STREAM_IDLE_LIMIT",
     "MODEL_STREAM_READ_LIMIT",
+    "PROVIDER_BILLING_EXHAUSTED_USER_MESSAGE",
+    "PROVIDER_CONTENT_FILTERED_USER_MESSAGE",
     "PROVIDER_TIMEOUT_USER_MESSAGE",
+    "ModelContentFilteredError",
     "ModelKeyError",
     "ModelStreamTimeoutError",
     "ProviderConnectivityError",
