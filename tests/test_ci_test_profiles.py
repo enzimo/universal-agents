@@ -538,20 +538,21 @@ def test_ci_workflows_enforce_cedar_on_every_job_building_authorizer() -> None:
         built_jobs: set[str] = set()
         for job_name, job in workflow["jobs"].items():
             steps = job.get("steps") or []
-            builds_workspace = any(
-                "cargo build --locked --workspace" in str(step.get("run") or "")
+            builds_authorizer = any(
+                "cargo build --locked" in str(step.get("run") or "")
+                or "cargo test --locked --workspace" in str(step.get("run") or "")
                 for step in steps
             )
-            if not builds_workspace:
+            if not builds_authorizer:
                 continue
             built_jobs.add(job_name)
             assert str(job.get("env", {}).get("UA_REQUIRE_CEDAR")) == "1", (
-                f"{workflow_file}:{job_name} builds the Rust workspace and must set UA_REQUIRE_CEDAR='1'"
+                f"{workflow_file}:{job_name} builds or tests Cedar and must set UA_REQUIRE_CEDAR='1'"
             )
         discovered[workflow_file] = built_jobs
 
     assert {"fast", "nats-live", "postgres-live"}.issubset(discovered["tests.yml"])
-    assert "security-quality" in discovered["security-quality.yml"]
+    assert "security-rust" in discovered["security-quality.yml"]
 
 
 def test_tests_workflow_fast_uses_skillspector_smoke_verifier_without_ld_library_path() -> None:
@@ -697,10 +698,29 @@ def test_policy_and_port_type_checks_run_in_one_workflow() -> None:
     fast = "\n".join(str(step.get("run") or "") for step in _load_tests_workflow()["jobs"]["fast"]["steps"])
     assert "validate-access" in fast
     assert "scripts/run_tests.sh" in fast  # Its fast profile starts with scripts/check_port_types.py.
-    security = _load_workflow("security-quality.yml")["jobs"]["security-quality"]["steps"]
-    security_script = "\n".join(str(step.get("run") or "") for step in security)
+    security_jobs = _load_workflow("security-quality.yml")["jobs"]
+    security_script = "\n".join(
+        str(step.get("run") or "")
+        for job in security_jobs.values()
+        for step in (job.get("steps") or [])
+    )
     assert "validate-access" not in security_script
     assert "check_port_types" not in security_script
+
+
+def test_security_quality_splits_python_checks_onto_light_lane_and_skips_python_setup_for_rust() -> None:
+    jobs = _load_workflow("security-quality.yml")["jobs"]
+    assert set(jobs) == {"security-python", "security-rust"}
+    assert "ua-light" in jobs["security-python"]["runs-on"]
+    assert "ua-test" in jobs["security-rust"]["runs-on"]
+    rust_steps = jobs["security-rust"]["steps"]
+    rust_script = "\n".join(str(step.get("run") or "") for step in rust_steps)
+    assert not any("setup-python" in str(step.get("uses") or "") for step in rust_steps)
+    assert "install_ci_python.py" not in rust_script
+    assert "cargo build --locked --workspace" not in rust_script
+    assert jobs["security-rust"]["env"]["CARGO_PROFILE_DEV_DEBUG"] == "line-tables-only"
+    py_script = "\n".join(str(step.get("run") or "") for step in jobs["security-python"]["steps"])
+    assert "--only ruff complexipy vulture" in py_script
 
 
 def test_run_tests_script_hermetic_profiles_exclude_postgres_and_nats(tmp_path: Path) -> None:

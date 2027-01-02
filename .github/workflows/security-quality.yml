@@ -25,12 +25,10 @@ defaults:
     shell: rtk proxy bash --noprofile --norc -e -o pipefail {0}
 
 jobs:
-  security-quality:
+  security-python:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
-    env:
-      UA_REQUIRE_CEDAR: "1"
-    timeout-minutes: 30
+    runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
+    timeout-minutes: 20
     steps:
       - name: Require managed local runner
         run: node -e "if (process.env.UA_CI_HOOK_VERSION !== '1' || process.env.UA_CI_PUBLIC_JOB_POLICY_VERSION !== '1' || process.env.UA_CI_BUILD_CACHE_VERSION !== '1') throw new Error('Install the reviewed CI cleanup hooks before running jobs')"
@@ -48,10 +46,8 @@ jobs:
           python -m venv .venv
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
-      - name: Ensure pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update --component rustfmt,clippy
-      - name: Install dependencies
-        run: python scripts/install_ci_python.py requirements-dev.lock.txt
+      - name: Install Python quality tools
+        run: python scripts/install_ci_python.py requirements-dev.lock.txt --only ruff complexipy vulture
       - name: Ruff security-sensitive modules
         run: |
           python -m ruff check \
@@ -235,13 +231,6 @@ jobs:
         continue-on-error: true
         # A release candidate is compared with main: everything it would release.
         run: python scripts/report_cognitive_complexity.py origin/main
-      - name: Rust source integrity and quality
-        run: |
-          python scripts/check_vendored_rust.py
-          cargo fmt --all --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
-          cargo build --locked --workspace
       - name: Vulture security-sensitive modules
         run: |
           python scripts/check_unused_code.py \
@@ -340,3 +329,28 @@ jobs:
             storage/schedule_repository.py \
             vulture_whitelist.py \
             --min-confidence 80
+
+  security-rust:
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
+    env:
+      UA_REQUIRE_CEDAR: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+    timeout-minutes: 20
+    steps:
+      - name: Require managed local runner
+        run: node -e "if (process.env.UA_CI_HOOK_VERSION !== '1' || process.env.UA_CI_PUBLIC_JOB_POLICY_VERSION !== '1' || process.env.UA_CI_BUILD_CACHE_VERSION !== '1') throw new Error('Install the reviewed CI cleanup hooks before running jobs')"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Ensure pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update --component rustfmt,clippy
+      - name: Rust source integrity and quality
+        run: |
+          if command -v ld.lld >/dev/null 2>&1; then
+            export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld"
+          fi
+          "$UA_CI_PYTHON" scripts/check_vendored_rust.py
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace

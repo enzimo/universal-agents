@@ -76,11 +76,6 @@ jobs:
           python-version: "3.13"
       - name: Make disposable Python work with isolated child processes
         run: '"$UA_CI_PYTHON" .github/runner/relocate_python.py'
-      - name: Create disposable Python environment
-        run: |
-          python -m venv .venv
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
       - name: Install runtime without development dependencies
         run: |
           python -m venv .ci-runtime
@@ -94,6 +89,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     strategy:
       fail-fast: false
       matrix:
@@ -121,7 +117,11 @@ jobs:
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
       - name: Ensure pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
       - name: Build Cedar evaluator
         run: cargo build --locked --workspace
       - name: Validate the shipped access policies
@@ -231,6 +231,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     timeout-minutes: 45
     steps:
       - name: Require managed local runner
@@ -249,9 +250,13 @@ jobs:
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
       - name: Ensure pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
       - name: Build Cedar evaluator
-        run: cargo build --locked --workspace
+        run: cargo build --locked -p ua-cedar-authorizer
       - name: Install dependencies
         run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Write the partition mappings for the live NATS server
@@ -300,6 +305,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     # Shared-disk contention can push the full profile past the old 30-minute
     # total budget. Include dependency setup and mandatory runner cleanup.
     timeout-minutes: 45
@@ -320,24 +326,30 @@ jobs:
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/.venv" >> "$GITHUB_ENV"
       - name: Ensure pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --no-self-update
-      - name: Build Cedar evaluator
-        run: cargo build --locked --workspace
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+${RUSTFLAGS} }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          fi
+      - name: Build Cedar and telemetry binaries
+        run: cargo build --locked -p ua-cedar-authorizer -p ua-telemetry
       - name: Install dependencies
         run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Start PostgreSQL with pull retries
         run: |
           touch "$UA_CI_CACHE/docker-used"
-          for attempt in 1 2 3; do
-            if docker pull postgres:18-alpine; then
-              break
-            fi
-            if [ "${attempt}" -eq 3 ]; then
-              echo "PostgreSQL image pull failed after ${attempt} attempts." >&2
-              exit 1
-            fi
-            sleep "$((attempt * 5))"
-          done
+          if ! docker image inspect postgres:18-alpine >/dev/null 2>&1; then
+            for attempt in 1 2 3; do
+              if docker pull postgres:18-alpine; then
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "PostgreSQL image pull failed after ${attempt} attempts." >&2
+                exit 1
+              fi
+              sleep "$((attempt * 5))"
+            done
+          fi
           mkdir -p "$RUNNER_TEMP/pg-ssl"
           python - <<'PY'
           import datetime, os

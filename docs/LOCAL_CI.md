@@ -29,7 +29,7 @@ and mandatory runner cleanup. Checks that do not depend on the database
 `scripts/verify_skillspector_smoke.py` printing full findings on failure, the
 GitHub skill-installation canary and its evidence, runner tests) run only in
 the normal profile's job. Every CI job that builds `ua-cedar-authorizer`
-(`fast`, `nats-live`, `postgres-live`, and `security-quality`) sets
+(`fast`, `nats-live`, `postgres-live`, and `security-rust`) sets
 `UA_REQUIRE_CEDAR=1` so Cedar-backed tests fail rather than silently skip if
 the binary is missing. A successful suite took 50 minutes on the shared
 runner; setup and cleanup brought the job to 63 minutes and exceeded the
@@ -66,9 +66,18 @@ reports the slowest tests so a later job timeout cannot hide a failure.
 
 Jobs that need the development environment install it with
 `scripts/install_ci_python.py`, which uses uv with the same lock files and
-required hashes as pip. uv's cache is deleted after each install: it contains
-links, which the runner's cache rules reject. Only the runtime-install jobs still
-use pip, to check that an ordinary pip install of the runtime lock works.
+required hashes as pip. uv's cache is kept on the same filesystem as the target
+environment with `--link-mode hardlink` (avoiding ~600 MiB of duplicate disk
+copies) and removed right after install because uv's cache contains symlinks
+that the runner's cache rules reject. Bytecode precompilation is omitted during
+CI installs so jobs do not write 18,000+ unused `.pyc` files to the hard drive.
+Python-only quality checks (`security-python` in `security-quality.yml`) run on
+`ua-light` and install only `ruff`, `complexipy`, and `vulture` via `--only`,
+while `security-rust` runs on `ua-test` without Python setup. CI Rust debug/test
+builds use `CARGO_PROFILE_DEV_DEBUG=line-tables-only` (and `ld.lld` when
+installed on the runner), and `nats-live` / `postgres-live` compile only the
+Rust crate(s) their tests use. Only the runtime-install jobs still use pip, to
+check that an ordinary pip install of the runtime lock works.
 
 Pytest gives each RTK subprocess an in-memory usage-statistics database through
 `RTK_DB_PATH=:memory:`. This keeps SQLite commits and unrelated usage-history
