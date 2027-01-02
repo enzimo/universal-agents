@@ -69,6 +69,20 @@ def postgres_image_args(ssl_dir=None):
             "--env",
             "POSTGRES_USER=postgres",
             "postgres:18-alpine",
+            # Throwaway CI database: disable crash-durability flushes and raise
+            # max_connections so parallel pytest workers never starve for slots.
+            "-c",
+            "fsync=off",
+            "-c",
+            "synchronous_commit=off",
+            "-c",
+            "full_page_writes=off",
+            "-c",
+            "autovacuum=off",
+            "-c",
+            "checkpoint_timeout=30min",
+            "-c",
+            "max_connections=300",
         ]
     )
     return args

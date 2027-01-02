@@ -290,6 +290,11 @@ jobs:
           PY
       - name: Run live NATS profile
         # 8g is room for what the tests' own NATS servers reserve; they use under 1 GB.
+        # Every live NATS test isolates streams via OwnedStreams + unique team ids
+        # or starts its own nats-server; three workers overlap real-time lease waits
+        # within the runner's 8 GB memory limit.
+        env:
+          UA_TEST_PROCESSES: "3"
         run: >-
           .github/runner/with_memory_tmp.sh 8g
           ./scripts/run_tests.sh live-nats -q -x --tb=short --durations=20
@@ -469,10 +474,13 @@ jobs:
         timeout-minutes: 25
         # Every test marked postgres: the Postgres variants of the storage,
         # runtime recovery, snapshot and schedule-worker transaction tests,
-        # and the knowledge store and curation tests.
+        # and the knowledge store and curation tests. Each xdist worker gets its
+        # own database via tests/postgres_worker_isolation.py.
+        env:
+          UA_TEST_PROCESSES: "3"
         run: >-
           .github/runner/with_memory_tmp.sh 2g
-          python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+          ./scripts/run_tests.sh postgres -q -x --tb=short --show-capture=no --durations=20
           -o tmp_path_retention_policy=failed
       - name: Verify all PostgreSQL test steps succeeded
         id: verify-postgres-tests

@@ -755,13 +755,24 @@ def test_run_tests_script_shares_whole_files_between_processes(
         result = subprocess.run(["bash", str(run_tests), profile], env=env, capture_output=True, text=True, check=True)
         return json.loads(result.stdout)
 
-    for profile in ("fast", "upgrade"):
+    for profile in ("fast", "upgrade", "live-nats", "postgres"):
         argv = arguments(profile)
         assert ("-n" in argv) is shared
         if shared:
             assert argv[argv.index("-n") + 1] == processes
             assert argv[argv.index("--dist") + 1] == "loadfile"
-    assert "-n" not in arguments("live-nats")  # Its tests share one server.
+    assert "-n" not in arguments("external")
+
+
+def test_tests_workflow_live_nats_and_postgres_run_in_parallel_with_memory_tmp() -> None:
+    workflow = _load_tests_workflow()
+    nats_step = _step_by_name(workflow["jobs"]["nats-live"]["steps"], "Run live NATS profile")
+    assert int(nats_step["env"]["UA_TEST_PROCESSES"]) > 1
+    assert "./scripts/run_tests.sh live-nats" in str(nats_step["run"])
+
+    pg_step = _step_by_name(workflow["jobs"]["postgres-live"]["steps"], "Run every PostgreSQL test")
+    assert int(pg_step["env"]["UA_TEST_PROCESSES"]) > 1
+    assert "./scripts/run_tests.sh postgres" in str(pg_step["run"])
 
 
 def test_tests_workflow_fast_keeps_test_files_in_memory_and_uses_several_processes() -> None:

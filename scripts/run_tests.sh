@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/run_tests.sh [fast|port-types|upgrade|upgrade-postgres|live|live-nats|external|full|collect] [pytest arguments...]
+Usage: scripts/run_tests.sh [fast|port-types|upgrade|upgrade-postgres|postgres|live|live-nats|external|full|collect] [pytest arguments...]
 
 Profiles:
   fast              Strict port-type conformance check plus hermetic tests that do not
@@ -15,14 +15,16 @@ Profiles:
                     tables, as after an in-place upgrade (tests/upgrade_schemas.py).
   upgrade-postgres  Live PostgreSQL in-place upgrade tests starting from the previous minor
                     version's PostgreSQL schema fixture (UPGRADE_FROM_POSTGRES).
+  postgres          Every live PostgreSQL test (-m postgres).
   live       Live local/service tests, excluding external providers.
   live-nats  Live tests that require NATS/JetStream.
   external   Opt-in tests that call external providers or mutate auth state.
   full       Every collected pytest test; opt-in tests retain their own skip guards.
   collect    Collect every pytest test without executing it.
 
-UA_TEST_PROCESSES=N shares the fast or upgrade profile's test files between N
-pytest processes (pytest-xdist). Each needs about 1.5 GB of memory.
+UA_TEST_PROCESSES=N shares the fast, upgrade, live-nats, or postgres profile's
+test files between N pytest processes (pytest-xdist). Each needs about 1.5 GB
+of memory.
 EOF
 }
 
@@ -72,6 +74,9 @@ case "${profile}" in
     upgrade-postgres)
         profile_args=(-m "live and postgres and not external" tests/test_upgrade_schemas.py)
         ;;
+    postgres)
+        profile_args=(tests -m postgres)
+        ;;
     live)
         profile_args=(-m "live and not external")
         ;;
@@ -101,7 +106,7 @@ cd "${ROOT_DIR}"
 if [[ "${run_port_types}" == true ]]; then
     "${python_command[@]}" scripts/check_port_types.py
 fi
-if [[ "${UA_TEST_PROCESSES:-1}" != 1 && ( "${profile}" == fast || "${profile}" == upgrade ) ]]; then
+if [[ "${UA_TEST_PROCESSES:-1}" != 1 && ( "${profile}" == fast || "${profile}" == upgrade || "${profile}" == live-nats || "${profile}" == postgres ) ]]; then
     # Whole files, never single tests: module fixtures and tests that depend on
     # their file's order behave as they do in one process.
     profile_args+=(-n "${UA_TEST_PROCESSES}" --dist loadfile)
