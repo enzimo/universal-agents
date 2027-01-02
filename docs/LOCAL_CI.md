@@ -134,6 +134,17 @@ a commit that has already passed; one that failed runs again the next night. It
 publishes nothing and is separate from the nightly pre-releases of `nightly.yml`.
 GitHub notifies the person who last changed the schedule when a night fails.
 
+A release candidate does not repeat what a night already ran. When
+`nightly-checks.yml` passed on exactly the tagged commit in the last seven days
+(`nightly-pass.yml` looks this up), **Test Profiles** runs only what the night left
+out and **Security Quality** runs nothing more; the run's notice links the
+night that passed. That pass counts as the candidate's own result. In every other
+case, including an answer that cannot be read, all checks run. The limit of seven
+days exists because a commit can start failing without changing, for example when a
+date in a test passes. To repeat everything anyway, start both workflows by hand on
+the tag, with **release_checks** ticked for Test Profiles. The quickest candidate is
+therefore one tagged on a commit of `main` that passed the night before.
+
 The unused-code step of Security Quality is `scripts/check_unused_code.py`. It runs
 Vulture and leaves out the parameters of `Protocol` methods that have no body,
 which nothing can use; everything else in those files is still checked. Intentional

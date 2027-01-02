@@ -669,8 +669,69 @@ def test_release_candidates_run_the_upgrade_tests_and_avoid_duplicate_rc_image_s
 
     wanted = "(github.event_name == 'push' || inputs.release_checks)"
     assert workflow["jobs"]["fast"]["strategy"]["matrix"]["profile"] == (
-        "${{ fromJSON(" + wanted + """ && '["fast", "upgrade"]' || '["fast"]') }}"""
+        """${{ fromJSON(needs.nightly.outputs.passed == 'true' && '["upgrade"]' || """
+        + wanted + """ && '["fast", "upgrade"]' || '["fast"]') }}"""
     )
+
+
+def test_release_candidates_leave_out_only_checks_that_passed_on_their_commit_at_night() -> None:
+    not_covered_at_night = {"docs-image-build", "fast"}  # fast still runs the upgrade tests
+    for filename in ("tests.yml", "security-quality.yml"):
+        jobs = dict(_load_workflow(filename)["jobs"])
+        lookup = jobs.pop("nightly")
+        assert lookup["uses"] == "./.github/workflows/nightly-pass.yml"
+        assert lookup["if"] == "github.event_name == 'push'"
+        for name, job in jobs.items():
+            if name == "docs-image-build":
+                assert "needs" not in job
+                continue
+            assert job["needs"] == "nightly", name
+            # Without !cancelled(), a skipped or failed lookup would skip the checks too.
+            assert job["if"].startswith("${{ !cancelled() && "), name
+            leaves_out = "needs.nightly.outputs.passed != 'true' && " in job["if"]
+            assert leaves_out is (name not in not_covered_at_night), name
+
+    # A called workflow cannot hold more access than its caller gives it: without this,
+    # GitHub refuses to start the nightly checks at all.
+    for job in _load_workflow("nightly-checks.yml")["jobs"].values():
+        if "uses" in job:
+            assert job["permissions"] == {"actions": "read", "contents": "read"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "exit_code", "expected", "message"),
+    [
+        ("https://github.example/runs/1", 0, "passed=true", "::notice::"),
+        ("", 0, "passed=false", ""),
+        ("", 1, "passed=false", "::warning::"),
+    ],
+)
+def test_nightly_pass_lookup_runs_everything_unless_it_finds_a_recent_pass_of_the_commit(
+    tmp_path: Path, answer: str, exit_code: int, expected: str, message: str
+) -> None:
+    steps = _load_workflow("nightly-pass.yml")["jobs"]["lookup"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "lookup")
+    gh = tmp_path / "gh"
+    gh.write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/request\necho "{answer}"\nexit {exit_code}\n', encoding="utf-8")
+    gh.chmod(0o755)
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "GITHUB_REPOSITORY": "example/repo",
+            "GITHUB_SHA": "abc123",
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert output.read_text(encoding="utf-8").strip() == expected
+    assert result.stdout.startswith(message) and bool(result.stdout) is bool(message)
+    request = (tmp_path / "request").read_text(encoding="utf-8")
+    for part in ("nightly-checks.yml", "head_sha=abc123", "branch=main", "status=success", "now - 7 * 86400"):
+        assert part in request
 
 
 def test_nightly_checks_call_both_workflows_without_cancelling_each_other() -> None:
@@ -731,7 +792,7 @@ def test_policy_and_port_type_checks_run_in_one_workflow() -> None:
 
 def test_security_quality_splits_python_checks_onto_light_lane_and_skips_python_setup_for_rust() -> None:
     jobs = _load_workflow("security-quality.yml")["jobs"]
-    assert set(jobs) == {"security-python", "security-rust"}
+    assert set(jobs) == {"nightly", "security-python", "security-rust"}
     assert "ua-light" in jobs["security-python"]["runs-on"]
     assert "ua-test" in jobs["security-rust"]["runs-on"]
     rust_steps = jobs["security-rust"]["steps"]
