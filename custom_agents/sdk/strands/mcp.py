@@ -24,12 +24,14 @@ Strands MCP clients for Universal Agents.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import math
 import os
 import threading
+import weakref
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
@@ -54,6 +56,106 @@ from custom_messages.contracts.mcp_hosting_v1 import HostedMCPStartError
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_MCP_TOOL_TIMEOUT_SECONDS = 300.0
+DEFAULT_BROKER_HTTP_CONNECT_TIMEOUT_SECONDS = 5.0
+DEFAULT_BROKER_HTTP_WRITE_TIMEOUT_SECONDS = 30.0
+DEFAULT_BROKER_HTTP_POOL_TIMEOUT_SECONDS = 10.0
+DEFAULT_BROKER_HTTP_MAX_CONNECTIONS = 32
+DEFAULT_BROKER_HTTP_MAX_KEEPALIVE_CONNECTIONS = 16
+DEFAULT_BROKER_HTTP_KEEPALIVE_EXPIRY_SECONDS = 30.0
+
+
+class _PooledBrokerHttpClient:
+    __slots__ = ("client", "factory")
+
+    def __init__(self, client: httpx.AsyncClient, factory: Any) -> None:
+        self.client = client
+        self.factory = factory
+
+
+_BROKER_HTTP_CLIENTS_LOCK = threading.Lock()
+_BROKER_HTTP_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, _PooledBrokerHttpClient]
+] = weakref.WeakKeyDictionary()
+
+
+def _broker_http_limits() -> httpx.Limits:
+    return httpx.Limits(
+        max_connections=DEFAULT_BROKER_HTTP_MAX_CONNECTIONS,
+        max_keepalive_connections=DEFAULT_BROKER_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+        keepalive_expiry=DEFAULT_BROKER_HTTP_KEEPALIVE_EXPIRY_SECONDS,
+    )
+
+
+def _broker_http_timeout(read_timeout_seconds: float) -> httpx.Timeout:
+    bounded_read = max(5.0, float(read_timeout_seconds))
+    return httpx.Timeout(
+        connect=min(bounded_read, DEFAULT_BROKER_HTTP_CONNECT_TIMEOUT_SECONDS),
+        read=bounded_read,
+        write=min(bounded_read, DEFAULT_BROKER_HTTP_WRITE_TIMEOUT_SECONDS),
+        pool=min(bounded_read, DEFAULT_BROKER_HTTP_POOL_TIMEOUT_SECONDS),
+    )
+
+
+def _prune_closed_loops_locked() -> None:
+    # Keep-alive transports can hold references back to their event loop, so
+    # drop closed loops explicitly instead of waiting on WeakKeyDictionary GC.
+    closed_loops = [
+        loop for loop in tuple(_BROKER_HTTP_CLIENTS.keys()) if loop.is_closed()
+    ]
+    for loop in closed_loops:
+        _BROKER_HTTP_CLIENTS.pop(loop, None)
+
+
+async def _get_broker_http_client(base_url: str) -> httpx.AsyncClient:
+    """Return a shared pooled AsyncClient bound to the running event loop and base URL."""
+
+    loop = asyncio.get_running_loop()
+    factory = httpx.AsyncClient
+    replaced: httpx.AsyncClient | None = None
+    with _BROKER_HTTP_CLIENTS_LOCK:
+        _prune_closed_loops_locked()
+        by_url = _BROKER_HTTP_CLIENTS.setdefault(loop, {})
+        existing = by_url.get(base_url)
+        if (
+            existing is not None
+            and existing.factory is factory
+            and not existing.client.is_closed
+        ):
+            return existing.client
+        if existing is not None and not existing.client.is_closed:
+            replaced = existing.client
+        client = factory(
+            limits=_broker_http_limits(),
+            timeout=_broker_http_timeout(DEFAULT_MCP_TOOL_TIMEOUT_SECONDS),
+            trust_env=False,
+        )
+        by_url[base_url] = _PooledBrokerHttpClient(client=client, factory=factory)
+    if replaced is not None:
+        await replaced.aclose()
+    return client
+
+
+async def close_broker_http_clients(*, base_url: str | None = None) -> None:
+    """Close pooled broker HTTP clients bound to the currently running event loop."""
+
+    loop = asyncio.get_running_loop()
+    to_close: list[httpx.AsyncClient] = []
+    with _BROKER_HTTP_CLIENTS_LOCK:
+        _prune_closed_loops_locked()
+        by_url = _BROKER_HTTP_CLIENTS.get(loop)
+        if by_url:
+            if base_url is None:
+                to_close = [entry.client for entry in by_url.values()]
+                _BROKER_HTTP_CLIENTS.pop(loop, None)
+            else:
+                removed = by_url.pop(base_url, None)
+                if removed is not None:
+                    to_close = [removed.client]
+                if not by_url:
+                    _BROKER_HTTP_CLIENTS.pop(loop, None)
+    for client in to_close:
+        if not client.is_closed:
+            await client.aclose()
 
 
 def _broker_tool_use_id(tool_use_id: str) -> str:
@@ -185,6 +287,7 @@ class BrokeredMCPClient(MCPClient):
         self._ua_tool_name_prefix = tool_name_prefix
         self._ua_tool_timeout = timedelta(seconds=tool_timeout_seconds)
         self._ua_named_agent_type = str(named_agent_type or "").strip()
+        self._ua_pooled_base_urls: set[str] = set()
 
     @property
     def ua_connection_id(self) -> str:
@@ -194,15 +297,29 @@ class BrokeredMCPClient(MCPClient):
     def ua_record_digest(self) -> str:
         return self._ua_record_digest
 
+    async def aclose(self) -> None:
+        """Close pooled broker HTTP clients used by this client on the running loop."""
+
+        pooled_urls = getattr(self, "_ua_pooled_base_urls", None)
+        base_urls = tuple(pooled_urls) if isinstance(pooled_urls, set) else ()
+        if isinstance(pooled_urls, set):
+            pooled_urls.clear()
+        for base_url in base_urls:
+            await close_broker_http_clients(base_url=base_url)
+
     async def _post(self, suffix: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         base_url, token = secure_broker_connection()
-        timeout = max(5.0, self._ua_tool_timeout.total_seconds())
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(
-                f"{base_url}/v1/mcp/connections/{self._ua_connection_id}/{suffix}",
-                headers={"Authorization": f"Bearer {token}"},
-                json=dict(payload),
-            )
+        timeout = _broker_http_timeout(self._ua_tool_timeout.total_seconds())
+        client = await _get_broker_http_client(base_url)
+        pooled_urls = getattr(self, "_ua_pooled_base_urls", None)
+        if isinstance(pooled_urls, set):
+            pooled_urls.add(base_url)
+        response = await client.post(
+            f"{base_url}/v1/mcp/connections/{self._ua_connection_id}/{suffix}",
+            headers={"Authorization": f"Bearer {token}"},
+            json=dict(payload),
+            timeout=timeout,
+        )
         if response.status_code == httpx.codes.FORBIDDEN:
             raise _broker_refusal(response)
         start_failure = HostedMCPStartError.from_broker_answer(response.status_code, response.text)

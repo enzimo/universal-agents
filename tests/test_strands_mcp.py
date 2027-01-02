@@ -503,3 +503,114 @@ def test_mcp_attachment_metadata_is_not_forwarded_to_transport() -> None:
     assert stripped["server_url"] == profile["server_url"]
     assert "attachment" not in resolved
     assert resolved["name"] == "research"
+
+
+@pytest.mark.asyncio
+async def test_brokered_mcp_client_reuses_pooled_http_client_on_same_event_loop(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", "http://broker-pool.test")
+    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "pool-token")
+
+    real_client = httpx.AsyncClient
+    created_clients: list[httpx.AsyncClient] = []
+    created_kwargs: list[dict] = []
+    seen_timeouts: list[object] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_empty_discovery_response())
+
+    def tracked_client(**kwargs) -> httpx.AsyncClient:
+        created_kwargs.append(dict(kwargs))
+        instance = real_client(transport=httpx.MockTransport(handler), **kwargs)
+        orig_post = instance.post
+
+        async def tracked_post(*args, **post_kwargs):
+            seen_timeouts.append(post_kwargs.get("timeout"))
+            return await orig_post(*args, **post_kwargs)
+
+        instance.post = tracked_post  # type: ignore[method-assign]
+        created_clients.append(instance)
+        return instance
+
+    monkeypatch.setattr(httpx, "AsyncClient", tracked_client)
+    first = _brokered_client()
+    second = strands_mcp.BrokeredMCPClient(
+        connection_id="mcp_conn_test_5678",
+        record_digest="a" * 64,
+        tool_name_prefix="docs",
+        tool_timeout_seconds=45,
+        named_agent_type="WebResearchAgent",
+    )
+    try:
+        assert await first.load_tools() == []
+        await first._post("tools", {"record_digest": "a" * 64})
+        assert await second.load_tools() == []
+
+        assert len(created_clients) == 1
+        assert created_clients[0].is_closed is False
+        assert created_kwargs[0]["trust_env"] is False
+        limits = created_kwargs[0]["limits"]
+        assert isinstance(limits, httpx.Limits)
+        assert limits.max_connections == strands_mcp.DEFAULT_BROKER_HTTP_MAX_CONNECTIONS
+        assert (
+            limits.max_keepalive_connections
+            == strands_mcp.DEFAULT_BROKER_HTTP_MAX_KEEPALIVE_CONNECTIONS
+        )
+        assert len(seen_timeouts) == 3
+        assert isinstance(seen_timeouts[0], httpx.Timeout)
+        assert seen_timeouts[0].read == 30.0
+        assert isinstance(seen_timeouts[2], httpx.Timeout)
+        assert seen_timeouts[2].read == 45.0
+
+        await first.aclose()
+        assert created_clients[0].is_closed is True
+
+        # A subsequent call transparently opens a fresh pooled client.
+        await second._post("tools", {"record_digest": "a" * 64})
+        assert len(created_clients) == 2
+        assert created_clients[1].is_closed is False
+    finally:
+        await strands_mcp.close_broker_http_clients()
+
+
+def test_brokered_mcp_client_handles_separate_event_loops_cleanly(monkeypatch) -> None:
+    monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", "http://broker-loops.test")
+    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "loop-token")
+
+    real_client = httpx.AsyncClient
+    created_clients: list[httpx.AsyncClient] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_empty_discovery_response())
+
+    def tracked_client(**kwargs) -> httpx.AsyncClient:
+        instance = real_client(transport=httpx.MockTransport(handler), **kwargs)
+        created_clients.append(instance)
+        return instance
+
+    monkeypatch.setattr(httpx, "AsyncClient", tracked_client)
+    client = _brokered_client()
+
+    async def run_first_loop() -> asyncio.AbstractEventLoop:
+        loop = asyncio.get_running_loop()
+        await client._post("tools", {"record_digest": "a" * 64})
+        await client._post("tools", {"record_digest": "a" * 64})
+        # Deliberately leave the pooled client open across loop exit to prove
+        # the next event loop never reuses a closed-loop client.
+        return loop
+
+    async def run_second_loop(previous_loop: asyncio.AbstractEventLoop) -> None:
+        try:
+            await client._post("tools", {"record_digest": "a" * 64})
+            assert previous_loop.is_closed()
+            assert previous_loop not in strands_mcp._BROKER_HTTP_CLIENTS
+        finally:
+            await strands_mcp.close_broker_http_clients()
+
+    first_loop = asyncio.run(run_first_loop())
+    assert len(created_clients) == 1
+
+    asyncio.run(run_second_loop(first_loop))
+    assert len(created_clients) == 2
+    assert created_clients[1].is_closed is True
