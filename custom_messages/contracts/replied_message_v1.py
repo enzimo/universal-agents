@@ -115,7 +115,11 @@ def _normalize_replied_sent_at(raw_sent_at: Any) -> Optional[str]:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    utc_dt = parsed.astimezone(timezone.utc)
+    try:
+        utc_dt = parsed.astimezone(timezone.utc)
+    except OverflowError:
+        # Year 1 or 9999 with an offset has no UTC date ``datetime`` can hold.
+        return None
     if utc_dt.year < 1970 or utc_dt.year > 9999:
         return None
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{utc_dt.microsecond // 1000:03d}Z"

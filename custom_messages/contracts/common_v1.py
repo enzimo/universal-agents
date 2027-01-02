@@ -78,8 +78,27 @@ def contract_sha256(value: BaseModel | Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_contract_json(value).encode("utf-8")).hexdigest()
 
 
+def as_utc(value: datetime, *, field_name: str) -> datetime:
+    """``value`` (timezone-aware) moved to UTC; ``ValueError`` when UTC has no such date.
+
+    A time near year 1 or year 9999 with an offset (``0001-01-01T00:00:00+05:00``)
+    falls outside the dates ``datetime`` can hold once moved to UTC, and
+    ``astimezone`` raises ``OverflowError``, which pydantic would let escape as an
+    unexpected error instead of reporting an invalid field.
+    """
+
+    try:
+        return value.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError(f"{field_name} is outside the supported date range.") from None
+
+
 def _normalize_json_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
     """Return deterministic JSON data; floats are refused (see ``ContractJsonValue``)."""
+
+    # Runs before pydantic checks the type (``mode="before"``), so anything may arrive.
+    if not isinstance(value, Mapping):
+        raise ValueError("contract attributes must be a JSON object")
 
     def normalize(item: Any, *, depth: int) -> Any:
         if depth > _MAX_ATTRIBUTE_DEPTH:
@@ -129,6 +148,7 @@ class PrincipalDescriptorV1(ContractModel):
 
 
 __all__ = [
+    "as_utc",
     "ContractJsonValue",
     "ContractModel",
     "PermissionRisk",

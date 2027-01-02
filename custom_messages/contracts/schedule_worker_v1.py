@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from custom_messages.contracts.common_v1 import as_utc
 from custom_messages.contracts.schedule_execution_v1 import (
     ScheduleExecutionScopeV1 as ScheduleExecutionScopeV1,
 )
@@ -132,7 +133,7 @@ class ScheduleWorkerPolicySpecV1(WorkerContract):
     def validate_expiry(cls, value: datetime | None) -> datetime | None:
         if value is not None and value.tzinfo is None:
             raise ValueError("Policy expiry requires a timezone.")
-        return value.astimezone(timezone.utc) if value else None
+        return as_utc(value, field_name="expires_at_utc") if value else None
 
     @field_validator("rules")
     @classmethod
