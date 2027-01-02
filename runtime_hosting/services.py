@@ -78,6 +78,9 @@ class ManagedServiceReconciler:
         if revision is None:
             observation = ServiceBackendObservation(
                 observed_state=ServiceObservedState.FAILED,
+                # Nothing was stopped: the workload last recorded may still run.
+                workload_id=service.backend_workload_id,
+                workload_uid=service.backend_workload_uid,
                 error_code="revision_missing",
                 error_message="The immutable service revision is unavailable.",
             )
@@ -179,6 +182,12 @@ class ManagedServiceReconciler:
             )
             return ServiceBackendObservation(
                 observed_state=ServiceObservedState.FAILED,
+                # A failed pass changed nothing that is known: keep the workload
+                # last recorded. Dropping it made the next pass take a service
+                # without approval for one that never started (the check above)
+                # and report it stopped while its workload was still running.
+                workload_id=service.backend_workload_id,
+                workload_uid=service.backend_workload_uid,
                 error_code="service_reconciliation_failed",
                 error_message=str(exc),
             )
