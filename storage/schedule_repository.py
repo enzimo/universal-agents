@@ -40,7 +40,7 @@ from .operation_outcomes import (
     CommandOutcome, StoredOutcome, ensure_outcome_table, purge_expired, save_refusal, stored_outcome,
 )
 from .schema_setup import begin_schema_setup
-from .table_columns import ensure_column
+from .table_columns import ensure_bigint_column, ensure_column
 
 
 # Every column of a schedule row; a locked write (``write_locked``) names only these.
@@ -377,7 +377,7 @@ class _RelationalScheduleRepository:
                         schedule_json TEXT,
                         schedule_name TEXT,
                         objective_id TEXT,
-                        interval_ms INTEGER,
+                        interval_ms BIGINT,
                         cron_expression TEXT,
                         repeat_count INTEGER,
                         remaining_count INTEGER,
@@ -447,6 +447,10 @@ class _RelationalScheduleRepository:
     def _ensure_schedule_columns(self, conn: Any) -> None:
         for column_name, column_type in _SCHEDULE_COLUMN_MIGRATIONS.items():
             ensure_column(conn, "scheduled_messages", column_name, column_type, logger=self._logger)
+        # An interval is in milliseconds, so one longer than about 24.8 days
+        # passes PostgreSQL's 32-bit INTEGER: a schedule repeating every four
+        # weeks could be saved on SQLite and was refused on PostgreSQL.
+        ensure_bigint_column(conn, "scheduled_messages", "interval_ms", logger=self._logger)
 
     def _save_review(self, refused: ChangeRefused) -> None:
         if refused.review is None or repositories_are_read_only():

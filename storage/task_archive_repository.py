@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from storage.sql_dialect import SqlDialect, table_exists
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -101,6 +102,7 @@ class _RelationalTaskArchiveRepository:
     """Shared record operations for archived task persistence."""
 
     _dialect: SqlDialect
+    _logger: logging.Logger
 
     def stored_text_bytes_by_owner(self) -> dict[str, int]:
         """Bytes of each person's completed tasks kept here, by owner, in one aggregate.
@@ -303,18 +305,49 @@ class _RelationalTaskArchiveRepository:
             conn.commit()
 
     def get_subtask_task_jsons(self, parent_task_id: str) -> List[str]:
-        parent_expr = self._dialect.json_text_field("task_data", "parent_task_id")
+        """The archived tasks delegated from ``parent_task_id``, newest first.
+
+        The database finds the documents that hold the id as a JSON string and
+        each one is then read here. It is not asked to read the documents
+        itself: a query that parses the column parses every archived task, and
+        PostgreSQL refuses a document holding an escaped NUL character or an
+        unpaired surrogate, which task text taken from tool output can hold.
+        One such task made this lookup fail for every task on PostgreSQL, so
+        every finished task read as missing, while SQLite answered. A stored
+        document that cannot be read is skipped and logged for the same
+        reason: it must not hide the others.
+        """
+
+        # The id as a JSON string, written as save_completed_task's callers write it.
+        needle = json.dumps(str(parent_task_id))
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT task_data
+                SELECT task_id, task_data
                 FROM completed_tasks
-                WHERE {parent_expr} = {self._dialect.bind}
+                WHERE {self._dialect.contains("task_data")}
                 ORDER BY timestamp DESC
                 """,
-                (parent_task_id,),
+                (needle,),
             ).fetchall()
-        return [row[0] for row in rows if row and row[0]]
+        subtasks: List[str] = []
+        for row in rows:
+            task_json = row[1]
+            if not task_json:
+                continue
+            try:
+                document = json.loads(task_json)
+            except ValueError:
+                self._logger.warning(
+                    "An archived task's stored record cannot be read; it was left out of a subtask lookup. "
+                    "event=archived_task_record_unreadable task_id=%s parent_task_id=%s",
+                    row[0],
+                    parent_task_id,
+                )
+                continue
+            if isinstance(document, dict) and document.get("parent_task_id") == parent_task_id:
+                subtasks.append(task_json)
+        return subtasks
 
     def list_archived_tasks(
         self,

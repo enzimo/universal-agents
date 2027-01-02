@@ -671,7 +671,11 @@ def test_collapsed_task_archive_memory_review_schedule_and_execution_postgres_sq
     ta_repo.get_subtask_task_jsons("p-1")
     ta_repo.list_archived_tasks(limit=5, status="completed", owner_agent_id="ag-1", include_all_agents=False)
     assert "ON CONFLICT(archive_id) DO UPDATE SET" in ta_conn.statements[0][0]
-    assert "CAST(task_data AS JSONB) ->> 'parent_task_id' = %s" in ta_conn.statements[1][0]
+    # The subtask lookup searches the stored text and reads the candidates in Python: PostgreSQL
+    # refuses to parse a document holding an escaped NUL (tests/test_storage_security_audit.py).
+    assert "WHERE strpos(task_data, %s) > 0" in ta_conn.statements[1][0]
+    assert ta_conn.statements[1][1] == ('"p-1"',)
+    assert "JSONB" not in ta_conn.statements[1][0]
     assert ta_conn.statements[2] == (
         "SELECT 1 FROM pg_catalog.pg_class WHERE oid = to_regclass(%s) AND relkind IN ('r', 'p')",
         ("conversation_task_links",),
