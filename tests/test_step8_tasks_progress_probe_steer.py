@@ -2091,3 +2091,241 @@ def test_f14_concurrent_same_steer_id_two_threads_postgres(
             ).fetchone()[0]
         assert outbox_count == 1
         assert steer_count == 1
+
+
+def test_c02_lead_asked_task_query_takes_person_steer_guidance_and_later_task_answer(
+    tmp_path: Path,
+) -> None:
+    """C02: a lead root task waiting on a TaskQuery it asked treats person task.steer as proactive
+    guidance (never an interrupt answer), promotes WAITING -> ACCEPTED for the priority steering turn,
+    and still accepts and processes the later gateway task.answer for that TaskQuery."""
+
+    from custom_agents.protocol1_work_bridge.context import AgentBridgeHostContext
+    from custom_agents.protocol1_work_bridge.setup_escalation import (
+        AgentBridgeSetupAndEscalationHandler,
+    )
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_message_runtime import _handle_task_query_for_parent
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
+    from custom_messages.contracts.task_v1 import Task, TaskQuery
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+
+    storage = StorageSettings(
+        backend="sqlite",
+        sqlite=SqliteStorageSettings(path=str(tmp_path / "lead_c02.db")),
+    )
+    lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage)
+    tm = TaskManager(
+        logger=lead.logger,
+        storage_settings=storage,
+    )
+    lead.task_manager = tm
+    lead.mid_turn_steering = {"enabled": True, "apply_proactive_guidance_before_tools": True}
+    lead.stores.conversation_store = None
+
+    root_id = "root_lead_query_1"
+    query_id = "task_query_id_lead_c02"
+    now_iso = NOW.isoformat()
+    root_task = Task(
+        task_id=root_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Prepare rollout plan",
+    )
+    root_header = MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1")
+    root_meta = MessageMeta(
+        msg_correlation_id="corr_lead_q_c02",
+        conversation_id="conv_lead_q_c02",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+    )
+    assert tm.add_task(
+        root_task,
+        root_header,
+        root_meta,
+        owner_person_id="usr_alice",
+        handled_at=now_iso,
+    )
+    tm.add_task_query(
+        root_id,
+        TaskQuery(
+            task_query_id=query_id,
+            parent_task_id=root_id,
+            query_type=MessageMetaType.REQUEST,
+            message="Which region should receive traffic first?",
+        ),
+        timestamp=now_iso,
+        direction="outbound",
+    )
+    tm.update_main_task_state(root_id, ProgressState.WAITING, now_iso)
+    info = tm.get_task_info(root_id)
+    assert info is not None
+    assert info.state == ProgressState.WAITING
+    assert tm.is_waiting_on_task_query(root_id) is True
+
+    # Wire minimal deferred_inbox + setup_escalation handler + process_llm_interaction spy.
+    admitted_envelopes: list[MessageEnvelope] = []
+
+    class _FakeDeferredInbox:
+        async def admit_with_replay(
+            self,
+            envelope: MessageEnvelope,
+            *,
+            replay_admission: ReplayAdmission,
+        ) -> ReplayStatus:
+            _ = replay_admission
+            admitted_envelopes.append(envelope)
+            return ReplayStatus.NEW
+
+    lead.deferred_inbox = _FakeDeferredInbox()
+    llm_calls: list[Task] = []
+
+    async def _fake_process_llm_interaction(
+        *,
+        msg_content: Any,
+        msg_header: Any,
+        msg_meta: Any,
+    ) -> Task:
+        _ = msg_header, msg_meta
+        llm_calls.append(msg_content)
+        return Task(
+            task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Continuing with answer",
+        )
+
+    lead.process_llm_interaction = _fake_process_llm_interaction
+    lead.get_runtime_coordinator = lambda: SimpleNamespace(
+        defer_envelope_if_blocked=lambda **_kw: False
+    )
+    lead._find_original_task_query = lambda parent_id, qid: next(
+        (
+            q
+            for q in tm.get_task_queries(parent_id)
+            if q.task_query_id == qid and q.query_type == MessageMetaType.REQUEST
+        ),
+        None,
+    )
+
+    admitted_callback_count = 0
+
+    def _on_admitted() -> None:
+        nonlocal admitted_callback_count
+        admitted_callback_count += 1
+
+    setup_handler = AgentBridgeSetupAndEscalationHandler(
+        AgentBridgeHostContext(
+            agent=lead,
+            host=SimpleNamespace(team=TEAM, profile=SimpleNamespace(runtime="lead_1")),
+            clock=lambda: NOW,
+            logger=lead.logger,
+        ),
+        custody_coordinator=SimpleNamespace(
+            has_pending_pre_adoption_takeover=lambda _tid: False
+        ),
+        on_admitted=_on_admitted,
+    )
+
+    async def _run() -> None:
+        # Step 1: Person's message with recipient='lead' arrives as task.steer -> guidance_applied,
+        # NOT an interrupt answer; TaskQuery stays open; root moves WAITING -> ACCEPTED at queue front.
+        outcome = await apply_protocol1_task_steer(
+            lead,
+            task_info=info,
+            decoded=_person_steer(
+                root_id,
+                "steer_proposal_choice_1",
+                'For proposal p1 ("Rollout"), I choose: "Canary" (opt_canary)',
+            ),
+            blob_store=None,
+        )
+        assert outcome == "guidance_applied"
+        assert root_id not in lead.turn_execution.pending_interrupt_responses
+        assert [
+            item.steering_id
+            for item in lead.turn_execution.pending_proactive_task_steering[root_id]
+        ] == ["steer_proposal_choice_1"]
+        assert tm.is_waiting_on_task_query(root_id) is True
+        assert info.state == ProgressState.ACCEPTED
+        assert list(tm.task_state.task_queue)[0] == root_id
+
+        # Step 2: Later, the person answers the waiting TaskQuery without recipient -> gateway sends
+        # task.answer; lead validates, admits, records the RESPONSE, clears wait, and resumes the task.
+        answer_query = TaskQuery(
+            task_query_id=query_id,
+            parent_task_id=root_id,
+            query_type=MessageMetaType.RESPONSE,
+            message="Use us-west first.",
+        )
+        answer_meta = MessageMeta(
+            msg_correlation_id="corr_lead_q_c02",
+            conversation_id="conv_lead_q_c02",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+        )
+        answer_envelope = MessageEnvelope(
+            msg_content=answer_query,
+            msg_header=MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            msg_meta=answer_meta,
+        )
+        verified_gw = SimpleNamespace(
+            frame=SimpleNamespace(
+                message_id="msg_task_answer_c02",
+                issuer=SimpleNamespace(runtime="gateway-1", agent=None),
+            ),
+            certificate=SimpleNamespace(roles=("gateway",)),
+            session=None,
+            authority=SimpleNamespace(
+                token=SimpleNamespace(
+                    bound_to=SimpleNamespace(type="root_task", id=root_id),
+                ),
+            ),
+        )
+        decoded_answer = SimpleNamespace(
+            task_id=root_id,
+            question_id=query_id,
+            canonical_user_id="usr_alice",
+            text="Use us-west first.",
+            envelope=answer_envelope,
+            peer_edge=None,
+        )
+        setup_handler.validate_task_answer(verified_gw, decoded_answer)  # type: ignore[arg-type]
+        replay = ReplayAdmission(
+            receiver_scope=f"lead:{TEAM}",
+            installation=INSTALLATION,
+            runtime="gateway-1",
+            membership_epoch=1,
+            message_id="msg_task_answer_c02",
+            kind="task.answer",
+            frame_digest="d" * 64,
+            idempotency_key="idem_task_answer_c02",
+            admitted_at_utc=NOW,
+            keep_until_utc=NOW + timedelta(days=1),
+        )
+        admit_status = await setup_handler.admit_answer(decoded_answer, replay)
+        assert admit_status is ReplayStatus.NEW
+        assert admitted_callback_count == 1
+        assert len(admitted_envelopes) == 1
+
+        await _handle_task_query_for_parent(
+            lead,
+            answer_query,
+            answer_envelope.msg_header,
+            answer_meta,
+        )
+        assert tm.is_waiting_on_task_query(root_id) is False
+        assert any(
+            q.task_query_id == query_id
+            and q.query_type == MessageMetaType.RESPONSE
+            and q.message == "Use us-west first."
+            for q in tm.get_task_queries(root_id)
+        )
+        assert len(llm_calls) == 1
+        assert llm_calls[0].task_id == root_id
+
+    asyncio.run(_run())

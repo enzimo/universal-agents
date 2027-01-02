@@ -5756,6 +5756,7 @@ async def test_workspace_auth_and_session_include_capabilities_object(
         "attachment_download": True,
         "objective_tracking": True,
         "thread_archived_list": True,
+        "chat_recipient_lead": True,
     }
 
     async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
@@ -7881,3 +7882,988 @@ async def test_workspace_api_docs_examples_match_real_handlers_and_models(
         await website.workspace_api.broker.close()
         real_inbox.close()
         access_service.cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_chat_recipient_lead_validation_and_wrong_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A1 / C01: wrong recipient values (including null, file part, duplicates) fail with 400 before storage."""
+
+    from aiohttp import FormData
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+
+        # Use "pending_session" so _StatefulFakeGateway.waiting_question_id_for_session returns waiting_question.
+        session_key = "pending_session"
+        store.create_session(
+            session_key=session_key,
+            conversation_id="conv_pending_val",
+            manager_agent_id="manager_1",
+            channel_name="website",
+            user_id="user_alpha",
+            chat_id=WEB_CHAT_CHAT_ID,
+            owner_canonical_user_id="user_alpha",
+        )
+        gateway.waiting_question = "q_wait_validation"  # type: ignore[attr-defined]
+
+        # Every wrong JSON value (including explicit null) is refused with 400 before storage.
+        bad_json_values: list[object] = [
+            None,
+            "",
+            "   ",
+            "worker",
+            "LEAD",
+            " lead ",
+            "lead\n",
+            123,
+            True,
+            ["lead"],
+            {"role": "lead"},
+        ]
+        for index, bad_value in enumerate(bad_json_values):
+            req_id = f"req-bad-json-{index}"
+            resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers_a,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": req_id,
+                    "message": "For proposal p1, choose opt_a",
+                    "recipient": bad_value,
+                },
+            )
+            assert resp.status == 400, f"expected 400 for recipient={bad_value!r}"
+            body = await resp.json()
+            assert body["status"] == "error"
+            assert body["code"] == "bad_request"
+            assert (
+                website.application.transcripts.get_exchange(  # type: ignore[attr-defined]
+                    owner_canonical_user_id="user_alpha",
+                    session_key=session_key,
+                    client_request_id=req_id,
+                )
+                is None
+            )
+
+        # Multipart file part named "recipient" (e.g. FormData Blob) -> 400 before storage (C01).
+        form_blob = FormData()
+        form_blob.add_field("session_key", session_key)
+        form_blob.add_field("client_request_id", "req-bad-mp-blob")
+        form_blob.add_field("message", "For proposal p1, choose opt_a")
+        form_blob.add_field(
+            "recipient",
+            b"lead",
+            filename="blob",
+            content_type="application/octet-stream",
+        )
+        resp_blob = await client.post(
+            "/api/workspace/chat", headers=headers_a, data=form_blob
+        )
+        assert resp_blob.status == 400
+        assert (await resp_blob.json())["code"] == "bad_request"
+        assert (
+            website.application.transcripts.get_exchange(  # type: ignore[attr-defined]
+                owner_canonical_user_id="user_alpha",
+                session_key=session_key,
+                client_request_id="req-bad-mp-blob",
+            )
+            is None
+        )
+
+        # Duplicate multipart "recipient" parts (invalid+lead and lead+lead) -> 400 before storage.
+        for req_id, values in (
+            ("req-bad-mp-dup-mixed", ("worker", "lead")),
+            ("req-bad-mp-dup-same", ("lead", "lead")),
+        ):
+            form_dup = FormData()
+            form_dup.add_field("session_key", session_key)
+            form_dup.add_field("client_request_id", req_id)
+            form_dup.add_field("message", "Choice")
+            for val in values:
+                form_dup.add_field("recipient", val)
+            resp_dup = await client.post(
+                "/api/workspace/chat", headers=headers_a, data=form_dup
+            )
+            assert resp_dup.status == 400
+            assert (await resp_dup.json())["code"] == "bad_request"
+            assert (
+                website.application.transcripts.get_exchange(  # type: ignore[attr-defined]
+                    owner_canonical_user_id="user_alpha",
+                    session_key=session_key,
+                    client_request_id=req_id,
+                )
+                is None
+            )
+
+        # Wrong multipart recipient with a real file attachment -> 400, zero stored attachments.
+        instance_root = Path(h["config"].instance_root)  # type: ignore[attr-defined]
+        files_before = (
+            sorted(instance_root.rglob("*")) if instance_root.exists() else []
+        )
+        form_file = FormData()
+        form_file.add_field("session_key", session_key)
+        form_file.add_field("client_request_id", "req-bad-mp-with-file")
+        form_file.add_field("message", "Choice with file")
+        form_file.add_field("recipient", "worker")
+        form_file.add_field(
+            "file",
+            b"must-not-be-stored",
+            filename="secret.txt",
+            content_type="text/plain",
+        )
+        resp_file = await client.post(
+            "/api/workspace/chat", headers=headers_a, data=form_file
+        )
+        assert resp_file.status == 400
+        assert (await resp_file.json())["code"] == "bad_request"
+        assert (
+            website.application.transcripts.get_exchange(  # type: ignore[attr-defined]
+                owner_canonical_user_id="user_alpha",
+                session_key=session_key,
+                client_request_id="req-bad-mp-with-file",
+            )
+            is None
+        )
+        files_after = (
+            sorted(instance_root.rglob("*")) if instance_root.exists() else []
+        )
+        assert files_after == files_before
+
+        # Nothing reached the lead or answered the waiting question.
+        assert gateway.sent_user_messages == []  # type: ignore[attr-defined]
+        assert gateway.replies_to_pending == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_workspace_chat_recipient_lead_real_gateway_questions_ordering_parallel_and_idempotency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A1 / A3: real UserGateway + SQLite proof of recipient='lead' across worker/lead questions,
+    question arrival/shown/close ordering, duplicate/concurrent client_request_id, and parallel_thread off/on."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from assistant_gateway.application.pending_questions import (
+        NO_LONGER_WAITING_TEXT,
+        QUESTION_WAITING_INTRO_TEXT,
+    )
+    from assistant_gateway.gateway import UserGateway
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import (
+        MessageHeader,
+        MessageMeta,
+    )
+    from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from tests.broker_access_support import bind_gateway_test_signer
+    from tests.protocol1_work_support import (
+        CapturedProtocol1Frame,
+        attach_gateway_protocol1_work,
+    )
+    from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
+
+    config = GatewayInstanceConfig.create(
+        instance_name="ws_recipient_real",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_test",
+        timezone="UTC",
+        manager_agent_id="manager_1234",
+    )
+    config.delivery.quiet_hours.enabled = False
+    config.interactive_apps.internal_website.enabled = True
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    config.interactive_apps.internal_website.workspace_api.enabled = True
+    config.save()
+
+    class _LeadTransport:
+        connected = True
+
+        def __init__(self) -> None:
+            self.gateway: UserGateway | None = None
+            self.task_requests: list[dict[str, object]] = []
+            self.task_answers: list[dict[str, object]] = []
+            self.steer_commands: list[dict[str, object]] = []
+            self.on_task_request_publish: object = None
+
+        async def on_protocol1_publish(self, captured: CapturedProtocol1Frame) -> None:
+            assert self.gateway is not None
+            if captured.kind == "task.request":
+                body = dict(captured.body)
+                self.task_requests.append(body)
+                if callable(self.on_task_request_publish):
+                    hook = self.on_task_request_publish
+                    self.on_task_request_publish = None
+                    await hook(body)
+                task_id = str(body["task_id"])
+                work = dict(body.get("work") or {})
+                corr_id = next(
+                    (
+                        wait_corr
+                        for (wait_corr, wait_task_id) in self.gateway._manager_client._response_queues
+                        if wait_task_id == task_id
+                    ),
+                    None,
+                )
+                assert corr_id is not None
+                await self.gateway._manager_client.handle_response(
+                    MessageEnvelope(
+                        msg_content=Task(
+                            task_id=task_id,
+                            task_type=MessageMetaType.RESPONSE,
+                            problem_statement=str(body.get("instructions") or ""),
+                            answer=TaskAnswer(
+                                answer=f"Lead received: {body.get('instructions')}",
+                                summary="",
+                            ),
+                        ),
+                        msg_header=MessageHeader(from_agent_id="manager_1234"),
+                        msg_meta=MessageMeta(
+                            msg_correlation_id=corr_id,
+                            conversation_id=work.get("conversation_id"),
+                            requester_type=RequesterType.USER_REQUESTER,
+                        ),
+                    )
+                )
+            elif captured.kind == "task.answer":
+                body = dict(captured.body)
+                self.task_answers.append(body)
+                question_id = str(body["question_id"])
+                task_id = str(body["task_id"])
+                pending = self.gateway.state_store.get_pending_query(question_id)
+                assert pending is not None
+                await self.gateway._manager_client.handle_response(
+                    MessageEnvelope(
+                        msg_content=Task(
+                            task_id=task_id,
+                            task_type=MessageMetaType.RESPONSE,
+                            problem_statement="Answered question",
+                            answer=TaskAnswer(
+                                answer=f"Question {question_id} answered: {body.get('text')}",
+                                summary="",
+                            ),
+                        ),
+                        msg_header=MessageHeader(from_agent_id="manager_1234"),
+                        msg_meta=MessageMeta(
+                            msg_correlation_id=pending.correlation_id,
+                            conversation_id=pending.conversation_id,
+                            requester_type=RequesterType.USER_REQUESTER,
+                        ),
+                    )
+                )
+
+        async def command(
+            self,
+            kind: str,
+            body: dict[str, object],
+            *,
+            person_ref: str,
+            request_id: str,
+            timeout: object = None,
+            attempts: int | None = None,
+        ) -> dict[str, object]:
+            del person_ref, request_id, timeout, attempts
+            if kind == "tasks.probe":
+                return {
+                    "outcome": "ok",
+                    "task_id": str(body.get("task_id") or ""),
+                    "known": True,
+                }
+            if kind == "tasks.steer":
+                self.steer_commands.append(dict(body))
+                return {
+                    "outcome": "ok",
+                    "state": "accepted",
+                    "steer_id": str(body.get("steer_id") or ""),
+                    "task_id": str(body.get("task_id") or ""),
+                }
+            return {"outcome": "ok"}
+
+    lead = _LeadTransport()
+    store = GatewayStateStore(str(tmp_path / "real_state.db"))
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        state_store=store,
+        team_services=lead,
+    )
+    bind_gateway_test_signer(gateway)
+    gateway._manager_client.set_runtime(lead)
+    lead.gateway = gateway
+    p1 = attach_gateway_protocol1_work(gateway, on_publish=lead.on_protocol1_publish)
+    gateway._clarification_core._is_agent_live = lambda _agent_id: True  # type: ignore[attr-defined]
+
+    owner_id = config.user.canonical_user_id
+    token_result = gateway._identity_service.issue_web_token(
+        canonical_user_id=owner_id,
+        label="Workspace Display",
+    )
+    assert token_result is not None
+    website = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    def _add_waiting_question(
+        *,
+        session_key: str,
+        conversation_id: str,
+        corr_id: str,
+        parent_task_id: str,
+        query_id: str,
+        question_text: str,
+        asking_agent_id: str,
+        asking_agent_role: str,
+        mark_shown: bool = True,
+    ) -> None:
+        store.record_request(
+            correlation_id=corr_id,
+            session_key=session_key,
+            request_kind="interactive",
+            request_text="Background work",
+            conversation_id=conversation_id,
+            followup_to_task_id=None,
+            status="timed_out",
+        )
+        query = TaskQuery(
+            task_query_id=query_id,
+            parent_task_id=parent_task_id,
+            query_type=MessageMetaType.REQUEST,
+            message=question_text,
+        )
+        store.add_pending_query(
+            session_key=session_key,
+            correlation_id=corr_id,
+            task_query_id=query_id,
+            parent_task_id=parent_task_id,
+            conversation_id=conversation_id,
+            query_text=question_text,
+            query_payload_json=query.model_dump_json(),
+            asking_agent_id=asking_agent_id,
+            asking_agent_role=asking_agent_role,
+        )
+        if mark_shown:
+            store.mark_pending_query_shown(query_id)
+
+    try:
+        async with TestClient(TestServer(website.build_app())) as client:
+            auth = await client.post(
+                "/api/workspace/auth",
+                json={"token": token_result.raw_token},
+            )
+            assert auth.status == 200
+            bearer = (await auth.json())["access_token"]
+            headers = {"Authorization": f"Bearer {bearer}"}
+
+            created = await client.post("/api/workspace/sessions", headers=headers)
+            assert created.status == 201
+            session_info = (await created.json())["session"]
+            session_key = session_info["session_key"]
+            conversation_id = session_info["conversation_id"]
+            assert p1.delivery_refs.ref(session_key)
+
+            # 1a. Non-lead worker question row waiting: recipient="lead" goes straight to lead
+            #     and leaves the worker's pending query row open and untouched.
+            _add_waiting_question(
+                session_key=session_key,
+                conversation_id=conversation_id,
+                corr_id="corr_nonlead_worker",
+                parent_task_id="task_nonlead_worker",
+                query_id="q_nonlead_worker",
+                question_text="Worker asks: which schema?",
+                asking_agent_id="worker_research",
+                asking_agent_role="worker",
+            )
+            to_lead_nonlead = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-lead-nonlead-worker",
+                    "message": "Proposal choice while non-lead row waits",
+                    "recipient": "lead",
+                },
+            )
+            assert to_lead_nonlead.status == 200
+            assert len(lead.task_requests) == 1
+            assert lead.task_answers == []
+            nonlead_q = store.get_pending_query("q_nonlead_worker")
+            assert nonlead_q is not None and nonlead_q.status == "open"
+            store.close_open_pending_queries_for_task(
+                correlation_id="corr_nonlead_worker",
+                parent_task_id="task_nonlead_worker",
+                status="task_ended",
+            )
+
+            # 1b. Another task's waiting question in the thread: recipient="lead" goes to lead and
+            #     leaves the question open; later message without recipient answers it via task.answer.
+            _add_waiting_question(
+                session_key=session_key,
+                conversation_id=conversation_id,
+                corr_id="corr_worker_1",
+                parent_task_id="task_worker_1",
+                query_id="q_worker_1",
+                question_text="Background task asks: which bucket?",
+                asking_agent_id="manager_1234",
+                asking_agent_role="lead",
+            )
+            to_lead = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-lead-worker-q",
+                    "message": 'For proposal p1 ("Rollout"), I choose: "Canary" (opt_canary)',
+                    "recipient": "lead",
+                },
+            )
+            assert to_lead.status == 200
+            assert len(lead.task_requests) == 2
+            # New Web Chat sessions start with Run concurrently (parallel_thread) ON.
+            assert lead.task_requests[-1]["work"]["parallel_thread"] is True  # type: ignore[index]
+            assert lead.task_answers == []
+            worker_q = store.get_pending_query("q_worker_1")
+            assert worker_q is not None and worker_q.status == "open"
+
+            # Same client_request_id replayed sequentially while question still waits -> idempotent!
+            replay = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-lead-worker-q",
+                    "message": 'For proposal p1 ("Rollout"), I choose: "Canary" (opt_canary)',
+                    "recipient": "lead",
+                },
+            )
+            assert replay.status == 200
+            assert len(lead.task_requests) == 2
+            assert lead.task_answers == []
+            assert store.get_pending_query("q_worker_1").status == "open"  # type: ignore[union-attr]
+
+            # Concurrent duplicate client_request_id while question waits -> single delivery, never answers question!
+            c1, c2 = await asyncio.gather(
+                client.post(
+                    "/api/workspace/chat",
+                    headers=headers,
+                    json={
+                        "session_key": session_key,
+                        "client_request_id": "req-lead-concurrent-dup",
+                        "message": "Concurrent proposal choice",
+                        "recipient": "lead",
+                    },
+                ),
+                client.post(
+                    "/api/workspace/chat",
+                    headers=headers,
+                    json={
+                        "session_key": session_key,
+                        "client_request_id": "req-lead-concurrent-dup",
+                        "message": "Concurrent proposal choice",
+                        "recipient": "lead",
+                    },
+                ),
+            )
+            assert c1.status == 200 and c2.status == 200
+            assert len(lead.task_requests) == 3
+            assert lead.task_answers == []
+            assert store.get_pending_query("q_worker_1").status == "open"  # type: ignore[union-attr]
+
+            # Subsequent message WITHOUT recipient answers the waiting question!
+            answer_worker = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-answer-worker-q",
+                    "message": "Use the reports bucket.",
+                },
+            )
+            assert answer_worker.status == 200
+            assert len(lead.task_answers) == 1
+            assert lead.task_answers[0]["question_id"] == "q_worker_1"
+            assert store.get_pending_query("q_worker_1").status == "answered"  # type: ignore[union-attr]
+
+            # 2. Lead-asked waiting question (asking_agent_role="lead"): recipient="lead" STILL goes
+            #    as an ordinary message and leaves the lead's waiting question open; later message answers it.
+            _add_waiting_question(
+                session_key=session_key,
+                conversation_id=conversation_id,
+                corr_id="corr_lead_q",
+                parent_task_id="task_lead_q",
+                query_id="q_lead_1",
+                question_text="Lead asks: which region?",
+                asking_agent_id="manager_1234",
+                asking_agent_role="lead",
+            )
+            to_lead_over_lead_q = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-lead-over-lead-q",
+                    "message": "For proposal p2, choose opt_b",
+                    "recipient": "lead",
+                },
+            )
+            assert to_lead_over_lead_q.status == 200
+            assert len(lead.task_requests) == 4
+            assert len(lead.task_answers) == 1
+            assert store.get_pending_query("q_lead_1").status == "open"  # type: ignore[union-attr]
+
+            answer_lead_q = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-answer-lead-q",
+                    "message": "us-west",
+                },
+            )
+            assert answer_lead_q.status == 200
+            assert len(lead.task_answers) == 2
+            assert lead.task_answers[1]["question_id"] == "q_lead_1"
+            assert store.get_pending_query("q_lead_1").status == "answered"  # type: ignore[union-attr]
+
+            # 3. A3 ordering cases:
+            # 3a. Question arrived but NOT YET SHOWN (was_shown=False): recipient="lead" reaches lead
+            #     directly without bouncing QUESTION_WAITING_INTRO_TEXT or marking it shown.
+            _add_waiting_question(
+                session_key=session_key,
+                conversation_id=conversation_id,
+                corr_id="corr_unshown",
+                parent_task_id="task_unshown",
+                query_id="q_unshown_1",
+                question_text="Unshown worker question?",
+                asking_agent_id="worker_unshown",
+                asking_agent_role="worker",
+                mark_shown=False,
+            )
+            unshown_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-lead-unshown",
+                    "message": "Choice while unshown waits",
+                    "recipient": "lead",
+                },
+            )
+            assert unshown_resp.status == 200
+            unshown_body = await unshown_resp.json()
+            assert all(
+                QUESTION_WAITING_INTRO_TEXT not in m["content"]
+                for m in unshown_body["messages"]
+            )
+            assert len(lead.task_requests) == 5
+            assert len(lead.task_answers) == 2
+            q_unshown_row = store.get_pending_query("q_unshown_1")
+            assert q_unshown_row is not None
+            assert q_unshown_row.status == "open" and q_unshown_row.was_shown is False
+
+            # 3b. Question arrives WHILE send_user_message is in flight: message reaches lead and
+            #     newly arrived question stays open.
+            async def _arrive_in_flight(_body: dict[str, object]) -> None:
+                _add_waiting_question(
+                    session_key=session_key,
+                    conversation_id=conversation_id,
+                    corr_id="corr_inflight",
+                    parent_task_id="task_inflight",
+                    query_id="q_inflight_1",
+                    question_text="Arrived mid-flight?",
+                    asking_agent_id="worker_inflight",
+                    asking_agent_role="worker",
+                )
+
+            lead.on_task_request_publish = _arrive_in_flight
+            inflight_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-lead-inflight",
+                    "message": "Choice during arrival",
+                    "recipient": "lead",
+                },
+            )
+            assert inflight_resp.status == 200
+            assert len(lead.task_requests) == 6
+            assert len(lead.task_answers) == 2
+            assert store.get_pending_query("q_inflight_1").status == "open"  # type: ignore[union-attr]
+
+            # 3c. Question closes right as recipient="lead" is sent: reaches lead cleanly, never
+            #     returns NO_LONGER_WAITING_TEXT.
+            store.close_open_pending_queries_for_task(
+                correlation_id="corr_unshown",
+                parent_task_id="task_unshown",
+                status="task_ended",
+            )
+            store.close_open_pending_queries_for_task(
+                correlation_id="corr_inflight",
+                parent_task_id="task_inflight",
+                status="task_ended",
+            )
+            closed_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-lead-after-close",
+                    "message": "Choice as question closed",
+                    "recipient": "lead",
+                },
+            )
+            assert closed_resp.status == 200
+            closed_body = await closed_resp.json()
+            assert all(
+                NO_LONGER_WAITING_TEXT not in m["content"]
+                for m in closed_body["messages"]
+            )
+            assert len(lead.task_requests) == 7
+            assert len(lead.task_answers) == 2
+
+            # 4. Run concurrently (parallel_thread) OFF (False) and ON (True), both idle and busy:
+            # 4a. Toggle parallel_thread=False via workspace PATCH endpoint and send with question waiting.
+            patch_off = await client.patch(
+                f"/api/workspace/sessions/{session_key}",
+                headers=headers,
+                json={"parallel_thread": False, "conversation_id": conversation_id},
+            )
+            assert patch_off.status == 200
+            _add_waiting_question(
+                session_key=session_key,
+                conversation_id=conversation_id,
+                corr_id="corr_par_off",
+                parent_task_id="task_par_off",
+                query_id="q_par_off",
+                question_text="Worker asks while parallel is off?",
+                asking_agent_id="worker_par",
+                asking_agent_role="worker",
+            )
+            par_off_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "req-lead-parallel-off",
+                    "message": "Proposal choice with parallel off",
+                    "recipient": "lead",
+                },
+            )
+            assert par_off_resp.status == 200
+            assert len(lead.task_requests) == 8
+            assert bool(lead.task_requests[-1]["work"].get("parallel_thread", False)) is False  # type: ignore[index, union-attr]
+            assert store.get_pending_query("q_par_off").status == "open"  # type: ignore[union-attr]
+
+            # 4b. Active running request in the thread (both parallel_thread=False on session_key
+            #     and parallel_thread=True on a second thread) with a waiting question -> sends
+            #     tasks.steer to lead, NOT task.answer; waiting question stays open!
+            created_par = await client.post("/api/workspace/sessions", headers=headers)
+            assert created_par.status == 201
+            session_par_info = (await created_par.json())["session"]
+            session_par_key = session_par_info["session_key"]
+            conv_par_id = session_par_info["conversation_id"]
+            assert session_par_info["parallel_thread"] is True
+            _add_waiting_question(
+                session_key=session_par_key,
+                conversation_id=conv_par_id,
+                corr_id="corr_par_on_busy_q",
+                parent_task_id="task_par_on_busy_q",
+                query_id="q_par_on_busy",
+                question_text="Worker asks while parallel is on and busy?",
+                asking_agent_id="worker_par_on",
+                asking_agent_role="worker",
+            )
+            for idx, (s_key, c_id, run_corr, run_task, q_id) in enumerate(
+                (
+                    (session_key, conversation_id, "corr_running_off", "root_running_off", "q_par_off"),
+                    (session_par_key, conv_par_id, "corr_running_on", "root_running_on", "q_par_on_busy"),
+                )
+            ):
+                store.record_request(
+                    correlation_id=run_corr,
+                    session_key=s_key,
+                    request_kind="interactive",
+                    request_text="Ongoing root task",
+                    conversation_id=c_id,
+                    followup_to_task_id=None,
+                    status="pending",
+                    active_task_id=run_task,
+                    run_state="running",
+                )
+                steer_resp = await client.post(
+                    "/api/workspace/chat",
+                    headers=headers,
+                    json={
+                        "session_key": s_key,
+                        "client_request_id": f"req-lead-busy-{idx}",
+                        "message": f"Proposal choice while busy #{idx}",
+                        "recipient": "lead",
+                    },
+                )
+                assert steer_resp.status == 200
+                assert store.get_pending_query(q_id).status == "open"  # type: ignore[union-attr]
+            assert len(lead.steer_commands) == 2
+            assert [cmd["task_id"] for cmd in lead.steer_commands] == [
+                "root_running_off",
+                "root_running_on",
+            ]
+            assert len(lead.task_answers) == 2
+    finally:
+        await website.workspace_api.broker.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_chat_recipient_lead_attachments_referenced_conversations_and_authority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A1 / A4: recipient='lead' forwards attachments + referenced_conversation_ids while question waits,
+    grants no new authority (auth, owner, channel, slash commands, archived/saved Ask, access inbox),
+    and leaves browser /api/web-chat/chat untouched."""
+
+    from aiohttp import FormData
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        auth_a = await (
+            await client.post(
+                "/api/workspace/auth",
+                json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+            )
+        ).json()
+        bearer_a = auth_a["access_token"]
+        bearer_b = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_beta.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        headers_b = {"Authorization": f"Bearer {bearer_b}"}
+
+        # Create two threads for Alpha: "pending_session" (so fake waiting_question_id is active)
+        # and a second thread to reference via referenced_conversation_ids.
+        session_key = "pending_session"
+        store.create_session(
+            session_key=session_key,
+            conversation_id="conv_pending_auth",
+            manager_agent_id="manager_1",
+            channel_name="website",
+            user_id="user_alpha",
+            chat_id=WEB_CHAT_CHAT_ID,
+            owner_canonical_user_id="user_alpha",
+        )
+
+        s2_resp = await client.post("/api/workspace/sessions", headers=headers_a)
+        assert s2_resp.status == 201
+        session_2 = (await s2_resp.json())["session"]
+        ref_conv_id = session_2["conversation_id"]
+
+        # Seed a waiting question AND a waiting Access Inbox request.
+        gateway.waiting_question = "q_wait_auth"  # type: ignore[attr-defined]
+        inbox_req = gateway.access_inbox.requests["req_alpha_1"]  # type: ignore[attr-defined]
+        assert inbox_req["status"] == "waiting"
+
+        # 1. Multipart attachment + referenced_conversation_ids with recipient="lead" while question waits.
+        form = FormData()
+        form.add_field("session_key", session_key)
+        form.add_field("client_request_id", "req-lead-mp-ref")
+        form.add_field("message", "Proposal choice with context")
+        form.add_field("recipient", "lead")
+        form.add_field("referenced_conversation_ids", json.dumps([ref_conv_id]))
+        form.add_field(
+            "file",
+            b"proposal supporting notes",
+            filename="notes.txt",
+            content_type="text/plain",
+        )
+        mp_resp = await client.post(
+            "/api/workspace/chat", headers=headers_a, data=form
+        )
+        assert mp_resp.status == 200
+        mp_body = await mp_resp.json()
+        assert mp_body["referenced_conversations_sent"] is True
+        assert len(gateway.sent_user_messages) == 1  # type: ignore[attr-defined]
+        sent = gateway.sent_user_messages[0]  # type: ignore[attr-defined]
+        assert len(sent["attachments"]) == 1
+        assert [ref.conversation_id for ref in sent["referenced_conversations"]] == [
+            ref_conv_id
+        ]
+        assert gateway.replies_to_pending == []  # type: ignore[attr-defined]
+        # Sending recipient="lead" never decides an open Access Inbox request.
+        assert gateway.access_inbox.requests["req_alpha_1"]["status"] == "waiting"  # type: ignore[attr-defined]
+
+        # 2. A4: Unauthenticated caller gets 401.
+        unauth = await client.post(
+            "/api/workspace/chat",
+            json={
+                "session_key": session_key,
+                "client_request_id": "req-unauth",
+                "message": "Hi",
+                "recipient": "lead",
+            },
+        )
+        assert unauth.status == 401
+        assert (await unauth.json())["code"] == "unauthorized"
+
+        # 3. A4: Foreign user gets 404.
+        foreign = await client.post(
+            "/api/workspace/chat",
+            headers=headers_b,
+            json={
+                "session_key": session_key,
+                "client_request_id": "req-foreign",
+                "message": "Steal thread",
+                "recipient": "lead",
+            },
+        )
+        assert foreign.status == 404
+        assert (await foreign.json())["code"] == "not_found"
+
+        # 4. A4: Non-Web-Chat (Telegram) session gets 404.
+        store.create_session(
+            session_key="tg_session_alpha",
+            conversation_id="conv_tg_alpha",
+            manager_agent_id="manager_1",
+            channel_name="telegram",
+            user_id="user_alpha",
+            chat_id="12345",
+            owner_canonical_user_id="user_alpha",
+        )
+        tg_resp = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_key": "tg_session_alpha",
+                "client_request_id": "req-tg",
+                "message": "Cross channel",
+                "recipient": "lead",
+            },
+        )
+        assert tg_resp.status == 404
+        assert (await tg_resp.json())["code"] == "not_found"
+
+        # 5. A4: Privileged slash commands still refused with 403.
+        for idx, cmd in enumerate(("/user token", "/access", "/auth")):
+            cmd_resp = await client.post(
+                "/api/workspace/chat",
+                headers=headers_a,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": f"req-priv-{idx}",
+                    "message": cmd,
+                    "recipient": "lead",
+                },
+            )
+            assert cmd_resp.status == 403
+            assert (await cmd_resp.json())["code"] == "forbidden"
+
+        # 6. A4: Saved Ask thread refused with 409 thread_saved.
+        store.create_session(
+            session_key="saved_ask_alpha",
+            conversation_id="conv_saved_ask_alpha",
+            manager_agent_id="manager_1",
+            channel_name="website",
+            user_id="user_alpha",
+            chat_id=WEB_CHAT_CHAT_ID,
+            owner_canonical_user_id="user_alpha",
+        )
+        store.lock_saved_ask_session(
+            "saved_ask_alpha",
+            saved_knowledge_page="personal/ask-notes",
+            expected_last_session_sequence=0,
+        )
+        saved_resp = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_key": "saved_ask_alpha",
+                "client_request_id": "req-saved-ask",
+                "message": "Try saved ask",
+                "recipient": "lead",
+            },
+        )
+        assert saved_resp.status == 409
+        assert (await saved_resp.json())["code"] == "thread_saved"
+
+        # 7. Non-goal 2: Browser /api/web-chat/chat ignores recipient (allow_recipient_lead=False)
+        #    and keeps answering the waiting question on pending_session as before.
+        browser_auth = await client.post(
+            "/api/web-chat/auth",
+            json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+        )
+        assert browser_auth.status == 200
+        cookie = browser_auth.cookies["ua_web_chat_session"].value
+        browser_resp = await client.post(
+            "/api/web-chat/chat",
+            headers={"Cookie": f"ua_web_chat_session={cookie}"},
+            json={
+                "session_key": session_key,
+                "client_request_id": "req-browser-unchanged",
+                "message": "Browser answer",
+                "recipient": "lead",
+            },
+        )
+        assert browser_resp.status == 200
+        assert len(gateway.replies_to_pending) == 1  # type: ignore[attr-defined]
+
+        # 8. A4: Archived thread refused with 409 thread_archived.
+        arch_resp = await client.post(
+            f"/api/workspace/sessions/{session_key}/archive",
+            headers=headers_a,
+        )
+        assert arch_resp.status == 200
+        archived_chat = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_key": session_key,
+                "client_request_id": "req-archived-lead",
+                "message": "Try archived",
+                "recipient": "lead",
+            },
+        )
+        assert archived_chat.status == 409
+        assert (await archived_chat.json())["code"] == "thread_archived"
+
+        # 9. A4: Revoked bearer token gets 401.
+        logout = await client.post("/api/workspace/logout", headers=headers_a)
+        assert logout.status == 200
+        after_logout = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_key": session_2["session_key"],
+                "client_request_id": "req-revoked",
+                "message": "After logout",
+                "recipient": "lead",
+            },
+        )
+        assert after_logout.status == 401
+        assert (await after_logout.json())["code"] == "unauthorized"

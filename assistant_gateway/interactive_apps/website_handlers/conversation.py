@@ -112,6 +112,7 @@ from .workspace_download import (
 
 _KNOWLEDGE_VIEW_PAGE_RE = re.compile(KNOWLEDGE_VIEW_PAGE_PATTERN)
 _CONTROL_OR_WHITESPACE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s]+")
+_RECIPIENT_LEAD = "lead"
 
 _KNOWLEDGE_VIEW_HTTP_ERRORS: dict[int, type[web.HTTPException]] = {
     400: web.HTTPBadRequest,
@@ -249,6 +250,7 @@ class WebsiteConversationHandlers:
         allowed_commands: frozenset[str] | None = None,
         refuse_disallowed_commands_with_403: bool = False,
         require_web_chat_channel: bool = False,
+        allow_recipient_lead: bool = False,
     ) -> None:
         self.operations: WebsiteConversationHandlersOperations
         self._logger = logger or LOGGER
@@ -264,6 +266,7 @@ class WebsiteConversationHandlers:
         )
         self._refuse_disallowed_commands_with_403 = refuse_disallowed_commands_with_403
         self._require_web_chat_channel = require_web_chat_channel
+        self._allow_recipient_lead = allow_recipient_lead
 
     def _saved_ask_locked_response(
         self,
@@ -869,6 +872,7 @@ class WebsiteConversationHandlers:
         # a refused, resent or misaddressed send leaves no file behind, least of
         # all in another person's conversation.
         payload, uploads = await self._web_chat_payload_and_uploads(request)
+        recipient = self._validated_recipient(payload)
         text = str(payload.get("message") or "").strip()
         if not text and not uploads:
             raise web.HTTPBadRequest(text="message is required.")
@@ -946,7 +950,7 @@ class WebsiteConversationHandlers:
             )
         waiting_question_id = (
             None
-            if is_progress_query
+            if is_progress_query or recipient == _RECIPIENT_LEAD
             else await self.application.waiting_question_id(session_key)
         )
         # Saved under the checked conversation's own key, which names its owner
@@ -1797,10 +1801,24 @@ class WebsiteConversationHandlers:
         form = await request.post()
         payload = {}
         uploads: list[Any] = []
+        recipient_seen = False
         for key, value in form.items():
+            key_name = str(key)
+            if self._allow_recipient_lead and key_name == "recipient":
+                if hasattr(value, "file") and hasattr(value, "filename"):
+                    raise web.HTTPBadRequest(
+                        text="recipient must be a text field with value 'lead'."
+                    )
+                if recipient_seen:
+                    raise web.HTTPBadRequest(
+                        text="recipient must be specified at most once."
+                    )
+                recipient_seen = True
+                payload["recipient"] = str(value)
+                continue
             if hasattr(value, "file") and hasattr(value, "filename"):
                 uploads.append(value)
-            elif str(key) == "knowledge_view":
+            elif key_name == "knowledge_view":
                 raw_text = str(value).strip()
                 if raw_text:
                     try:
@@ -1809,7 +1827,7 @@ class WebsiteConversationHandlers:
                         raise web.HTTPBadRequest(
                             text="Knowledge view must be a JSON object."
                         ) from exc
-            elif str(key) == "referenced_conversation_ids":
+            elif key_name == "referenced_conversation_ids":
                 raw_text = str(value).strip()
                 if raw_text:
                     try:
@@ -1819,8 +1837,18 @@ class WebsiteConversationHandlers:
                             text="referenced_conversation_ids must be a JSON array."
                         ) from exc
             else:
-                payload[str(key)] = str(value)
+                payload[key_name] = str(value)
         return self._normalize_chat_payload(payload), uploads
+
+    def _validated_recipient(self, payload: Mapping[str, Any]) -> str | None:
+        """Validate optional workspace chat ``recipient``; only ``'lead'`` is allowed."""
+
+        if not self._allow_recipient_lead or "recipient" not in payload:
+            return None
+        raw_recipient = payload["recipient"]
+        if not isinstance(raw_recipient, str) or raw_recipient != _RECIPIENT_LEAD:
+            raise web.HTTPBadRequest(text="recipient must be 'lead' when provided.")
+        return _RECIPIENT_LEAD
 
     def _normalize_chat_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Accept ``session_id`` as an alias for ``session_key`` on workspace chat routes."""

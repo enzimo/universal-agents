@@ -333,6 +333,7 @@ class WebsiteWorkspaceApiHandlers:
             allowed_commands=WORKSPACE_CHAT_ALLOWED_COMMANDS,
             refuse_disallowed_commands_with_403=True,
             require_web_chat_channel=True,
+            allow_recipient_lead=True,
         )
         self.conversation.operations = operations.WebsiteConversationHandlersOperations(
             _json_payload=self._read_json_payload,
@@ -456,6 +457,7 @@ class WebsiteWorkspaceApiHandlers:
             "attachment_download": self.runtime is not None,
             "objective_tracking": True,
             "thread_archived_list": True,
+            "chat_recipient_lead": True,
         }
 
     async def handle_auth(self, request: web.Request) -> web.Response:

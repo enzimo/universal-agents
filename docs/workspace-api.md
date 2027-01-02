@@ -150,6 +150,7 @@ support from server version numbers or failed calls:
 - `attachment_download`: `GET /api/workspace/attachments/{attachment_id}` (`true` when the gateway attachment runtime is attached)
 - `objective_tracking`: Protocol 1.9 Objective tracking fields (`target_date`, `needs`, `measurements`, `proposals`, step dates/times, `root_session_key`, `root_session_status`, `next_scheduled_run`, `created_at`, `satisfied_at`)
 - `thread_archived_list`: `GET /api/workspace/sessions?view=archived`
+- `chat_recipient_lead`: optional `"recipient": "lead"` field on `POST /api/workspace/chat` to address the team lead directly without answering a waiting agent question
 
 - `POST /api/workspace/auth`
   - Request JSON: `{"token": "<ua_web_chat_user_token>"}`
@@ -174,7 +175,8 @@ support from server version numbers or failed calls:
         "thread_live_progress": true,
         "attachment_download": true,
         "objective_tracking": true,
-        "thread_archived_list": true
+        "thread_archived_list": true,
+        "chat_recipient_lead": true
       }
     }
     ```
@@ -198,7 +200,8 @@ support from server version numbers or failed calls:
         "thread_live_progress": true,
         "attachment_download": true,
         "objective_tracking": true,
-        "thread_archived_list": true
+        "thread_archived_list": true,
+        "chat_recipient_lead": true
       }
     }
     ```
@@ -1028,21 +1031,39 @@ Telegram or Discord channel histories.
       conversation returns `403 forbidden` fail-closed before storing uploads or
       dispatching work). When accepted and forwarded to the team lead, the reply
       sets `"referenced_conversations_sent": true`.
+    - `recipient` (optional; only accepted when `capabilities.chat_recipient_lead`
+      is `true`, in JSON or as a single non-file text field in
+      `multipart/form-data`). Its only valid value is `"lead"`; any other value
+      (including `null`, blank/whitespace text, a different string, non-string
+      types, a file part named `recipient`, or repeated `recipient` parts) is
+      refused with `400 bad_request` before anything is stored. When `"lead"` is
+      sent, the message is never taken as the answer to a waiting agent
+      question: it goes to the team lead as an ordinary message in the same
+      thread. Sending `"recipient": "lead"` does not close a waiting question;
+      that question can still be answered by a later message without `recipient`
+      until it expires or its task ends. The field grants no new authority
+      (same bearer sign-in, thread ownership, slash-command restrictions,
+      archived/saved Ask refusals, and never decides an Access Inbox request).
+      Omitting `recipient` keeps the default behavior.
   - Replaying the same `client_request_id` on the same thread returns the
-    recorded exchange without dispatching a duplicate turn. When the thread has
-    a waiting question, the message steers/answers that pending query.
+    recorded exchange without dispatching a duplicate turn. When `recipient` is
+    omitted and the thread has a waiting question, the message steers/answers
+    that pending query.
   - **Archived threads:** Sending a chat message to an archived thread is
     always refused with `409 thread_archived` (restore the thread first or send
     in another active thread).
   - **Answering Objective proposals:** When an Objective has an open entry in
-    `proposals`, the person answers it by sending a normal chat message via
-    `POST /api/workspace/chat` in the Objective's thread (for example naming the
-    `proposal_id` and chosen option). Proposals are conversational choices only:
-    answering a proposal **never decides access**, **never approves an Access
-    Inbox request**, and **never starts or stops work directly**; the team lead
-    reads the chat message and updates the proposal state and plan. Any proposal
-    still stored as `open` on a closed Objective (`satisfied`, `abandoned`,
-    `deleting`, or `deleted`) is returned with `state: "withdrawn"`.
+    `proposals`, external displays should **always** send `"recipient": "lead"`
+    on `POST /api/workspace/chat` in the Objective's thread (when
+    `capabilities.chat_recipient_lead` is `true`, naming the `proposal_id` and
+    chosen option) so the choice reaches the team lead even while another
+    agent's question waits in that thread. Proposals are conversational choices
+    only: answering a proposal **never decides access**, **never approves an
+    Access Inbox request**, and **never starts or stops work directly**; the
+    team lead reads the chat message and updates the proposal state and plan.
+    Any proposal still stored as `open` on a closed Objective (`satisfied`,
+    `abandoned`, `deleting`, or `deleted`) is returned with
+    `state: "withdrawn"`.
   - **Slash-command restriction:** Privileged administrative/credential slash
     commands (`/user`, `/access`, `/auth`, `/link`, `/accounts`, `/setup`,
     `/mcp`, `/disable`, `/upgrade`) are refused with `403 forbidden` on
