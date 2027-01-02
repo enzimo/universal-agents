@@ -9743,6 +9743,37 @@ See the [operator guide](user_docs_source/hub-cli.md) for supported actions and 
 
 CI runs on a labeled self-hosted Linux runner, including the WSL 2 build host shared with desktop development. Test services use unique ownership labels and dynamically allocated loopback ports. Installed runner hooks reclaim job state after action post steps and recover abandoned work before admitting another job. Runtime data is outside that ownership boundary. See [Local CI](docs/LOCAL_CI.md).
 
+### Agent evaluation runner
+
+`scripts/agent_evals.py` and `scripts/evals/` provide a standalone evaluation
+runner that scores agents on 10 small, code-checked tasks without changing
+production agent behavior. Each attempt runs through the real turn execution
+path (`custom_agents.sdk.strands`) and real tools inside a fresh throwaway
+instance folder with isolated `HOME`/`XDG_*` and `config_loader`, allowlisted
+command environments with standard system `PATH` entries applied before `rtk`
+planning and again at sandbox launch (keeping host proxy variables strictly for
+the host-side model client), narrowed Landlock filesystem paths (dropping
+`/proc` and `/sys` and allowing only `/dev/null`, `/dev/zero`, `/dev/full`,
+`/dev/random`, and `/dev/urandom`), network-blocked code execution
+(`network=False`, seccomp socket blocking), refusal of host-process
+network/external tools on call (while keeping them visible to the model), and
+attempt-wide metering across every model built during the turn. Offline replay
+runs in the fast test suite (`tests/test_agent_evals.py`) with scripted replies,
+fixed replay shell durations before output measurement, and normalized
+request-derived token estimates; opt-in live runs validate settings, provider,
+API keys (including `*_FILE`), and non-existing `--out` up front, refuse
+personal sign-in and unbounded-retry providers, require Landlock ABI >= 4, the
+seccomp socket filter, and the CLI-only `--accept-host-risk` flag on every
+kernel (which warns before starting about remaining same-user host risks,
+recommending a throwaway container or VM first, and records
+`host_risk_accepted` in the report without relaxing any other check), and save
+results atomically after every attempt;
+`compare` compares two versioned JSON reports using Fisher exact for per-task
+completion, baseline spread + non-overlap (plus a documented minimum change
+for `seconds`) for overall completion and figures, and marks errored, cut-off,
+unfinished, or provider-retried/empty-reply metrics `not comparable`. See
+[Agent evaluations](docs/agent-evaluations.md).
+
 ## Visual workflow coordination
 
 The [visual workflow guide](ACCESS_WORKFLOWS.md) describes the user and agent
