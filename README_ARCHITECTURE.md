@@ -2331,6 +2331,18 @@ for `llm.stream_idle_timeout_seconds` or runs past
 `llm.model_call_timeout_seconds`. The HTTP client timeout alone is not enough,
 since proxy keep-alive pings keep an idle stream's bytes flowing. A stopped call
 is a provider timeout: failover, or a failed task with a plain timeout message.
+A reply the provider reports as ended early is never a finished one. The model
+adapter reports why it ended (`custom_agents.openai_reasoning_responses_model`
+puts an incomplete reply ahead of any tool call in it, and reports a stream that
+closes without a final event as the connection error the SDK raises for a
+dropped connection), and Strands runs no tool call of such a reply. The turn
+fails with `ua_kernel.turn_errors.ModelReplyUnfinished`, raised by `turn_tool_stop`: `invoke_with_tool_stop` for the output limit, and
+`refuse_unfinished_reply` for a safety filter or a full context window, which
+Strands returns like a finished answer. Before the turn fails, it reads a
+correction the person sent in the meantime and calls the model again with it.
+The Strands messages of a failed turn are cleared, so the error itself, which
+the conversation keeps, names the tool calls that did not run; that is how the
+model's next turn knows. UA does not ask the model to continue by itself.
 A main-lane task claims the task manager's main slot
 (`current_in_progress_task_id`) by moving to IN_PROGRESS before its turn; a
 parallel request moves to IN_PROGRESS in its own lane without taking that
@@ -6538,6 +6550,18 @@ tracking) so forged markers cannot shield sibling or oversized blocks, and
 `artifact_manifest_path` only when it resolves to a `manifest.json` file under
 `storage.artifact_root` whose `tool_use_id` matches the block (saving the
 block's raw text to a new artifact otherwise).
+The preview of an oversized result keeps its start and its end, because errors
+and totals are often in the last lines, and images and documents stay in the
+result, except in a failed one, where Anthropic accepts only text. When saving
+fails (`event=tool_result_save_failed`), the per-call limit still holds: the
+model gets a longer preview and is told that the rest cannot be read back.
+Blocks the ingestion step had already saved stay when they fit beside that
+preview; otherwise the model gets only their paths (`saved_parts`). The loss is
+in the task's history like any other replaced result, and a later context
+reduction says that only the shortened form was saved.
+Model providers are sent only a result's `content`, so an MCP answer that holds
+only `structuredContent` gets that data added as text where the agent receives
+it (`custom_agents.sdk.strands.mcp.BrokeredMCPClient`).
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
 (`custom_agents/saved_output_retention.py`). Their readers never retry or make up a

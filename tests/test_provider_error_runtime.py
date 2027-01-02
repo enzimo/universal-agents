@@ -18,14 +18,13 @@ from tests.llm_turn_fixtures import turn_executor_for
 from ua_kernel.provider_errors import (
     MODEL_STREAM_IDLE_LIMIT,
     PROVIDER_BILLING_EXHAUSTED_USER_MESSAGE,
-    PROVIDER_CONTENT_FILTERED_USER_MESSAGE,
-    ModelContentFilteredError,
     ModelKeyError,
     ModelStreamTimeoutError,
     ProviderErrorClassification,
     ProviderTimeoutError,
     classify_provider_error,
 )
+from ua_kernel.turn_errors import ModelReplyUnfinished
 
 
 def _litellm_refused_connection() -> BaseException:
@@ -289,12 +288,17 @@ def test_classify_provider_error_recognizes_common_provider_failures() -> None:
     assert c_quota.failover_eligible is True
     assert task_runtime_error_message(openai_quota) == PROVIDER_BILLING_EXHAUSTED_USER_MESSAGE
 
-    filtered = ModelContentFilteredError(stop_reason="content_filtered", provider="openai", model_id="gpt-5")
+    filtered = ModelReplyUnfinished("content_filtered")
     c_filtered = classify_provider_error(filtered)
     assert c_filtered.content_filtered is True
     assert c_filtered.failover_eligible is True
     assert c_filtered.overload is False
-    assert task_runtime_error_message(filtered) == PROVIDER_CONTENT_FILTERED_USER_MESSAGE
+    assert "safety filter stopped the reply" in task_runtime_error_message(filtered)
+
+    output_limit = ModelReplyUnfinished("max_tokens")
+    c_limit = classify_provider_error(output_limit)
+    assert c_limit.content_filtered is False
+    assert c_limit.failover_eligible is False
 
 
 @pytest.mark.asyncio
@@ -444,10 +448,8 @@ async def test_turn_executor_retries_stalled_model_call_once_and_respects_guards
 
     # Content-filtered responses do not stall-retry the same model; they propagate cleanly.
     filtered_turn = _make_turn(tool_calls_started=False)
-    filtered_error = ModelContentFilteredError(
-        stop_reason="content_filtered", provider="openai", model_id="gpt-5"
-    )
-    with pytest.raises(ModelContentFilteredError):
+    filtered_error = ModelReplyUnfinished("content_filtered")
+    with pytest.raises(ModelReplyUnfinished):
         await executor._recover_invocation(filtered_turn, filtered_error)
     assert filtered_turn.stall_retry_attempted is False
 
@@ -524,13 +526,17 @@ async def test_invoke_model_treats_content_filtered_stop_reason_as_failover_elig
     turn.span_attributes = {}
     turn.invoke_kwargs = {"invocation_state": {}}
     turn.callback_handler = lambda *_, **__: None
-    turn.tool_stop = SimpleNamespace(is_requested=lambda: False)  # type: ignore[assignment]
+    turn.tool_stop = SimpleNamespace(
+        agent_id="agent_filter",
+        task_id="task_filter",
+        is_requested=lambda: False,
+    )  # type: ignore[assignment]
     turn.tool_call_limit_handler = SimpleNamespace(tool_sequence=[], cancel_callback=None)  # type: ignore[assignment]
 
     await executor._invoke_model(turn)
     assert calls == 2
     assert len(failover_errors) == 1
-    assert isinstance(failover_errors[0], ModelContentFilteredError)
+    assert isinstance(failover_errors[0], ModelReplyUnfinished)
     assert failover_errors[0].stop_reason == "content_filtered"
     assert turn.result.stop_reason == "end_turn"
 

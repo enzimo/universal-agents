@@ -13,6 +13,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Optional
 
+from ua_kernel.turn_errors import ModelReplyUnfinished
+
 
 class ModelKeyError(RuntimeError):
     """A model call could not get or use a key; ``str(error)`` is written for the person."""
@@ -37,33 +39,12 @@ PROVIDER_BILLING_EXHAUSTED_USER_MESSAGE = (
     "quota is exhausted. Contact your administrator or switch models."
 )
 
-PROVIDER_CONTENT_FILTERED_USER_MESSAGE = (
-    "The model provider stopped this response because of its content or safety "
-    "filter. Try rephrasing the request or switching models."
-)
-
 
 class ProviderTimeoutError(RuntimeError):
     """A provider timeout remained after configured failover was unavailable."""
 
     def __init__(self) -> None:
         super().__init__(PROVIDER_TIMEOUT_USER_MESSAGE)
-
-
-class ModelContentFilteredError(RuntimeError):
-    """The provider stopped generation because of a safety or content filter."""
-
-    def __init__(
-        self,
-        *,
-        stop_reason: str,
-        provider: Optional[str] = None,
-        model_id: Optional[str] = None,
-    ) -> None:
-        self.stop_reason = stop_reason
-        self.provider = provider
-        self.model_id = model_id
-        super().__init__(PROVIDER_CONTENT_FILTERED_USER_MESSAGE)
 
 
 MODEL_STREAM_IDLE_LIMIT = "idle"
@@ -306,6 +287,11 @@ def _timeout_from_chain(
     )
 
 
+_CONTENT_FILTERED_STOP_REASONS = frozenset(
+    {"content_filtered", "guardrail_intervened", "refusal"}
+)
+
+
 def classify_provider_error(error: BaseException) -> ProviderErrorClassification:
     """Classify a provider error chain into independent boolean flags in a single pass (C02, C23)."""
 
@@ -321,9 +307,28 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
             status_code=None,
         )
 
+    unfinished = next(
+        (current for current in chain if isinstance(current, ModelReplyUnfinished)),
+        None,
+    )
+    if unfinished is not None:
+        # Never scan ModelReplyUnfinished's text for provider-error substrings:
+        # cut-off tool names in the message must not match overload/timeout markers.
+        is_filtered = unfinished.stop_reason in _CONTENT_FILTERED_STOP_REASONS
+        return ProviderErrorClassification(
+            model_key=False,
+            connectivity=False,
+            overload=False,
+            timeout=False,
+            key_rejected=False,
+            failover_eligible=is_filtered,
+            status_code=None,
+            content_filtered=is_filtered,
+        )
+
     entries = tuple((type(current).__name__.lower(), str(current).lower()) for current in chain)
     status_code = _status_code_from_chain(chain)
-    content_filtered = any(isinstance(current, ModelContentFilteredError) for current in chain)
+    content_filtered = False
     connectivity = _matches_chain(
         entries,
         text_markers=_CONNECTIVITY_TEXT_MARKERS,
@@ -385,9 +390,7 @@ __all__ = [
     "MODEL_STREAM_IDLE_LIMIT",
     "MODEL_STREAM_READ_LIMIT",
     "PROVIDER_BILLING_EXHAUSTED_USER_MESSAGE",
-    "PROVIDER_CONTENT_FILTERED_USER_MESSAGE",
     "PROVIDER_TIMEOUT_USER_MESSAGE",
-    "ModelContentFilteredError",
     "ModelKeyError",
     "ModelStreamTimeoutError",
     "ProviderConnectivityError",
