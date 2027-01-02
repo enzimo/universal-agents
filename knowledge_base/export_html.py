@@ -98,10 +98,28 @@ def is_safe_export_url(url: str) -> bool:
         return False
     if candidate.startswith(("//", "/\\", "\\")):
         return False
-    parsed = urlsplit(candidate)
-    if not parsed.scheme:
+    scheme = _url_scheme(candidate)
+    if scheme is None:
+        return False
+    if not scheme:
         return True
-    return parsed.scheme.lower() in _ALLOWED_URL_SCHEMES
+    return scheme in _ALLOWED_URL_SCHEMES
+
+
+def _url_scheme(url: str) -> str | None:
+    """The lower-case scheme of ``url`` ("" for a relative address), or None when it is not a URL.
+
+    ``urlsplit`` raises ``ValueError`` for an address whose bracketed host is
+    not an IP address (``http://[1:2:3]/``) and for a host that changes under
+    Unicode normalization. Page text is whatever an agent or a person wrote,
+    so such an address is shown as plain text like any other refused link; one
+    link must never stop the export of every page.
+    """
+
+    try:
+        return urlsplit(url).scheme.lower()
+    except ValueError:
+        return None
 
 
 def _esc(value: str) -> str:
@@ -389,7 +407,7 @@ def _make_image_renderer(md: MarkdownIt) -> Any:
         if is_safe_export_url(src):
             rel_attr = (
                 ' rel="noopener noreferrer"'
-                if urlsplit(src).scheme.lower() in _ALLOWED_URL_SCHEMES
+                if _url_scheme(src) in _ALLOWED_URL_SCHEMES
                 else ""
             )
             return f'<a class="offline-image-link" href="{_esc(src)}"{rel_attr}>{_esc(label)}</a>'
@@ -402,7 +420,7 @@ def _make_link_open_renderer(md: MarkdownIt) -> Any:
     def _render_link_open(tokens: Any, idx: int, options: Any, env: Any) -> str:
         token = tokens[idx]
         href = str(token.attrGet("href") or "")
-        if urlsplit(href).scheme.lower() in _ALLOWED_URL_SCHEMES:
+        if _url_scheme(href) in _ALLOWED_URL_SCHEMES:
             token.attrSet("rel", "noopener noreferrer")
         return md.renderer.renderToken(tokens, idx, options, env)
 

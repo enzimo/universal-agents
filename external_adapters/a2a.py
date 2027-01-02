@@ -10,6 +10,14 @@ Supports:
   ``ExternalPartyAgreement`` bearer tokens, verifying standing team access, ignoring
   untrusted sender fields, and translating into ``origin="outside_agent"`` Protocol 1.2
   ``task.request`` bodies routed strictly to TeamLead.
+
+What an outside peer sends is untrusted in shape and size as well as in content:
+- An Agent Card and a JSON-RPC answer are read up to a fixed size and refused past it
+  (``AGENT_CARD_MAX_BYTES``, ``A2A_RESPONSE_MAX_BYTES``); aiohttp's ``json()`` and ``text()``
+  read a body whole, however large, so the adapter reads the stream itself.
+- A field of the wrong JSON type is read as absent, never iterated or indexed.
+- A caller's task id becomes the Protocol 1 ``task_id`` only when it is one Protocol 1
+  carries (``RecordId``); anything else is refused as invalid params before a task starts.
 """
 
 from __future__ import annotations
@@ -18,14 +26,17 @@ import hashlib
 import ipaddress
 import json
 import logging
+import re
 import secrets
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
 import aiohttp
 from aiohttp import web
+from pydantic import TypeAdapter, ValidationError
 
 from custom_messages.wire.encoding import b64url
+from custom_messages.wire.models import RecordId
 from external_adapters.base import (
     AdapterProtocol,
     ExternalPartyAgreement,
@@ -51,9 +62,63 @@ A2A_TO_UA_STATE: dict[str, str] = {
 }
 UA_TO_A2A_STATE: dict[str, str] = {v: k for k, v in A2A_TO_UA_STATE.items()}
 
+# The most that is read from an outside peer. A card is a small description (the inbound
+# server takes requests of at most 1 MiB too, aiohttp's default); an answer may carry a
+# task's text and artifacts. Fixed, not settings: they bound memory, and a peer that needs
+# more sends files another way.
+AGENT_CARD_MAX_BYTES = 1024 * 1024
+A2A_RESPONSE_MAX_BYTES = 4 * 1024 * 1024
+_ERROR_SNIPPET_BYTES = 1024
+_ERROR_SNIPPET_CHARS = 200
+_READ_CHUNK_BYTES = 64 * 1024
+# The media types aiohttp's own ``json()`` accepts: application/json and application/<x>+json.
+_JSON_CONTENT_TYPE = re.compile(r"application/(?:[\w.+-]+?\+)?json", re.IGNORECASE)
+_RECORD_ID = TypeAdapter(RecordId)
+INVALID_TASK_ID_MESSAGE = (
+    "Invalid params: 'id' must be a string of 1 to 128 letters, digits, '.', '_', ':', '@' or '-', "
+    "starting with a letter or digit"
+)
+
 
 class AgentCardError(ValueError):
     """Raised when an Agent Card is malformed, insecure, or fails digest pinning."""
+
+
+class _ResponseTooLarge(Exception):
+    """A peer's response is larger than the adapter reads."""
+
+
+async def _read_bounded(resp: aiohttp.ClientResponse, limit: int) -> bytes:
+    """The response body, or ``_ResponseTooLarge`` once it passes ``limit`` bytes.
+
+    The declared length refuses an honest oversized body at once; the running
+    count covers a body sent in chunks or compressed (the count is of the
+    bytes after decompression).
+    """
+
+    declared = resp.content_length
+    if declared is not None and declared > limit:
+        raise _ResponseTooLarge
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in resp.content.iter_chunked(_READ_CHUNK_BYTES):
+        total += len(chunk)
+        if total > limit:
+            raise _ResponseTooLarge
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse_json_response(resp: aiohttp.ClientResponse, raw: bytes) -> Any:
+    """``raw`` as JSON; ``ValueError`` when the peer did not send JSON (or nested it past the parser's limit)."""
+
+    content_type = resp.headers.get("Content-Type", "")
+    if not _JSON_CONTENT_TYPE.match(content_type.strip()):
+        raise ValueError(f"unexpected content type {content_type[:80]!r}")
+    try:
+        return json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("the JSON is nested too deeply") from exc
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -122,8 +187,14 @@ async def fetch_and_pin_agent_card(
             if resp.status != 200:
                 raise AgentCardError(f"Agent Card fetch failed with HTTP {resp.status} from {agent_card_url}.")
             try:
-                card_raw = await resp.json()
-            except (aiohttp.ContentTypeError, json.JSONDecodeError, ValueError) as exc:
+                card_bytes = await _read_bounded(resp, AGENT_CARD_MAX_BYTES)
+            except _ResponseTooLarge as exc:
+                raise AgentCardError(
+                    f"Agent Card from {agent_card_url} is larger than {AGENT_CARD_MAX_BYTES} bytes."
+                ) from exc
+            try:
+                card_raw = _parse_json_response(resp, card_bytes)
+            except ValueError as exc:
                 raise AgentCardError(f"Agent Card from {agent_card_url} is not valid JSON: {exc}") from exc
     finally:
         if owns_session:
@@ -171,7 +242,9 @@ def build_published_agent_card(
 def _extract_a2a_text(message_obj: Any) -> str:
     if not isinstance(message_obj, Mapping):
         return ""
-    parts = message_obj.get("parts") or []
+    parts = message_obj.get("parts")
+    if not isinstance(parts, (list, tuple)):
+        return ""
     texts: list[str] = []
     for part in parts:
         if isinstance(part, Mapping) and part.get("type", "text") == "text":
@@ -212,7 +285,12 @@ def _result_from_a2a_task(task_obj: Mapping[str, Any]) -> ExternalTaskResult:
     raw_state = str(status.get("state", "failed"))
     ua_state = A2A_TO_UA_STATE.get(raw_state, "failed")
     msg_text = _extract_a2a_text(status.get("message"))
-    artifacts = tuple(dict(a) for a in (task_obj.get("artifacts") or []) if isinstance(a, Mapping))
+    raw_artifacts = task_obj.get("artifacts")
+    artifacts = (
+        tuple(dict(a) for a in raw_artifacts if isinstance(a, Mapping))
+        if isinstance(raw_artifacts, (list, tuple))
+        else ()
+    )
     answer = ""
     if artifacts:
         art_texts = [_extract_a2a_text(a) for a in artifacts]
@@ -233,6 +311,25 @@ def _result_from_a2a_task(task_obj: Mapping[str, Any]) -> ExternalTaskResult:
 
 InboundTaskHandler = Callable[[ExternalPartyAgreement, str, dict[str, Any]], Awaitable[ExternalTaskResult]]
 InboundCancelHandler = Callable[[ExternalPartyAgreement, str, str], Awaitable[ExternalTaskResult]]
+
+
+def _inbound_task_id(raw: Any) -> str | None:
+    """The Protocol 1 task id of an inbound task: the caller's when it fits, a new one when none was sent.
+
+    None for an id Protocol 1 cannot carry. The id becomes ``task_id`` and
+    ``root_task_id`` of the ``task.request`` and the key the task is kept
+    under, so it is checked here: an object, a number or an overlong string
+    was otherwise turned into text and handed on, to fail later at the wire.
+    """
+
+    if raw is None or raw == "":
+        return f"a2a_{secrets.token_hex(8)}"
+    if not isinstance(raw, str):
+        return None
+    try:
+        return _RECORD_ID.validate_python(raw)
+    except ValidationError:
+        return None
 
 
 def _default_agreement_team(agreement: ExternalPartyAgreement) -> str:
@@ -323,9 +420,18 @@ class A2AEdgeAdapter:
                 allow_redirects=False,
             ) as resp:
                 if resp.status >= 300:
-                    text = await resp.text()
-                    raise RuntimeError(f"A2A {method} failed with HTTP {resp.status}: {text[:200]}")
-                payload = await resp.json()
+                    snippet = (await resp.content.read(_ERROR_SNIPPET_BYTES)).decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"A2A {method} failed with HTTP {resp.status}: {snippet[:_ERROR_SNIPPET_CHARS]}"
+                    )
+                try:
+                    payload = _parse_json_response(resp, await _read_bounded(resp, A2A_RESPONSE_MAX_BYTES))
+                except _ResponseTooLarge as exc:
+                    raise RuntimeError(
+                        f"A2A {method} returned a response larger than {A2A_RESPONSE_MAX_BYTES} bytes."
+                    ) from exc
+                except ValueError as exc:
+                    raise RuntimeError(f"A2A {method} returned a response that is not valid JSON: {exc}") from exc
             if not isinstance(payload, Mapping):
                 raise RuntimeError(f"A2A {method} returned non-object JSON payload.")
             if "error" in payload and payload["error"] is not None:
@@ -468,7 +574,12 @@ class A2AEdgeAdapter:
             )
 
         if method == "tasks/send":
-            task_id = str(params.get("id") or f"a2a_{secrets.token_hex(8)}")
+            task_id = _inbound_task_id(params.get("id"))
+            if task_id is None:
+                return web.json_response(
+                    {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": INVALID_TASK_ID_MESSAGE}},
+                    status=400,
+                )
             instructions = _extract_a2a_text(params.get("message"))
             if not instructions:
                 return web.json_response(
