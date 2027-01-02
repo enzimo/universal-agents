@@ -154,6 +154,12 @@ ROW_RETENTION_SOURCE = "database row retention"
 MESSAGE_SERVER_TIMEOUT_SECONDS = 10.0
 
 
+def _count_words(count: int, singular: str, plural: str) -> str:
+    """``1 person`` or ``3 people``: a finding's count with its noun, never ``person(s)``."""
+
+    return f"{count} {singular if count == 1 else plural}"
+
+
 async def _no_message_storage() -> None:
     return None
 
@@ -540,10 +546,11 @@ class StatusPage:
                 StatusFindingV1(
                     finding_id=f"admin_notify_no_target:{edge_id}",
                     severity=StatusSeverity.PROBLEM,
-                    title=f"Administrator notices arrived on gateway edge '{edge_id}' with no administrator session",
+                    title=f"Notices for administrators could not be shown in chat on '{edge_id}'",
                     summary=(
-                        f"{count} administrator notice(s) reached gateway edge '{edge_id}' while no active "
-                        "administrator chat session existed on this gateway, so chat delivery was skipped."
+                        f"{_count_words(count, 'notice', 'notices')} for administrators arrived for the chat app "
+                        f"'{edge_id}' while no administrator had an open chat session there, so "
+                        f"{'it was' if count == 1 else 'they were'} not shown in chat."
                     ),
                     action=(
                         "Sign in as an administrator in Web Chat or a chat app served by this gateway so "
@@ -680,7 +687,10 @@ def person_settings_findings(people: Iterable[TeamPersonV1], settings: Iterable[
             StatusFindingV1(
                 finding_id="people_without_own_model:" + ",".join(waiting)[:150],
                 severity=StatusSeverity.WARNING,
-                title=f"{len(waiting)} person(s) cannot use agents until they set up their own model",
+                title=(
+                    f"{_count_words(len(waiting), 'person', 'people')} cannot use agents until they set up their "
+                    "own model"
+                ),
                 summary=(
                     "Their work may not use the team's model keys, and they have no model of their own yet, so "
                     "their requests do not run: " + ", ".join(waiting) + "."
@@ -697,9 +707,13 @@ def person_settings_findings(people: Iterable[TeamPersonV1], settings: Iterable[
             StatusFindingV1(
                 finding_id="people_with_own_model",
                 severity=StatusSeverity.NOTE,
-                title=f"{len(own)} person(s) use their own model provider",
+                title=(
+                    f"{_count_words(len(own), 'person', 'people')} {'uses' if len(own) == 1 else 'use'} their own "
+                    "model provider"
+                ),
                 summary=(
-                    "Agents send all work for these people, with its conversation, to the model they saved: "
+                    f"Agents send all work for {'this person' if len(own) == 1 else 'these people'}, with its "
+                    "conversation, to the model they saved: "
                     + "; ".join(f"{person}: {model}" for person, model in own)
                     + "."
                 ),

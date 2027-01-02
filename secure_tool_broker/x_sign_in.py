@@ -59,7 +59,13 @@ from secure_tool_broker.auth_pages import (
 from secure_tool_broker.credential_state import credential_owner_context
 from secure_tool_broker.credential_state_store import read_credential_state, write_credential_state
 from secure_tool_broker.xurl_executor import OAuthCredentials
-from secure_tool_broker.sign_in_pages import auth_link_html, session_status_payload, sign_in_wait_script
+from secure_tool_broker.sign_in_pages import (
+    auth_link_html,
+    input_with_attributes,
+    page_extras,
+    session_status_payload,
+    sign_in_wait_script,
+)
 from ua_kernel.auth_methods import (
     SIGN_IN_TOOLS,
     TEAM_CLIENT_METHOD,
@@ -105,6 +111,11 @@ SIGN_IN_REQUIRED_MESSAGE = (
 )
 TEAM_CLIENT_ADMIN_MESSAGE = "Only a team administrator or owner can set the team's X sign-in app."
 RESTART_TEXT = f"Start again with {SIGN_IN_COMMAND}."
+# Part ids: a form lands on itself, so its result is in view and gets the keyboard focus (sign_in_pages).
+_PASTE_FORM_ID = "x-paste-form"
+_APP_FORM_ID = "x-app-form"
+# What an administrator typed into the team app form before a failed save (never the client secret).
+_TYPED_APP = "typed_app"
 
 
 class XSignInError(Exception):
@@ -517,13 +528,27 @@ class XWebSignInFlow:
             )
         if status != STATUS_PENDING:
             message = str(session.state.get("error") or "The X sign-in could not start.")
-            return _page("X sign-in did not finish.", render_markdown_text(message) + f"<p>{html.escape(RESTART_TEXT)}</p>")
+            # Some reasons already say how to start again; the page says it once.
+            restart = "" if SIGN_IN_COMMAND in message else f"<p>{html.escape(RESTART_TEXT)}</p>"
+            return _page(
+                "X sign-in did not finish.",
+                f'<div class="status status-error" role="alert">{render_markdown_text(message)}</div>'
+                f"<p>Nothing was stored from this attempt.</p>{restart}" + render_close_page_button(),
+            )
         return self._render_pending(session)
 
     def _render_pending(self, session: Any) -> str:
+        """The open sign-in: the waiting line the page's script keeps current, then the paste form.
+
+        A pasted address the broker refused is shown as a failure at the top of
+        the paste form, apart from the waiting line: the script replaces that
+        line with the sign-in's status within moments, which used to wipe the
+        refusal before it could be read.
+        """
 
         error = str(session.state.get("error") or "")
-        message = error or str(session.state.get("message") or "")
+        alert = f'<p class="status status-error" role="alert">{html.escape(error)}</p>' if error else ""
+        message = str(session.state.get("message") or "")
         url = html.escape(str(session.state.get("external_url") or ""), quote=True)
         body = (
             "<p>You sign in with your own X account. Agents use it only for work they do for you, "
@@ -541,11 +566,20 @@ class XWebSignInFlow:
             '<div class="status ua-markdown" id="broker-auth-status" role="status" data-auth-provider="x" '
             f'data-restart-command="{html.escape(SIGN_IN_COMMAND, quote=True)}" '
             f'data-markdown="{html.escape(message, quote=True)}"></div>'
-            '<form method="post"><p><label for="redirect_url">Address X sent your browser to</label><br>'
-            '<textarea id="redirect_url" name="redirect_url" required rows="4" autocomplete="off"></textarea></p>'
-            '<button type="submit">Finish sign-in</button></form>'
+            f'<div id="{_PASTE_FORM_ID}">{alert}<form method="post" action="#{_PASTE_FORM_ID}">'
+            '<div><label for="redirect_url">Address X sent your browser to</label>'
+            '<textarea id="redirect_url" name="redirect_url" class="address-input" required rows="4" '
+            'autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" '
+            'aria-describedby="redirect_url-hint redirect_url-feedback" data-x-callback-address></textarea>'
+            '<p class="field-hint" id="redirect_url-hint">Needed only when the page X sends you to does not load. '
+            "Copy the whole address from the address bar, with everything after the question mark.</p>"
+            '<p class="field-feedback" id="redirect_url-feedback" role="status" aria-live="polite" '
+            "data-x-callback-feedback></p></div>"
+            '<button type="submit" data-busy-label="Finishing\u2026">Finish Sign-In</button></form></div>'
         )
-        return _page("Sign in to X", body, script=sign_in_wait_script(), decline=True)
+        return _page(
+            "Sign in to X", body, script=page_extras(sign_in_wait_script(), _PASTED_ADDRESS_SCRIPT), decline=True
+        )
 
     def status_payload(self, session: Any) -> dict[str, Any]:
 
@@ -587,8 +621,15 @@ class XTeamClientFlow:
         )
         if result.status != "success":
             session.state["error"] = result.error or "The credential store did not save the X app."
+            # The form is shown again with what was typed, so one wrong value is not three to retype.
+            # The client secret is never kept: the person types it again.
+            session.state[_TYPED_APP] = {
+                "client_id": client.client_id[:_MAX_CLIENT_FIELD],
+                "redirect_uri": client.redirect_uri[:_MAX_CLIENT_FIELD],
+            }
             return
         session.state.pop("error", None)
+        session.state.pop(_TYPED_APP, None)
         session.state["status"] = STATUS_SUCCESS
 
     def render(self, session: Any) -> str:
@@ -601,17 +642,35 @@ class XTeamClientFlow:
                 card_outcome=CARD_OUTCOME_FINISHED,
             )
         if status == STATUS_ERROR:
-            return _page("The X sign-in app was not stored.", render_markdown_text(str(session.state.get("error") or "")))
+            error = str(session.state.get("error") or "")
+            return _page(
+                "The X sign-in app was not stored.",
+                f'<div class="status status-error" role="alert">{render_markdown_text(error)}</div>'
+                "<p>Nothing was changed. A team administrator or owner opens this page with "
+                f"<code>{html.escape(TEAM_CLIENT_COMMAND)}</code>.</p>" + render_close_page_button(),
+            )
         return _page(
             "Set the team's X sign-in app.",
             self._form_body(session),
-            script=SECRET_INPUT_TOGGLE_SCRIPT + _CALLBACK_PREFILL_SCRIPT,
+            script=SECRET_INPUT_TOGGLE_SCRIPT + page_extras(_CALLBACK_PREFILL_SCRIPT),
             decline=True,
         )
 
     @staticmethod
     def _form_body(session: Any) -> str:
         error = str(session.state.get("error") or "")
+        stored = session.state.get(_TYPED_APP)
+        typed = stored if isinstance(stored, dict) else {}
+        client_id = html.escape(str(typed.get("client_id") or ""), quote=True)
+        redirect_uri = html.escape(str(typed.get("redirect_uri") or ""), quote=True)
+        # A failed save: what did not happen, why, and what to do, at the top of the form it came from.
+        alert = (
+            f'<div class="status status-error" role="alert">{render_markdown_text(error)}'
+            "<p>Nothing was stored. Correct the value and store the app again; the client secret has to be "
+            "typed again.</p></div>"
+            if error
+            else ""
+        )
         return (
             "<p>People sign in to X with their own accounts through this app. Storing it gives nobody access "
             "to anyone's X account.</p>"
@@ -624,18 +683,26 @@ class XTeamClientFlow:
             "sign-ins finish by themselves; <code>http://localhost:8080/callback</code> also works, and people "
             "then paste the address their browser shows.</li>"
             '<li class="step">Copy the OAuth 2.0 client ID (and secret) from <strong>Keys and tokens</strong>.</li></ol>'
-            f"{render_markdown_text(error, class_name='status') if error else ''}"
             f"{render_session_countdown(session.expires_at)}"
-            '<form method="post">'
+            f'<div id="{_APP_FORM_ID}">{alert}<form method="post" action="#{_APP_FORM_ID}">'
             '<div><label for="client_id">OAuth 2.0 client ID</label>'
-            '<input id="client_id" name="client_id" type="text" autocomplete="off" required></div>'
+            f'<input id="client_id" name="client_id" type="text" autocomplete="off" autocapitalize="off" '
+            f'spellcheck="false" required value="{client_id}" aria-describedby="client_id-hint">'
+            '<p class="field-hint" id="client_id-hint">From <strong>Keys and tokens</strong> in the X developer '
+            "portal. It is not a secret.</p></div>"
             '<div><label for="client_secret">Client secret (Web App only; leave empty for a Native App)</label>'
-            + render_credential_input(input_id="client_secret", input_type="password", autocomplete="new-password")
-            + "</div>"
+            + input_with_attributes(
+                render_credential_input(input_id="client_secret", input_type="password", autocomplete="new-password"),
+                {"aria-describedby": "client_secret-hint"},
+            )
+            + '<p class="field-hint" id="client_secret-hint">It goes to the secure broker\'s credential store and '
+            "is never shown again.</p></div>"
             '<div><label for="redirect_uri">Callback address registered in the X app</label>'
             f'<input id="redirect_uri" name="redirect_uri" type="url" autocomplete="off" required '
-            f'data-callback-path="{CALLBACK_PATH}"></div>'
-            "<button type=\"submit\">Store the team's app</button></form>"
+            f'value="{redirect_uri}" aria-describedby="redirect_uri-hint" data-callback-path="{CALLBACK_PATH}">'
+            '<p class="field-hint" id="redirect_uri-hint">It must be the same, letter for letter, as the callback '
+            "address in the X app. It starts with https, except on localhost or 127.0.0.1.</p></div>"
+            "<button type=\"submit\" data-busy-label=\"Storing\u2026\">Store the team's app</button></form></div>"
         )
 
     def status_payload(self, session: Any) -> dict[str, Any]:
@@ -645,6 +712,49 @@ class XTeamClientFlow:
     def cleanup(self, session: Any) -> None:
         return
 
+
+# The paste form checks the address in the page before it is sent: an address without the sign-in's
+# code and state cannot finish it, and the broker ends a sign-in whose address carries its state but
+# no code (``XWebSignInFlow.complete``), so a half-copied address would cost the person the whole
+# sign-in. It runs before the shared form script (sign_in_pages.page_extras). The broker checks the
+# address again; nothing typed leaves the page here.
+_PASTED_ADDRESS_SCRIPT = """
+<script>
+(() => {
+  const input = document.querySelector("[data-x-callback-address]");
+  const form = input ? input.closest("form") : null;
+  const feedback = document.querySelector("[data-x-callback-feedback]");
+  if (!input || !form || !feedback) return;
+  function problem() {
+    const text = input.value.trim();
+    if (!text) return "";
+    let address;
+    try {
+      address = new URL(text);
+    } catch (_error) {
+      return "This is not a full address. Copy it from the address bar; it starts with http:// or https://.";
+    }
+    const query = address.searchParams;
+    if (!query.get("state") || !(query.get("code") || query.get("error"))) {
+      return "Part of this address is missing. Copy the whole address, with everything after the question mark.";
+    }
+    return "";
+  }
+  function review() {
+    const text = problem();
+    if (feedback.textContent !== text) feedback.textContent = text;
+    feedback.dataset.state = text ? "bad" : "";
+    input.setAttribute("aria-invalid", text ? "true" : "false");
+    return !text;
+  }
+  input.addEventListener("input", review);
+  form.addEventListener("submit", (event) => {
+    if (review()) return;
+    event.preventDefault();
+    input.focus();
+  });
+})();
+</script>"""
 
 # Suggest the broker's own callback page, as the browser reaches it.
 _CALLBACK_PREFILL_SCRIPT = """

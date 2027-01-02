@@ -184,7 +184,10 @@ class GatewayAccessWorkflowPage:
             raise WorkflowPageRefused(TASK_ENDED)
         person = self.access_inbox.person(owner_id)
         if person is None:
-            raise HandDownRefused("You are not an active member of this team.")
+            raise HandDownRefused(
+                "You are not an active member of this team, so you cannot decide these requests. "
+                "Ask a team administrator if you did not expect this."
+            )
         requests = self.access_inbox.requests()
         reviews = []
         for request_id, step_id in self._workflow_request_ids(record).items():
@@ -211,7 +214,10 @@ class GatewayAccessWorkflowPage:
         ready = {review["request_id"]: review for review in self._ready_reviews(workflow_id, owner_id)}
         ids = [item.request_id for item in selection.decisions]
         if len(set(ids)) != len(ids):
-            raise WorkflowPageRefused("Choose each request once.")
+            raise WorkflowPageRefused(
+                "The same request was chosen twice, so nothing was decided. Refresh the page and choose each "
+                "request once."
+            )
         for item in selection.decisions:
             review = ready.get(item.request_id)
             if review is None:
