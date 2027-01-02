@@ -184,8 +184,8 @@ authorization via `GatewayAccessInbox` and `GatewayAccessMap`.
   - Request JSON: `{"all": true}` or `{"notice_ids": ["..."]}` (up to 100 IDs).
   - Response `200`: `{"status": "ok", "marked": 1, "unread_notices": 0}`
 - `GET /api/workspace/access-map`
-  - Query: `view=agents|tools|data` (default `agents`), `offset` (default `0`),
-    `agent` (optional filter).
+  - Query: `view=agents|people|tools|files` (default `agents`), `offset`
+    (default `0`), `agent` (optional filter).
   - Response `200`: `{"status": "ok", ...}` (the user-scoped access-map view).
 
 ### Web Chat Threads and Chat / Steering
@@ -214,12 +214,16 @@ Web Chat threads (never unrecorded Telegram or Discord channel histories).
   - Replaying the same `client_request_id` on the same thread returns the
     recorded exchange without dispatching a duplicate turn. When the thread has
     a waiting question, the message steers/answers that pending query.
-  - **Slash-command restriction:** Privileged administrative/credential slash
-    commands (`/user`, `/access`, `/auth`, `/link`, `/accounts`, `/setup`,
-    `/mcp`, `/disable`, `/upgrade`) are refused with `403 forbidden` on
-    `/api/workspace/chat` so a derived 12-hour bearer session cannot mint
-    permanent tokens or bypass Access Inbox controls. Non-Web-Chat session keys
-    (such as Telegram or Discord sessions) are rejected with `404 not_found`.
+  - **Slash-command restriction:** `/api/workspace/chat` allows only the
+    non-privileged slash commands `/help`, `/docs`, `/tour`, `/new`,
+    `/objectives`, `/pause`, `/resume`, `/stop`, `/abandon`, `/delete`, and
+    `/schedules`. All other slash commands — including privileged
+    administrative/credential commands such as `/user`, `/access`, `/auth`,
+    `/link`, `/accounts`, `/setup`, `/mcp`, `/disable`, and `/upgrade` — are
+    refused with `403 forbidden` so a derived 12-hour bearer session cannot
+    mint permanent tokens or bypass Access Inbox controls. Non-Web-Chat session
+    keys (such as Telegram or Discord sessions) are rejected with
+    `404 not_found`.
   - Response `200`:
     `{"status": "ok", "session_key": "...", "conversation_id": "...", "messages": [...], "event_cursor": "...", "knowledge_view_sent": false}`
 
@@ -239,7 +243,9 @@ belong to the signed-in user (`404 not_found` otherwise).
   - Request JSON:
     `{"action": "pause|resume|stop|abandon|delete", "expected_record_digest": "<64-hex>", "session_key": "<optional>"}`
   - Response `200`:
-    `{"status": "ok", "schema_version": 1, "objective_id": "...", "action": "...", "status": "...", "success": true, "message": "...", "cancellation_receipts": [...]}`
+    `{"status": "<objective_status>", "schema_version": 1, "objective_id": "...", "action": "...", "success": true, "message": "...", "cancellation_receipts": [...]}`
+    (here `"status"` carries the objective's resulting lifecycle status from
+    `WebObjectiveControlResultV1`, such as `"paused"` or `"active"`).
 - `GET /api/workspace/tasks`
   - Query: optional `session_key`, optional `agent_id` (defaults to the
     observed team lead), `view=active|finished` (default `active`), `offset`,

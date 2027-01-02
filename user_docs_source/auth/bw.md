@@ -28,8 +28,8 @@ The broker reads the existing `bw` server state first. It runs
 state does not already match, uses `bw login --apikey` if the broker-side CLI is
 not already authenticated, unlocks with
 `bw unlock --passwordenv BW_PASSWORD --raw`, verifies with `bw status`, and
-stores only the resulting session under broker-private credential state. With
-the default file backend, that is
+stores only the resulting session under broker-private credential state. When
+using the `files` credential-state backend, that is
 `broker_credentials/bitwarden/session`, and the broker also sets
 `BW_SESSION_FILE` to that path. If the broker-side CLI is already unlocked and
 the broker process has the active `BW_SESSION`, the form reuses that session
@@ -83,11 +83,13 @@ The broker stores items with stable names such as
 broker-side `bw`. The broker-side Bitwarden CLI must already be authenticated
 and unlocked before credential-state writes can succeed.
 
-Bitwarden is also the default write target for newly collected workflow
-credentials in `security_layer.credential_catalog`. When an agent asks to store
-a named credential or to complete a signup fallback, secret fields are submitted
-through a broker form or generated inside the broker and written to Bitwarden;
-agents see only metadata such as the credential key, username, and field names.
+Bitwarden can also be configured as the write target for newly collected
+workflow credentials in `security_layer.credential_catalog` by setting
+`default_write_source: bitwarden` (the default is `sealbox`). When an agent
+asks to store a named credential or to complete a signup fallback, secret
+fields are submitted through a broker form or generated inside the broker and
+written to the configured store; agents see only metadata such as the
+credential key, username, and field names.
 Agents can start from built-in credential templates, then save only approved
 non-secret template variants for reuse. Workflow credentials in the catalog
 cannot point at environment variables, `team.env`, or Docker secrets: enter

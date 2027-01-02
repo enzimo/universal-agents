@@ -69,13 +69,13 @@ with the same rule used for ordinary text and voice messages:
 
 ## Group Policy
 
-`discord.group_policy` controls how guild channels accept ordinary text:
+`interactive_apps.plugins.builtin.discord.settings.group_policy` controls how
+guild channels accept ordinary text:
 
-- open channel traffic,
-- mention-only traffic,
-- or stricter allowlist behavior.
+- `open`: accept ordinary text in allowed guild channels,
+- `mention`: require a bot mention or reply in allowed guild channels.
 
-Use allowlists for production deployments.
+Combine with `allowed_channel_ids` and `allowed_user_ids` for production deployments.
 
 ## Verification
 

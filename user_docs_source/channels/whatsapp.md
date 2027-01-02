@@ -74,7 +74,7 @@ most recently active WhatsApp session.
 
 ## Troubleshooting
 
-- Signature validation fails: verify `whatsapp.public_base_url`, path, scheme, and Twilio auth token.
+- Signature validation fails: verify `interactive_apps.plugins.builtin.whatsapp.settings.public_base_url`, path, scheme, and Twilio auth token.
 - No inbound messages: verify the Twilio webhook URL and tunnel.
 - Replies fail: verify `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_WHATSAPP_FROM`.
 - Long tasks appear idle: WhatsApp has no native typing indicator in this adapter path; it sends periodic textual progress updates.

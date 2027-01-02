@@ -23,7 +23,7 @@ custom deployments.
 Use the team launcher for the Tasks controls and live context dump setting. A
 manually started agent without `--host-runtime` has no message session for those
 controls and logs an explanation at startup. Configured startup agent type names
-must fit the message contract: 1 to 24 letters, digits, `_` or `-`, starting with
+must fit the message contract: 1 to 25 letters, digits, `_` or `-`, starting with
 a letter or digit. Longer or invalid names are refused when configuration loads.
 
 Both images include the pinned X and Hugging Face CLIs and their agent skills.
@@ -959,7 +959,7 @@ service `logging` settings in Compose.
 - The container stops with `event=message_services_start_failed`: its error names the service that did not start. When the team services did not get ready in time, another container may hold the team's lock (see the entry above). When the installation authority did not start, read its `event=installation_authority_start_refused` line, if it logged one, and follow [Message host trust](#message-host-trust). With an external NATS server, in both cases also check the NATS login as [Message host trust](#message-host-trust) describes.
 - Generated site links unreachable: publish the website port and set `network.public_origin` plus `interactive_apps.plugins.builtin.internal_website.settings.public_port` to browser-reachable values.
 - Auth links unreachable: publish the broker port and set `network.public_origin` plus `security_layer.broker_public_port` to browser-reachable values.
-- WhatsApp webhook rejected: verify `whatsapp.public_base_url`, webhook path, and Twilio signature validation.
+- WhatsApp webhook rejected: verify `interactive_apps.plugins.builtin.whatsapp.settings.public_base_url`, webhook path, and Twilio signature validation.
 - Telegram groups quiet: disable BotFather Group Privacy when ordinary group mentions should reach the bot.
 - Shell or Python commands refused because Landlock "cannot keep sandboxed code off the network": the kernel (in Docker Desktop and Colima, the one in their Linux virtual machine) is older than Linux 6.7, and a block has turned internet access off for this work. Update the kernel, or lift the block if the work may use the internet ([Code Execution Sandbox](configuration.md#code-execution-sandbox)).
 - An agent needs a folder outside the instance: mount it into the container, then have an administrator register the path inside the container as a [data folder](configuration.md#data-folders) with `/access folders add <name> <path>` (no restart needed).
