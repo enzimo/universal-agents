@@ -64,7 +64,12 @@ def _partition_stream(team_id: str, partition: int) -> str:
 
 
 def _matches_task_request(raw_bytes: bytes, headers: Mapping[str, str], task_id: str) -> bool:
-    """Return True iff the stored message is a ``task.request`` frame whose ``body.task_id == task_id``."""
+    """Return True iff the stored message is a ``task.request`` frame whose ``body.task_id == task_id``.
+
+    Never raises: a work stream stores what was published before any receiver verifies it. A document
+    nested deeper than the parser follows raises ``RecursionError``, which is not a ``ValueError``; it
+    used to end the scan of its stream, so a withdrawn request stored after it was never deleted.
+    """
 
     header_kind = headers.get(HEADER_KIND)
     if header_kind is not None and header_kind != TASK_REQUEST_KIND:
@@ -73,7 +78,7 @@ def _matches_task_request(raw_bytes: bytes, headers: Mapping[str, str], task_id:
         return False
     try:
         frame = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return False
     if not isinstance(frame, Mapping):
         return False

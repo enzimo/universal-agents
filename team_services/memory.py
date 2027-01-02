@@ -330,6 +330,10 @@ def _service_command(action: str, body: Any) -> PinnedMemoryCommand:
             metadata = json.loads(metadata_json)
         except ValueError as error:
             raise PinnedMemoryInputError("metadata_json must hold JSON text.") from error
+        except RecursionError as error:
+            # Not a ValueError: left alone it was answered runtime_error ("try again"), logged as a
+            # failed command and never stored as the change's final refusal.
+            raise PinnedMemoryInputError("metadata_json is nested too deeply to read.") from error
         if not isinstance(metadata, dict):
             raise PinnedMemoryInputError("metadata_json must hold a JSON object.")
     fact_text_val = getattr(body, "fact_text", MISSING)

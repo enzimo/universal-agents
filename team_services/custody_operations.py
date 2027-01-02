@@ -3,9 +3,9 @@
 Handles:
 - ``decision.type == "reassign"`` to a placed agent (``to.target == "agent"``) or worker
   pool (``to.target == "pool"``), enforcing:
-  - sender role and authority rules (``gateway`` command token + owner/admin, ``lead_host``
-    verified lead session + matching ``root_task`` token if presented, ``worker_host``
-    same-type self-takeover of ``STATE_CLAIMED`` work);
+  - sender role and authority rules (``gateway`` command token, presented by the gateway host
+    that signed it, + owner/admin; ``lead_host`` verified lead session + matching ``root_task``
+    token if presented; ``worker_host`` same-type self-takeover of ``STATE_CLAIMED`` work);
   - custody window + clock tolerance and host/session liveness (bypassed only on retired
     host, ended holder ``agent_session``, pre-upgrade legacy row, handed-back row, or
     authorized gateway ``override``);
@@ -65,6 +65,7 @@ from team_services.custody import (
     refresh_trust_revocations,
 )
 from storage.protocol1_durable_types import OperationFamily
+from team_services.people import require_command_token_from_sender
 from team_services.sessions import AGENT_SESSION, PLACEMENT, placement_key
 
 _LOGGER = logging.getLogger(__name__)
@@ -514,6 +515,9 @@ class CustodyOperations:
                     "not_allowed",
                     "Gateway custody.decide commands require a verified person command token.",
                 )
+            # As for every other person's command (team_services.people.command_person): the token
+            # comes from the gateway host that signed it, not from another gateway host.
+            require_command_token_from_sender(verified, self._logger)
             person = self._people.person_by_ref(str(verified.authority.token.person))
             if person is None or not person.active:
                 return _message("not_allowed", "The command's person is not active on this team.")

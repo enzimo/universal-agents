@@ -48,6 +48,7 @@ from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from storage.team_custody_fsm import STATE_CLAIMED
 from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
 from team_services.access_decisions import parse_lead_withdraw_note
+from team_services.people import work_decision_roles
 from storage.ledger_facts import (
     TeamLedgerFactPublisher,
     access_decided_fact,
@@ -225,13 +226,29 @@ class TeamAccessRequestService:
         token_person_ref = str(raw_person).strip() if isinstance(raw_person, str) and raw_person.strip() else None
         return token_root_id, token_person_ref
 
+    def _token_request_id(self, verified: VerifiedFrame) -> Optional[str]:
+        """The ``request_id`` the verified ``root_task`` authority token is bound to, if any."""
+
+        token = getattr(verified.authority, "token", None) if verified.authority is not None else None
+        raw_request = getattr(getattr(token, "bound_to", None), "request_id", None)
+        return str(raw_request).strip() if isinstance(raw_request, str) and raw_request.strip() else None
+
     def _resolve_person(
         self,
         *,
         custody_row: Optional[TeamTaskCustodyRecord],
         token_person_ref: Optional[str],
+        token_root_id: Optional[str] = None,
+        token_request_id: Optional[str] = None,
     ) -> Optional[PersonPrincipal]:
-        """Resolve the person strictly from ``custody_row`` when present, else from verified authority (C30)."""
+        """Resolve the person strictly from ``custody_row`` when present, else from verified authority (C30).
+
+        Their roles are those their work is decided with (``work_decision_roles``): none for a run
+        the scheduler signed with the "no roles" marker, read from the custody record's ids and from
+        the token the frame carries. Agents ask for access only over the wire, so without this an
+        unvouched run's request was decided with its owner's roles here while every tool call of the
+        same run was decided without them.
+        """
 
         person_ref: Optional[str] = None
         if custody_row is not None and custody_row.person_ref:
@@ -243,10 +260,15 @@ class TeamAccessRequestService:
         now_person = self._people.person_by_ref(person_ref)
         if now_person is None or not now_person.active:
             return None
+        roles = work_decision_roles(now_person.roles, root_task_id=token_root_id, request_id=token_request_id)
+        if custody_row is not None:
+            roles = work_decision_roles(
+                roles, root_task_id=custody_row.root_task_id, request_id=custody_row.request_id
+            )
         return PersonPrincipal(
             person_id=now_person.person_id,
             team_id=self._team_id,
-            roles=tuple(now_person.roles),
+            roles=roles,
         )
 
     def _build_replies_from_stored_request(
@@ -690,6 +712,8 @@ class TeamAccessRequestService:
             self._resolve_person,
             custody_row=custody_row,
             token_person_ref=token_person_ref,
+            token_root_id=token_root_id,
+            token_request_id=self._token_request_id(verified),
         )
         principal = AgentPrincipal(
             agent_id=sender_agent_id,

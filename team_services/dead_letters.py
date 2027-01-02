@@ -341,11 +341,18 @@ def _notice_id_for_receipts(team_id: str, receipt_keys: Sequence[tuple[str, str]
 
 
 def _raw_copy_is_admin_notify(raw_bytes: bytes) -> bool:
-    """Return whether a raw set-aside frame is an administrators ``person.notify`` (C36 loop guard)."""
+    """Return whether a raw set-aside frame is an administrators ``person.notify`` (C36 loop guard).
+
+    Never raises: the bytes are whatever a sender published, kept because they failed verification.
+    ``ValueError`` covers text that does not decode, invalid JSON and a number with more digits than
+    Python converts (a plain ``ValueError``, not ``JSONDecodeError``); ``RecursionError`` a document
+    nested deeper than the parser follows. An error escaping here failed the whole notice batch, which
+    was then delivered and failed again, so administrators heard of none of its messages.
+    """
 
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return False
     if not isinstance(parsed, Mapping) or parsed.get("kind") != "person.notify":
         return False
