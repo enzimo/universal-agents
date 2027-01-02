@@ -673,6 +673,50 @@ async def test_post_access_in_flight_outward_tracking_skips_refused_and_reconcil
 
 
 @pytest.mark.asyncio
+async def test_a_task_that_ends_while_its_checkpoint_is_saved_sends_no_progress(tmp_path: Path) -> None:
+    """The team services refuse progress on a closed task, so a short task must not send it late."""
+
+    clock = _MutableClock()
+    _store, ledger = _make_ledger(tmp_path, "ended.db")
+    ledger.register_task(
+        task_id="sub_short",
+        root_task_id="root_short",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        durable=True,
+    )
+
+    class _TaskEndsDuringSave(_MemoryBlobStore):
+        async def put(self, *args: Any, **kwargs: Any) -> Any:
+            stored = await super().put(*args, **kwargs)
+            ledger.close_task(task_id="sub_short", terminal_state="completed")
+            return stored
+
+    blobs = _TaskEndsDuringSave()
+    sent: list[Any] = []
+
+    async def send_progress(**progress: Any) -> None:
+        sent.append(progress)
+
+    sequence = await PendingReportRuntime(ledger, clock=clock).maybe_emit_periodic_progress(
+        "sub_short",
+        send_progress=send_progress,
+        custody_token=1,
+        reply_target="agent",
+        reply_id="lead",
+        status="Working on task",
+        blobs=blobs,
+        owner=BlobOwner(request_id="root_short", person_ref="alice"),
+    )
+
+    assert len(blobs.puts) == 1
+    assert sequence is None
+    assert sent == []
+
+
+@pytest.mark.asyncio
 async def test_running_checkpoint_blob_and_periodic_task_progress_within_interval(tmp_path: Path) -> None:
     """Running checkpoints store verified blobs in UA1_BLOBS and emit monotonic task.progress every <= 5m."""
 

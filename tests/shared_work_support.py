@@ -8,7 +8,6 @@ shares one source of truth for ``NewTaskCustodyRequest`` and ``process_claim`` f
 from __future__ import annotations
 
 import json
-import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +25,7 @@ from custom_messages.contracts.access_v2 import (
     TeamPersonV1,
 )
 from custom_messages.wire.encoding import format_timestamp
+from custom_transport.protocol1.ids import new_message_id
 from storage.protocol1_durable_types import DurableDelivery
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -46,7 +46,7 @@ def sqlite_settings(tmp_path: Path, name: str = "state.db") -> StorageSettings:
 
 def uuid7_like() -> str:
     """Return a time-ordered UUIDv7 string for protocol test frames."""
-    return str(uuid.uuid7())
+    return new_message_id()
 
 
 class FakePeopleDirectory(PeopleDirectory):

@@ -70,13 +70,13 @@ def _strip_url_credentials(raw_url: Any) -> str:
 
     if raw_url is None:
         return "unknown"
-    if isinstance(raw_url, str):
-        parsed = urlsplit(raw_url)
-    else:
-        parsed = raw_url
-    scheme = getattr(parsed, "scheme", None) or "nats"
-    hostname = getattr(parsed, "hostname", None)
-    port = getattr(parsed, "port", None)
+    try:
+        parsed = urlsplit(raw_url) if isinstance(raw_url, str) else raw_url
+        scheme = getattr(parsed, "scheme", None) or "nats"
+        hostname = getattr(parsed, "hostname", None)
+        port = getattr(parsed, "port", None)
+    except ValueError:
+        return "unknown"
     if hostname:
         host = f"[{hostname}]" if ":" in hostname else hostname
         return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"

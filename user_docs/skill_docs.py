@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-import yaml
 
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 
 
 _FRONTMATTER_PATTERN = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
@@ -64,7 +64,7 @@ def _parse_skill_file(skill_file: Path) -> SkillDoc | None:
     body = text
     match = _FRONTMATTER_PATTERN.match(text)
     if match:
-        parsed = yaml.safe_load(match.group(1)) or {}
+        parsed = load_yaml(match.group(1)) or {}
         if isinstance(parsed, dict):
             metadata = dict(parsed)
         body = text[match.end() :]

@@ -26,11 +26,11 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Final, Optional
 
-import yaml
 from pydantic import BaseModel, Field
 
 from ua_kernel.transfer.container import TransferFileError
 from ua_kernel.transfer.format import TransferModel
+from ua_kernel.yaml_loading import load_yaml
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,
@@ -72,7 +72,7 @@ def _tools_dir(layout: Any) -> Path:
 
 
 def _entries(data: bytes) -> list[dict[str, Any]]:
-    document = yaml.safe_load(data.decode("utf-8")) or {}
+    document = load_yaml(data.decode("utf-8")) or {}
     tools = document.get("tools") if isinstance(document, dict) else None
     return [entry for entry in tools or [] if isinstance(entry, dict)]
 

@@ -31,6 +31,7 @@ PROBE = Path(__file__).with_name("knowledge_workspace_browser_probe.mjs")
 REAL_GATEWAY_RESTORE_PROBE = Path(__file__).with_name(
     "saved_ask_real_gateway_restore_probe.mjs"
 )
+UI_CONTRAST_PROBE = Path(__file__).with_name("ui_contrast_browser_probe.mjs")
 
 
 @requires_chromium
@@ -144,3 +145,35 @@ async def test_saved_ask_archive_restore_real_gateway_in_chromium(tmp_path: Path
         assert payload["slug"] == saved_slug
     finally:
         await runner.cleanup()
+
+
+@requires_chromium
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
+async def test_disabled_button_cascade_and_contrast_in_chromium() -> None:
+    """#381 (C04/C05/C13/C16): Verify computed opacity and WCAG AA contrast for every disabled button variant in real Chromium."""
+
+    styles_css = (
+        Path(__file__).resolve().parents[1]
+        / "assistant_gateway"
+        / "onboarding_web"
+        / "assets"
+        / "styles.css"
+    )
+    cmd = (
+        ["rtk", "proxy", "node", str(UI_CONTRAST_PROBE), "onboarding-disabled", str(styles_css)]
+        if shutil.which("rtk")
+        else ["node", str(UI_CONTRAST_PROBE), "onboarding-disabled", str(styles_css)]
+    )
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=50)
+    stdout = stdout_b.decode("utf-8", errors="replace")
+    stderr = stderr_b.decode("utf-8", errors="replace")
+    assert proc.returncode == 0, stdout + stderr
+    payload = json.loads(stdout.strip().splitlines()[-1])
+    assert payload["ok"] is True
+    assert payload["mode"] == "onboarding-disabled"

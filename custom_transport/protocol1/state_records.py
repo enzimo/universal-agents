@@ -22,7 +22,7 @@ import json
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Mapping, Optional
 
 from nats.js.errors import BadRequestError, KeyNotFoundError, KeyWrongLastSequenceError
 
@@ -303,7 +303,7 @@ class StateRecords:
 
     async def watch(self, record: str, keys: str = ">", *,
                     team: Optional[str] = None,
-                    caught_up: Optional[asyncio.Event] = None) -> AsyncIterator[tuple[str, Optional[bytes]]]:
+                    caught_up: Optional[asyncio.Event] = None) -> AsyncGenerator[tuple[str, Optional[bytes]], None]:
         """Each change under ``keys`` as (key, raw record), with ``None`` when the key was deleted or purged.
 
         The caller verifies each record it uses, as ``read_report`` does, keeping the

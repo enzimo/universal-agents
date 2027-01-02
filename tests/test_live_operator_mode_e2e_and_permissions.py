@@ -47,6 +47,7 @@ from custom_agents.agent_host import (
 )
 from custom_agents.agent_runtime_state import (
     AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
 )
 from custom_messages.wire.encoding import format_timestamp
@@ -1685,7 +1686,11 @@ async def test_live_f1_unowned_partition_claim_renews_scoped_jwt_before_serve_an
                 name="Researcher-f1",
                 named_agent_type="Researcher",
                 team_id=TEAM,
+                protocol1=AgentProtocol1Collaborators(),
                 known_agents=SimpleNamespace(agent_map={}),
+                runtime_housekeeping=AgentRuntimeHousekeepingState(),
+                should_exit=asyncio.Event(),
+                task_manager=None,
                 logger=logging.getLogger("test.f1.stand_in"),
                 turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
             )

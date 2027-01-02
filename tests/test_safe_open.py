@@ -54,7 +54,8 @@ else:
     raise AssertionError("A pipe was read as a regular file")
 """
     result = subprocess.run(
-        [sys.executable, "-c", probe, str(root)], capture_output=True, text=True, timeout=5,
+        # A read that waits for a writer never ends, so the limit only has to outlast a slow start of Python.
+        [sys.executable, "-c", probe, str(root)], capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
 

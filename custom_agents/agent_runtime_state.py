@@ -20,11 +20,13 @@ if TYPE_CHECKING:
 
     from custom_agents.agent_team_runtime import LocalAgentTeamRuntime
     from custom_agents.context_engine.base import ContextEngine
+    from custom_agents.dream_recall_ranker import DreamRecallRanker
     from custom_agents.person_model_runtime import PersonModelState
     from custom_agents.strands_parts import StrandsParts
     from custom_messages.contracts.task_v1 import TaskSteering
     from runtime_hosting.agent_execution import AgentExecutionLanes
     from storage.artifact_repository import ArtifactRepository
+    from storage.dream_topic_repository import DreamTopicRepository
     from storage.knowledge_repository import KnowledgeRepository
     from storage.pinned_memory_repository import PinnedMemoryRepository
     from storage.team_custody_repository import TeamCustodyRepository
@@ -79,6 +81,8 @@ class AgentStoreRegistry(_PydanticInstanceHolder):
     conversation_summary_generator: ConversationSummaryGeneratorHandle | None = None  # custom_agents.conversation_summary.ConversationSummaryGenerator
     memory_review_store: MemoryReviewStoreHandle | None = None  # custom_agents.memory_review_store.MemoryReviewStore
     pinned_memory_repository: PinnedMemoryRepository | None = None
+    dream_topic_repository: DreamTopicRepository | None = None
+    dream_recall_ranker: DreamRecallRanker | None = None
     knowledge_repository: KnowledgeRepository | None = None
     artifact_repository: ArtifactRepository | None = None
     team_custody_repository: TeamCustodyRepository | None = None

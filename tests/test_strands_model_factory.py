@@ -222,3 +222,252 @@ def test_well_known_providers_send_their_key_only_to_their_fixed_address(monkeyp
     assert dict(gemini_model.client_args)["api_key"] == "AIza-call"
     assert all(getattr(model.stream, _BINDING_MARKER, False) or getattr(model.stream, "__wrapped__", None)
                for model in (openai_model, xai_model, anthropic_model, gemini_model))
+
+
+# Native Anthropic output-token limits & signed-context key binding (#127) ---------------------
+
+
+class _SignedContextAnthropicBroker:
+    """In-memory ModelKeys broker returning a distinct key per signed canonical_user_id."""
+
+    def __init__(self, keys_by_user: dict[str, str]) -> None:
+        self._keys_by_user = dict(keys_by_user)
+        self.lookups: list[tuple[str, str | None]] = []
+
+    def lookup(self, address: str, context=None, *, purpose=None):
+        del purpose
+        from custom_messages.contracts.model_keys_v1 import ModelKeyReplyV1, StoredKeyState
+
+        user = (context or {}).get("canonical_user_id")
+        self.lookups.append((address, user))
+        secret = self._keys_by_user[user]
+        return ModelKeyReplyV1(
+            address=address,
+            state=StoredKeyState.STORED,
+            key=secret,
+            owner="person" if user else "team",
+            team_keys_allowed=True,
+        )
+
+
+def _signed_key_context(user_id: str) -> dict[str, object]:
+    return {
+        "canonical_user_id": user_id,
+        "task_context": {"subject_id": user_id, "team_id": "team-example"},
+    }
+
+
+def _install_fake_anthropic_stream(model, captured: list[tuple[dict, str]]) -> None:
+    """Stub model.client.messages.stream without network I/O and record wire kwargs + X-Api-Key."""
+    from types import SimpleNamespace
+
+    class _FakeStreamContext:
+        def __init__(self, kwargs: dict) -> None:
+            self._kwargs = kwargs
+
+        async def __aenter__(self):
+            captured.append((dict(self._kwargs), model.client.auth_headers["X-Api-Key"]))
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def get_final_message(self):
+            return SimpleNamespace(
+                usage=SimpleNamespace(model_dump=lambda: {"input_tokens": 10, "output_tokens": 5}),
+                content=[],
+            )
+
+        def __aiter__(self):
+            events = [
+                SimpleNamespace(
+                    type="message_start",
+                    model_dump=lambda: {"type": "message_start"},
+                ),
+                SimpleNamespace(
+                    type="message_stop",
+                    message=SimpleNamespace(stop_reason="end_turn"),
+                ),
+            ]
+
+            async def _gen():
+                for event in events:
+                    yield event
+
+            return _gen()
+
+    model.client.messages.stream = lambda **kwargs: _FakeStreamContext(kwargs)
+
+
+def test_native_anthropic_model_resolves_default_known_unknown_and_explicit_max_tokens(
+    monkeypatch,
+    caplog,
+) -> None:
+    import logging
+    import warnings
+    from custom_agents.model_keys import NO_KEY_PLACEHOLDER, ResolvedKey, _CALL_KEYS
+    from custom_messages.contracts.model_keys_v1 import KeySource
+    from default_values import LLM_DEFAULTS
+    from strands.models.anthropic import AnthropicModel
+
+    # Even if an env credential exists, the factory must never store fixed credentials on the model/client.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env-should-not-stick")
+    default_limit = int(LLM_DEFAULTS.max_output_tokens.value or 55296)
+    keys = env_model_keys("sk-ant-unused-at-build", env_var="ANTHROPIC_API_KEY")
+
+    cases = [
+        # (model_id, max_output_tokens, disable_reasoning, expected_max_tokens, expected_thinking_disabled)
+        ("claude-sonnet-4-6", None, False, 128000, False),
+        ("claude-3-haiku-20240307", None, False, 4096, False),
+        ("claude-3-5-haiku-20241022", None, False, 8192, False),
+        ("claude-unknown-custom-model", None, False, default_limit, False),
+        ("claude-sonnet-4-6", 0, False, 128000, False),
+        ("claude-unknown-custom-model", -10, False, default_limit, False),
+        ("claude-sonnet-4-6", 2048, False, 2048, False),
+        ("claude-sonnet-4-6", 2048, True, 2048, True),
+        ("claude-3-5-haiku-20241022", 1024, False, 1024, False),
+        ("claude-3-5-haiku-20241022", default_limit, False, 8192, False),
+        ("claude-3-haiku-20240307", 9999, False, 4096, False),
+        ("claude-unknown-custom-model", 3072, False, 3072, False),
+        ("claude-unknown-custom-model", 3072, True, 3072, True),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="custom_agents.strands_model_factory"):
+        for model_id, configured, disable_reasoning, expected_tokens, thinking_disabled in cases:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                model = build_strands_model(
+                    StrandsModelFactoryConfig(
+                        provider="anthropic",
+                        model_id=model_id,
+                        max_output_tokens=configured,
+                        disable_reasoning=disable_reasoning,
+                        model_keys=keys,
+                    )
+                )
+            user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+            assert user_warnings == [], f"Unexpected UserWarning for {model_id}: {user_warnings}"
+            assert isinstance(model, AnthropicModel)
+            assert model.config["max_tokens"] == expected_tokens
+            assert model.get_config()["max_tokens"] == expected_tokens
+            if thinking_disabled:
+                assert model.get_config()["params"] == {"thinking": {"type": "disabled"}}
+            else:
+                assert model.get_config().get("params") is None
+
+            # No fixed credentials on the model or client.
+            assert model.client.api_key == NO_KEY_PLACEHOLDER
+            assert "api_key" not in model.config
+            token = _CALL_KEYS.set({})
+            try:
+                try:
+                    _ = model.client.auth_headers
+                except RuntimeError as exc:
+                    assert "bind_model_keys" in str(exc)
+                else:
+                    raise AssertionError("auth_headers must fail when no per-call key is bound")
+
+                # format_request runs inside a bound key context (Strands reads client.default_headers).
+                _CALL_KEYS.set(
+                    {
+                        "https://api.anthropic.com": ResolvedKey(
+                            "https://api.anthropic.com", "sk-ant-format-call", KeySource.STORED
+                        )
+                    }
+                )
+                request = model.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools when useful.")
+                assert request["model"] == model_id
+                assert request["max_tokens"] == expected_tokens
+                if thinking_disabled:
+                    assert request["thinking"] == {"type": "disabled"}
+                else:
+                    assert "thinking" not in request
+            finally:
+                _CALL_KEYS.reset(token)
+
+    # Untouched default clamping logs at INFO; explicit above-cap override logs at WARNING.
+    clamped_records = [
+        record
+        for record in caplog.records
+        if "event=anthropic_max_output_tokens_clamped" in record.getMessage()
+    ]
+    assert any(
+        record.levelno == logging.INFO and "model_id=claude-3-5-haiku-20241022" in record.getMessage()
+        for record in clamped_records
+    )
+    assert any(
+        record.levelno == logging.WARNING and "model_id=claude-3-haiku-20240307" in record.getMessage()
+        for record in clamped_records
+    )
+
+
+def test_native_anthropic_model_streams_with_signed_context_key_binding_and_no_fixed_credentials() -> None:
+    from custom_agents.model_keys import ModelKeys, NO_KEY_PLACEHOLDER, _CALL_KEYS, with_key_context
+    from default_values import LLM_DEFAULTS
+
+    default_limit = int(LLM_DEFAULTS.max_output_tokens.value or 55296)
+    broker = _SignedContextAnthropicBroker(
+        {
+            "alice": "sk-ant-alice-signed-key",
+            "bob": "sk-ant-bob-signed-key",
+        }
+    )
+    keys = ModelKeys(broker, env_lookup=lambda _name: None)
+
+    scenarios = [
+        ("claude-sonnet-4-6", None, False, 128000, False),
+        ("claude-unknown-stream-model", None, False, default_limit, False),
+        ("claude-sonnet-4-6", 1536, False, 1536, False),
+        ("claude-haiku-4-5", 320, True, 320, True),
+    ]
+
+    async def _run() -> None:
+        for model_id, max_output_tokens, disable_reasoning, expected_tokens, thinking_disabled in scenarios:
+            model = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id=model_id,
+                    max_output_tokens=max_output_tokens,
+                    disable_reasoning=disable_reasoning,
+                    model_keys=keys,
+                )
+            )
+            assert model.client.api_key == NO_KEY_PLACEHOLDER
+            captured: list[tuple[dict, str]] = []
+            _install_fake_anthropic_stream(model, captured)
+
+            # Call 1 under Alice's signed context, Call 2 under Bob's signed context on the same model.
+            for user, expected_key in (("alice", "sk-ant-alice-signed-key"), ("bob", "sk-ant-bob-signed-key")):
+                events = []
+                with with_key_context(_signed_key_context(user)):
+                    async for event in model.stream(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools."):
+                        events.append(event)
+                assert any("messageStart" in event for event in events)
+                assert any("messageStop" in event for event in events)
+                request, sent_key = captured[-1]
+                assert request["model"] == model_id
+                assert request["max_tokens"] == expected_tokens
+                assert sent_key == expected_key
+                if thinking_disabled:
+                    assert request["thinking"] == {"type": "disabled"}
+                else:
+                    assert "thinking" not in request
+
+        # Verify broker resolved each signed user context (cached per user in ModelKeys)
+        # and no key remains pinned on the client once call context is cleared.
+        assert broker.lookups == [
+            ("https://api.anthropic.com", "alice"),
+            ("https://api.anthropic.com", "bob"),
+        ]
+        token = _CALL_KEYS.set({})
+        try:
+            try:
+                _ = model.client.auth_headers
+            except RuntimeError as exc:
+                assert "bind_model_keys" in str(exc)
+            else:
+                raise AssertionError("auth_headers must fail after call context is cleared")
+        finally:
+            _CALL_KEYS.reset(token)
+
+    asyncio.run(_run())

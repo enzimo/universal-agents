@@ -1153,3 +1153,52 @@ def test_c44_replayed_older_part1_command_does_not_archive_newer_save_parts(
     assert exc_info.value.reply["revision"] == 1
     assert svc.read(alice, f"personal/{part3_slug}").page.status is PageStatus.ACTIVE
     assert svc.read(alice, f"personal/{base_slug}").page.revision == 2
+
+
+def test_save_ask_conversation_allows_generated_card_like_thread_ids_and_blocks_raw_card_thread_id(
+    svc: KnowledgeService,
+) -> None:
+    alice = person("alice")
+
+    # Hex-letter-bounded and all-digit generated ask_<16hex> thread_ids save cleanly,
+    # and can also be archived and restored unchanged without hitting sensitive_content (C11).
+    for slug_suffix, thread_id in (
+        ("diners", "ask_c36487679880218d"),
+        ("alldig", "ask_4111111111111111"),
+    ):
+        slug = f"ask-20261217-2100-{slug_suffix}"
+        saved = svc.save_ask_conversation(
+            alice,
+            slug,
+            _saved_draft(thread_id=thread_id),
+        )
+        assert saved.page is not None
+        archived = svc.archive(
+            alice,
+            saved.page.reference(),
+            base_revision=saved.page.revision,
+            reason="Archive for restore check",
+        ).page
+        assert archived.status is PageStatus.ARCHIVED
+        restored = svc.write(
+            alice,
+            archived.reference(),
+            DraftInput(
+                title=archived.title,
+                summary=archived.summary,
+                tags=list(archived.tags),
+                body=archived.body,
+            ),
+            base_revision=archived.revision,
+            change_summary="Restore saved Ask conversation",
+        ).page
+        assert restored.status is PageStatus.ACTIVE
+
+    # A non-generated raw card number smuggled into thread_id is still refused.
+    with pytest.raises(KnowledgeError) as err:
+        svc.save_ask_conversation(
+            alice,
+            "ask-20261217-2100-rawcard",
+            _saved_draft(thread_id="4111111111111111"),
+        )
+    assert err.value.code == CODE_SENSITIVE

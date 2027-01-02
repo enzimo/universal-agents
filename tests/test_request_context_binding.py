@@ -4202,6 +4202,7 @@ async def test_c20_task_request_copy_without_causation_id_logs_warning(
     assert row_present is not None and row_present.dispatch_message_id == primary_msg_id
 
 
+@pytest.mark.live
 @pytest.mark.postgres
 def test_postgres_custody_refusal_claimed_takeover_and_early_refusal_race(tmp_path: Path) -> None:
     """F1 + F4 + F11 on real PostgreSQL: copy-first distinct message_id, claimed takeover, early refusal, and concurrent copy-vs-refusal race."""

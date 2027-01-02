@@ -17,7 +17,10 @@ from typing import Any, Protocol
 from custom_agents.agent_instantiation_service import default_type_allowed
 from ua_kernel.agent_roles import AgentStores, Protocol1Collaborators
 from runtime_settings.schedule_definition_rules import authored_definition_digest, build_definition_record
-from access_control.schedule_execution_identity import execution_digest
+from access_control.schedule_execution_identity import (
+    build_execution_record,
+    execution_digest,
+)
 from storage.schedule_ids import (
     supports_local_worker,
 )
@@ -110,6 +113,13 @@ def install_schedule_default(
             schedule_id=schedule.schedule_id,
             team_id=team_id,
             policy_revision=binding.revision,
+        ),
+        execution_record=build_execution_record(
+            schedule,
+            schedule_id=schedule.schedule_id,
+            team_id=team_id,
+            policy_revision=binding.revision,
+            definition_digest=digest,
         ),
     )
     agent.logger.info(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
 from assistant_gateway.application.clarification import GatewayClarificationApplication
@@ -328,7 +328,17 @@ class GatewayRuntimeApplication:
         knowledge_view: KnowledgeView | None = None,
         referenced_conversations: Sequence[ConversationReferenceV1] | None = None,
         attachments: list[UserTaskAttachment] | None = None,
+        commit_terminal_response: Callable[[GatewayApplicationResponse, Callable[[], None]], None] | None = None,
     ) -> GatewayApplicationResponse:
+        adapted_commit = (
+            (
+                lambda terminal_response, finish_request: commit_terminal_response(
+                    gateway_response_view(terminal_response), finish_request
+                )
+            )
+            if commit_terminal_response is not None
+            else None
+        )
         return gateway_response_view(
             await self._clarification.reply(
                 session_key=session_key,
@@ -338,6 +348,7 @@ class GatewayRuntimeApplication:
                 knowledge_view=knowledge_view,
                 referenced_conversations=tuple(referenced_conversations or ()),
                 attachments=tuple(attachments or ()),
+                commit_terminal_response=adapted_commit,
             )
         )
 

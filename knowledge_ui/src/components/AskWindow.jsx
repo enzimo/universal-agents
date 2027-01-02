@@ -24,8 +24,11 @@ import {
   shouldSendAskOnKeyDown,
 } from "../workspace/askState.mjs";
 import { parseMessageCitations } from "../workspace/viewContext.mjs";
+import { canMoveFocusFrom } from "../workspace/focus.mjs";
 
 const ASK_INPUT_MAX_HEIGHT_PX = 110;
+const FOCUSABLE_ELEMENT_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
@@ -237,6 +240,8 @@ export function AskWindow({
   const [historyItems, setHistoryItems] = useState([]);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [showSentPreview, setShowSentPreview] = useState(false);
+  const [sectionInfoOpen, setSectionInfoOpen] = useState(false);
+  const [sectionInfoLayout, setSectionInfoLayout] = useState(null);
   const [liveProgress, setLiveProgress] = useState(null);
   const [pageVisible, setPageVisible] = useState(getDocumentVisible);
   const [floatingPos, setFloatingPos] = useState(null);
@@ -250,6 +255,9 @@ export function AskWindow({
   const newConvBtnRef = useRef(null);
   const historyBtnRef = useRef(null);
   const historyCloseBtnRef = useRef(null);
+  const sectionInfoBtnRef = useRef(null);
+  const sectionInfoCloseBtnRef = useRef(null);
+  const sectionInfoPopoverRef = useRef(null);
   const pendingFocusRef = useRef(null);
   const historyAbortRef = useRef(null);
   const mountedRef = useRef(true);
@@ -656,18 +664,195 @@ export function AskWindow({
       newConvBtnRef.current?.focus?.();
     } else if (target === "history-btn") {
       historyBtnRef.current?.focus?.();
-    } else if (target === "article-title") {
-      const heading =
-        typeof document !== "undefined"
-          ? document.querySelector('[data-testid="article-title"]')
-          : null;
-      if (heading && typeof heading.focus === "function") {
-        heading.focus();
-      } else {
-        historyBtnRef.current?.focus?.();
-      }
+    } else if (target === "section-info-btn") {
+      const returnTarget =
+        sectionInfoBtnRef.current && sectionInfoBtnRef.current.isConnected
+          ? sectionInfoBtnRef.current
+          : inputRef.current || historyBtnRef.current;
+      returnTarget?.focus?.();
     }
-  }, [isOpen, startingNewConversation, historyOpen]);
+  }, [isOpen, startingNewConversation, historyOpen, sectionInfoOpen]);
+
+  // Manage section-context info popup focus, layout, Escape, outside/focus dismissal, and teardown (#382, C03, C09, C10).
+  const canShowSectionInfo = Boolean(
+    isOpen && !historyOpen && activeArticleRead && page && activeSectionTitle,
+  );
+
+  // Position the popup below the i trigger when there is room so the i button stays uncovered
+  // for a second click/tap, clamping inside the Ask window so it never clips at 380px height (C03, C09).
+  const syncSectionInfoLayout = useCallback(() => {
+    const winEl = windowRef.current;
+    const btnEl = sectionInfoBtnRef.current;
+    if (!winEl || !btnEl) {
+      setSectionInfoLayout(null);
+      return;
+    }
+    const winRect = winEl.getBoundingClientRect?.();
+    const btnRect = btnEl.getBoundingClientRect?.();
+    if (!winRect || !btnRect || winRect.height <= 0 || btnRect.height <= 0) {
+      setSectionInfoLayout(null);
+      return;
+    }
+    const margin = 12;
+    const preferredTop = Math.round(btnRect.bottom - winRect.top + 8);
+    const remainingBelow = winRect.height - preferredTop - margin;
+    if (remainingBelow >= 160) {
+      setSectionInfoLayout({ top: preferredTop, maxHeight: Math.floor(remainingBelow) });
+      return;
+    }
+    const clampedTop = Math.max(margin, Math.round(winRect.height - Math.min(200, winRect.height - margin * 2) - margin));
+    setSectionInfoLayout({
+      top: clampedTop,
+      maxHeight: Math.max(120, Math.floor(winRect.height - clampedTop - margin)),
+    });
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!sectionInfoOpen || !canShowSectionInfo) {
+      setSectionInfoLayout(null);
+      return undefined;
+    }
+    syncSectionInfoLayout();
+    if (typeof window === "undefined") return undefined;
+    window.addEventListener("resize", syncSectionInfoLayout);
+    return () => window.removeEventListener("resize", syncSectionInfoLayout);
+  }, [
+    sectionInfoOpen,
+    canShowSectionInfo,
+    docked,
+    showSentPreview,
+    shareView,
+    activeSectionTitle,
+    sectionPinned,
+    blocksInView.length,
+    Boolean(selection?.text),
+    syncSectionInfoLayout,
+  ]);
+
+  useEffect(() => {
+    if (!sectionInfoOpen) {
+      if (!isOpen && pendingFocusRef.current === "section-info-btn") {
+        pendingFocusRef.current = null;
+      }
+      return;
+    }
+    if (!canShowSectionInfo) {
+      const shouldRestore =
+        isOpen &&
+        canMoveFocusFrom([sectionInfoPopoverRef.current, sectionInfoBtnRef.current]);
+      setSectionInfoOpen(false);
+      if (shouldRestore) {
+        pendingFocusRef.current = "section-info-btn";
+      } else if (!isOpen && pendingFocusRef.current === "section-info-btn") {
+        pendingFocusRef.current = null;
+      }
+      return;
+    }
+    sectionInfoCloseBtnRef.current?.focus?.();
+  }, [sectionInfoOpen, canShowSectionInfo, isOpen]);
+
+  useEffect(() => {
+    if (!sectionInfoOpen || !canShowSectionInfo || typeof document === "undefined") {
+      return undefined;
+    }
+    let tabLeaving = false;
+    function isInsidePopupOrTrigger(target) {
+      return Boolean(
+        sectionInfoPopoverRef.current?.contains(target) ||
+          sectionInfoBtnRef.current?.contains(target),
+      );
+    }
+    function findNextFocusableAfterTrigger() {
+      const container = windowRef.current;
+      const trigger = sectionInfoBtnRef.current;
+      if (!container || !trigger) return null;
+      const all = Array.from(container.querySelectorAll(FOCUSABLE_ELEMENT_SELECTOR)).filter(el => {
+        if (sectionInfoPopoverRef.current?.contains(el)) return false;
+        if (el.getAttribute("aria-hidden") === "true") return false;
+        if (trigger.getClientRects?.().length > 0 && el.getClientRects?.().length === 0) {
+          return false;
+        }
+        return true;
+      });
+      const idx = all.indexOf(trigger);
+      if (idx >= 0 && idx + 1 < all.length) {
+        return all[idx + 1];
+      }
+      return inputRef.current && inputRef.current.isConnected ? inputRef.current : null;
+    }
+    function handleOutsideDismiss(event) {
+      tabLeaving = false;
+      if (isInsidePopupOrTrigger(event.target)) {
+        return;
+      }
+      const targetEl = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+      const insideAsk = Boolean(windowRef.current?.contains(targetEl));
+      const isFocusableTarget = Boolean(targetEl?.closest?.(FOCUSABLE_ELEMENT_SELECTOR));
+      if (insideAsk && !isFocusableTarget) {
+        // Cancel mousedown default blur so real mouse clicks and touch taps on non-focusable
+        // Ask areas keep focus on the i trigger instead of dropping to document.body (C20).
+        event.preventDefault();
+        pendingFocusRef.current = "section-info-btn";
+      }
+      setSectionInfoOpen(false);
+    }
+    function handleFocusIn(event) {
+      tabLeaving = false;
+      if (isInsidePopupOrTrigger(event.target)) {
+        return;
+      }
+      setSectionInfoOpen(false);
+    }
+    function handlePopoverFocusOut(event) {
+      if (!event.relatedTarget && !tabLeaving) {
+        return;
+      }
+      tabLeaving = false;
+      if (isInsidePopupOrTrigger(event.relatedTarget)) {
+        return;
+      }
+      setSectionInfoOpen(false);
+    }
+    function handleDocumentKeyDown(event) {
+      const isPlainTab =
+        event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey;
+      if (isPlainTab && sectionInfoPopoverRef.current?.contains(document.activeElement)) {
+        event.preventDefault();
+        event.stopPropagation();
+        tabLeaving = false;
+        if (event.shiftKey) {
+          pendingFocusRef.current = "section-info-btn";
+          setSectionInfoOpen(false);
+          return;
+        }
+        const nextEl = findNextFocusableAfterTrigger();
+        setSectionInfoOpen(false);
+        if (nextEl && typeof nextEl.focus === "function") {
+          nextEl.focus();
+        } else {
+          pendingFocusRef.current = "section-info-btn";
+        }
+        return;
+      }
+      tabLeaving = isPlainTab;
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      pendingFocusRef.current = "section-info-btn";
+      setSectionInfoOpen(false);
+    }
+    const popoverEl = sectionInfoPopoverRef.current;
+    document.addEventListener("mousedown", handleOutsideDismiss);
+    document.addEventListener("focusin", handleFocusIn);
+    popoverEl?.addEventListener("focusout", handlePopoverFocusOut);
+    document.addEventListener("keydown", handleDocumentKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideDismiss);
+      document.removeEventListener("focusin", handleFocusIn);
+      popoverEl?.removeEventListener("focusout", handlePopoverFocusOut);
+      document.removeEventListener("keydown", handleDocumentKeyDown, true);
+    };
+  }, [sectionInfoOpen, canShowSectionInfo]);
 
   // Insert a 'Now looking at <Page>' divider when navigating to another page
   // while the Ask conversation already has messages.
@@ -1190,6 +1375,31 @@ export function AskWindow({
     event.currentTarget.releasePointerCapture?.(event.pointerId);
   }
 
+  // Re-clamp dragged floating Ask window inside the viewport when the window resizes.
+  useEffect(() => {
+    if (!isOpen || docked || !floatingPos || typeof window === "undefined") return undefined;
+    function handleViewportResize() {
+      const winEl = windowRef.current;
+      if (!winEl) return;
+      const rect = winEl.getBoundingClientRect();
+      setFloatingPos(prev => {
+        if (!prev) return prev;
+        const clamped = clampFloatingWindowPosition({
+          left: prev.left,
+          top: prev.top,
+          width: rect.width,
+          height: rect.height,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        });
+        if (clamped.left === prev.left && clamped.top === prev.top) return prev;
+        return clamped;
+      });
+    }
+    window.addEventListener("resize", handleViewportResize);
+    return () => window.removeEventListener("resize", handleViewportResize);
+  }, [isOpen, docked, floatingPos]);
+
   if (mode === "closed") {
     return null;
   }
@@ -1236,6 +1446,13 @@ export function AskWindow({
       data-ask-docked={docked ? "true" : "false"}
       data-testid="ask-window"
       onKeyDown={e => {
+        if (e.key === "Escape" && sectionInfoOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          pendingFocusRef.current = "section-info-btn";
+          setSectionInfoOpen(false);
+          return;
+        }
         if (e.key === "Escape" && historyOpen) {
           e.preventDefault();
           e.stopPropagation();
@@ -1337,7 +1554,12 @@ export function AskWindow({
                   type="button"
                   className="kb-btn kb-btn-sm"
                   data-testid="ask-open-saved-page-btn"
-                  onClick={() => onOpenPage?.("personal", askNotice.savedPageSlug, null)}
+                  onClick={event =>
+                    onOpenPage?.("personal", askNotice.savedPageSlug, null, "", {
+                      focusTitle: true,
+                      focusOrigin: event.currentTarget,
+                    })
+                  }
                 >
                   Open saved page
                 </button>
@@ -1421,9 +1643,12 @@ export function AskWindow({
                       data-testid="ask-history-item"
                       data-page-slug={item.page}
                       onClick={() => {
-                        pendingFocusRef.current = "article-title";
+                        pendingFocusRef.current = "history-btn";
                         setHistoryOpen(false);
-                        onOpenPage?.(item.space || "personal", item.page, null);
+                        onOpenPage?.(item.space || "personal", item.page, null, "", {
+                          focusTitle: true,
+                          focusOrigin: historyBtnRef.current,
+                        });
                       }}
                     >
                       <span className="kb-ask-history-title">{titleLabel}</span>
@@ -1480,37 +1705,59 @@ export function AskWindow({
               </span>
 
               {activeSectionTitle ? (
-                <button
-                  type="button"
-                  className={`kb-ask-chip kb-ask-chip-btn${sectionPinned ? " is-pinned" : ""}`}
-                  disabled={!shareView}
-                  aria-pressed={sectionPinned}
-                  title={sectionChip.tooltip}
-                  data-testid="ask-chip-section"
-                  onClick={onTogglePinSection}
-                >
-                  <span className="kb-ask-chip-text">{sectionChip.titleText}</span>
-                  <span className="kb-ask-chip-meta">
-                    <span className="kb-ask-chip-sep" aria-hidden="true">{" · "}</span>
-                    {sectionChip.showLockIcon ? (
-                      <svg
-                        className="kb-ask-chip-lock"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.6"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden="true"
-                        data-testid="ask-chip-section-lock-icon"
-                      >
-                        <rect x="3" y="7" width="10" height="7" rx="1.5" />
-                        <path d="M5 7V5a3 3 0 0 1 6 0v2" />
-                      </svg>
-                    ) : null}
-                    <span>{sectionChip.statusLabel}</span>
-                  </span>
-                </button>
+                <span className="kb-ask-section-chip-group" data-testid="ask-section-chip-group">
+                  <button
+                    type="button"
+                    className={`kb-ask-chip kb-ask-chip-btn${sectionPinned ? " is-pinned" : ""}`}
+                    disabled={!shareView}
+                    aria-pressed={sectionPinned}
+                    data-testid="ask-chip-section"
+                    onClick={onTogglePinSection}
+                  >
+                    <span className="kb-ask-chip-text">{sectionChip.titleText}</span>
+                    <span className="kb-ask-chip-meta">
+                      <span className="kb-ask-chip-sep" aria-hidden="true">{" · "}</span>
+                      {sectionChip.showLockIcon ? (
+                        <svg
+                          className="kb-ask-chip-lock"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                          data-testid="ask-chip-section-lock-icon"
+                        >
+                          <rect x="3" y="7" width="10" height="7" rx="1.5" />
+                          <path d="M5 7V5a3 3 0 0 1 6 0v2" />
+                        </svg>
+                      ) : null}
+                      <span>{sectionChip.statusLabel}</span>
+                    </span>
+                  </button>
+                  <button
+                    ref={sectionInfoBtnRef}
+                    type="button"
+                    className={`kb-ask-info-btn${sectionInfoOpen ? " is-active" : ""}`}
+                    aria-label="About section context"
+                    aria-haspopup="dialog"
+                    aria-expanded={sectionInfoOpen}
+                    aria-controls="kb-ask-section-info-popover"
+                    data-testid="ask-chip-section-info-btn"
+                    onClick={() => {
+                      setSectionInfoOpen(prev => {
+                        if (prev) {
+                          pendingFocusRef.current = "section-info-btn";
+                          return false;
+                        }
+                        return true;
+                      });
+                    }}
+                  >
+                    <span aria-hidden="true">i</span>
+                  </button>
+                </span>
               ) : null}
 
               {blocksInView.length > 0 ? (
@@ -1772,6 +2019,54 @@ export function AskWindow({
       </form>
         </>
       )}
+
+      {sectionInfoOpen && canShowSectionInfo ? (
+        <div
+          ref={sectionInfoPopoverRef}
+          id="kb-ask-section-info-popover"
+          className="kb-ask-section-info-popover"
+          style={
+            sectionInfoLayout
+              ? { top: `${sectionInfoLayout.top}px`, maxHeight: `${sectionInfoLayout.maxHeight}px` }
+              : undefined
+          }
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="false"
+          aria-labelledby="kb-ask-section-info-title"
+          aria-describedby="kb-ask-section-info-explanation"
+          data-testid="ask-section-info-popover"
+        >
+          <div className="kb-ask-section-info-head">
+            <h2 id="kb-ask-section-info-title" className="kb-ask-section-info-title">
+              Section context
+            </h2>
+            <button
+              ref={sectionInfoCloseBtnRef}
+              type="button"
+              className="kb-ask-icon-btn kb-ask-section-info-close"
+              aria-label="Close section context explanation"
+              data-testid="ask-section-info-close-btn"
+              onClick={() => {
+                pendingFocusRef.current = "section-info-btn";
+                setSectionInfoOpen(false);
+              }}
+            >
+              Close
+            </button>
+          </div>
+          <p
+            id="kb-ask-section-info-explanation"
+            className="kb-ask-section-info-copy"
+            data-testid="ask-section-info-explanation"
+          >
+            {sectionChip.explanation}
+          </p>
+          <p className="kb-ask-section-info-summary">
+            {sectionChip.summary}
+          </p>
+        </div>
+      ) : null}
     </section>
   );
 }

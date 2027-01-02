@@ -116,7 +116,13 @@ def read_credential_handover(path: Path) -> tuple[CredentialBundle, list[str]]:
         raise TransferError(
             f"The credentials left by onboarding at {path} cannot be read ({type(exc).__name__})."
         ) from exc
-    ciphertext = base64.b64decode(handover.ciphertext_b64, validate=True)
+    try:
+        ciphertext = base64.b64decode(handover.ciphertext_b64, validate=True)
+        encryption_key = base64.b64decode(handover.encryption_key_b64, validate=True)
+    except ValueError as exc:
+        raise TransferError(
+            f"The credentials left by onboarding at {path} cannot be decoded ({type(exc).__name__})."
+        ) from exc
     member = next(
         (m for m in handover.manifest.members if m.path == encrypted_member(SECTION_NAME)),
         None,
@@ -127,7 +133,7 @@ def read_credential_handover(path: Path) -> tuple[CredentialBundle, list[str]]:
         )
     bundle = CredentialBundle(
         manifest=handover.manifest,
-        encryption_key=base64.b64decode(handover.encryption_key_b64, validate=True),
+        encryption_key=encryption_key,
         ciphertext=ciphertext,
     )
     return bundle, list(handover.selected_keys)

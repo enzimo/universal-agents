@@ -121,8 +121,14 @@ def gateway_inbound_attachment_policy(config: Any) -> InboundAttachmentStoragePo
 
 
 def safe_attachment_session_dir_name(value: str | None) -> str:
-    rendered = str(value or "unknown").replace("/", "_").replace(":", "_").strip()
-    return rendered or "unknown"
+    rendered = re.sub(
+        r"[\x00-\x1f\x7f/\\:]",
+        "_",
+        str(value or "unknown"),
+    ).strip()
+    if not rendered or set(rendered) <= {"."}:
+        return "unknown"
+    return rendered
 
 
 def sanitize_attachment_filename(raw_filename: str | None) -> str:
@@ -331,11 +337,23 @@ def store_inbound_attachment_bytes_with_policy(
     )
     attachment_id = _new_attachment_id()
     cache_dir = policy.cache_dir.expanduser().resolve()
-    session_dir = cache_dir / safe_attachment_session_dir_name(session_key)
+    session_dir = (cache_dir / safe_attachment_session_dir_name(session_key)).resolve()
+    try:
+        session_dir.relative_to(cache_dir)
+    except ValueError as exc:
+        raise AttachmentValidationError(
+            "Attachment destination escaped the configured upload cache."
+        ) from exc
     session_dir.mkdir(parents=True, exist_ok=True)
     local_path = (
         session_dir / f"{attachment_id}{Path(checked.filename).suffix}"
     ).resolve()
+    try:
+        local_path.relative_to(session_dir)
+    except ValueError as exc:
+        raise AttachmentValidationError(
+            "Attachment destination escaped the configured upload cache."
+        ) from exc
     local_path.write_bytes(data)
     return _stored_attachment(
         attachment_id=attachment_id,

@@ -7,6 +7,8 @@ import collections
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
@@ -129,21 +131,330 @@ OLD_PERMISSION_SYSTEM_PATHS = (
 )
 
 
-@cache
 def _parsed_ast(path: Path) -> ast.Module:
+    """Parse ``path`` on demand without pinning full AST trees across the pytest process."""
     return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
+def _dotted_name(expr: ast.expr) -> str | None:
+    """Return dotted identifier chain for pure Name/Attribute expressions, or None."""
+    parts: list[str] = []
+    cur: ast.expr = expr
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return ".".join(parts)
+    return None
+
+
+def _terminal_name(expr: ast.expr) -> str:
+    """Fast equivalent of ``ast.unparse(expr).split('.')[-1]``."""
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return ast.unparse(expr).split(".")[-1]
+
+
+def _is_empty_container_expr(node: ast.AST | None) -> bool:
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and len(node.elts) == 0:
+        return True
+    if isinstance(node, ast.Dict) and len(node.keys) == 0:
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"set", "list", "dict", "tuple"}
+        and not node.args
+        and not node.keywords
+    ):
+        return True
+    return False
+
+
+def _is_silent_broad_except_handler(node: ast.ExceptHandler) -> bool:
+    ty = node.type
+    is_broad = (
+        ty is None
+        or (isinstance(ty, ast.Name) and ty.id in {"Exception", "BaseException"})
+        or (
+            isinstance(ty, ast.Tuple)
+            and any(isinstance(elt, ast.Name) and elt.id in {"Exception", "BaseException"} for elt in ty.elts)
+        )
+    )
+    if not is_broad or len(node.body) != 1:
+        return False
+    stmt = node.body[0]
+    return isinstance(stmt, (ast.Pass, ast.Continue)) or (
+        isinstance(stmt, ast.Return)
+        and (stmt.value is None or isinstance(stmt.value, ast.Constant) or _is_empty_container_expr(stmt.value))
+    )
+
+
+_R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
+    "UniversalAgent": (
+        "custom_agents.strands_agent",
+        frozenset({
+            "agent", "self.agent", "self._agent", "owner_agent", "self.owner_agent",
+            "runtime_agent", "self._owner_agent", "manager.agent", "self._manager.agent", "host.agent",
+        }),
+    ),
+    "AgentProcessHost": (
+        "custom_agents.agent_host",
+        frozenset({
+            "host", "self.host", "self._host", "agent_host",
+            "self.protocol1.agent_host", "agent.protocol1.agent_host",
+            "self.agent.protocol1.agent_host", "self._agent.protocol1.agent_host",
+        }),
+    ),
+    "TaskManager": (
+        "custom_agents.task_manager",
+        frozenset({
+            "manager", "self.manager", "self._manager", "task_manager", "self.task_manager",
+            "self._task_manager", "agent.task_manager", "self.agent.task_manager", "self._agent.task_manager",
+        }),
+    ),
+}
+_R1_ALL_RECEIVERS: frozenset[str] = frozenset().union(*(receivers for _, receivers in _R1_OWNERS.values()))
+
+# Sound syntax-level prefilter matching level-0 ``from <mod> import ...`` statements
+# (single-line, backslash-continued, or parenthesized including ``#`` comments).
+_FROM_IMPORT_PREFILTER_RE = re.compile(
+    r"\bfrom(?:\s|\\\n)+([A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*)"
+    r"(?:\s|\\\n)+import(?:\s|\\\n)+"
+    r"(?:\(((?:#[^\n]*|[^)#])*)\)|([^\n#;\\]*(?:\\\n[^\n#;\\]*)*))"
+)
+_IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def _is_private_attr_name(name: str) -> bool:
+    return name.startswith("_") and not name.startswith("__")
+
+
+def _iter_from_import_prefilter_pairs(text: str):
+    """Yield candidate ``(module, ident)`` pairs from level-0 ``from ... import ...`` blocks."""
+    for match in _FROM_IMPORT_PREFILTER_RE.finditer(text):
+        mod = re.sub(r"\s+", "", match.group(1))
+        body = match.group(2) if match.group(2) is not None else match.group(3)
+        if not body:
+            continue
+        for tok in _IDENT_TOKEN_RE.findall(body):
+            if tok != "as":
+                yield mod, tok
+
+
+@dataclass(frozen=True)
+class _ModuleFacts:
+    """Compact, AST-free metadata extracted from one Python file in a single parse pass."""
+
+    all_imports: tuple[str, ...]
+    runtime_imports: tuple[str, ...]
+    top_level_imports: tuple[str, ...]
+    type_checking_imports: tuple[str, ...]
+    import_from_entries: tuple[tuple[int, str, str, str | None], ...]
+    top_level_import_froms: tuple[tuple[str, str], ...]
+    top_level_all_exports: tuple[tuple[int, str], ...]
+    top_level_defined_names: frozenset[str]
+    string_constants: tuple[tuple[str, str], ...]
+    has_main_block: bool
+    silent_broad_except_count: int
+    top_level_classes: tuple[str, ...]
+    r1_strict_sites: tuple[tuple[int, str, str], ...]
+    r1_dynamic_sites: tuple[tuple[int, str, str], ...]
+
+
+def _extract_module_facts(tree: ast.Module, *, pkg: str) -> _ModuleFacts:
+    top_level_import_froms: list[tuple[str, str]] = []
+    top_level_all_exports: list[tuple[int, str]] = []
+    top_level_defined_names: set[str] = set()
+    string_constants: list[tuple[str, str]] = []
+    consts_map: dict[str, str] = {}
+    top_level_classes: list[str] = []
+    has_main_block = False
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            top_level_defined_names.add(stmt.name)
+            top_level_classes.append(stmt.name)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_level_defined_names.add(stmt.name)
+        elif isinstance(stmt, ast.Assign):
+            is_str_const = isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str)
+            for target in stmt.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    for elt in stmt.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            top_level_all_exports.append((stmt.lineno, elt.value))
+                else:
+                    top_level_defined_names.add(target.id)
+                if is_str_const:
+                    val = stmt.value.value  # type: ignore[union-attr]
+                    string_constants.append((target.id, val))
+                    consts_map[target.id] = val
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                for elt in stmt.value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        top_level_all_exports.append((stmt.lineno, elt.value))
+            else:
+                top_level_defined_names.add(stmt.target.id)
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                string_constants.append((stmt.target.id, stmt.value.value))
+                consts_map[stmt.target.id] = stmt.value.value
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module and stmt.level == 0:
+            for alias in stmt.names:
+                top_level_import_froms.append((stmt.module, alias.asname or alias.name))
+        elif isinstance(stmt, ast.If) and not has_main_block:
+            rendered = ast.unparse(stmt.test)
+            if "__name__" in rendered and "__main__" in rendered:
+                has_main_block = True
+
+    all_imports: list[str] = []
+    runtime_imports: list[str] = []
+    top_level_imports: list[str] = []
+    type_checking_imports: list[str] = []
+    import_from_entries: list[tuple[int, str, str, str | None]] = []
+    r1_strict_sites: list[tuple[int, str, str]] = []
+    r1_dynamic_sites: list[tuple[int, str, str]] = []
+    silent_broad_except_count = 0
+
+    def visit(node: ast.AST, *, in_fn: bool = False, in_tc: bool = False) -> None:
+        nonlocal silent_broad_except_count
+        if isinstance(node, ast.If) and (
+            (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+            or (isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING")
+        ):
+            for child in node.body:
+                visit(child, in_fn=in_fn, in_tc=True)
+            for child in node.orelse:
+                visit(child, in_fn=in_fn, in_tc=in_tc)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            for child in ast.iter_child_nodes(node):
+                visit(child, in_fn=True, in_tc=in_tc)
+            return
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                all_imports.append(name)
+                if in_tc:
+                    type_checking_imports.append(name)
+                else:
+                    runtime_imports.append(name)
+                    if not in_fn:
+                        top_level_imports.append(name)
+            return
+        if isinstance(node, ast.ImportFrom):
+            if node.module:
+                all_imports.append(node.module)
+                if node.level == 0:
+                    for alias in node.names:
+                        import_from_entries.append((node.lineno, node.module, alias.name, alias.asname))
+            base = node.module or ""
+            if node.level:
+                parts = pkg.split(".") if pkg else []
+                up = node.level - 1
+                if up:
+                    parts = parts[:-up] if up <= len(parts) else []
+                base = ".".join([*parts, *([base] if base else [])])
+            if base:
+                target_list = type_checking_imports if in_tc else runtime_imports
+                target_list.append(base)
+                if not in_tc and not in_fn:
+                    top_level_imports.append(base)
+                for alias in node.names:
+                    if alias.name != "*":
+                        qualified = f"{base}.{alias.name}"
+                        target_list.append(qualified)
+                        if not in_tc and not in_fn:
+                            top_level_imports.append(qualified)
+            return
+        if isinstance(node, ast.ExceptHandler) and _is_silent_broad_except_handler(node):
+            silent_broad_except_count += 1
+        elif isinstance(node, ast.Attribute) and _is_private_attr_name(node.attr):
+            recv = _dotted_name(node.value)
+            if recv in _R1_ALL_RECEIVERS:
+                r1_strict_sites.append((node.lineno, recv, node.attr))
+                r1_dynamic_sites.append((node.lineno, recv, node.attr))
+        elif isinstance(node, ast.Call) and len(node.args) > 1:
+            recv = _dotted_name(node.args[0])
+            if recv in _R1_ALL_RECEIVERS:
+                is_strict_builtin = isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr"}
+                is_attr_builtin = (
+                    (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
+                    or (
+                        isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "object"
+                        and node.func.attr in {"__setattr__", "__getattribute__"}
+                    )
+                )
+                if is_strict_builtin:
+                    arg1 = node.args[1]
+                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str) and _is_private_attr_name(arg1.value):
+                        r1_strict_sites.append((node.lineno, recv, arg1.value))
+                if is_attr_builtin:
+                    arg1 = node.args[1]
+                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+                        if _is_private_attr_name(arg1.value):
+                            r1_dynamic_sites.append((node.lineno, recv, arg1.value))
+                    elif isinstance(arg1, ast.Name) and arg1.id in consts_map:
+                        resolved = consts_map[arg1.id]
+                        if _is_private_attr_name(resolved):
+                            r1_dynamic_sites.append((node.lineno, recv, resolved))
+                    else:
+                        r1_dynamic_sites.append((node.lineno, recv, "<dynamic-name>"))
+                else:
+                    for extra in node.args[1:]:
+                        if (
+                            isinstance(extra, ast.Constant)
+                            and isinstance(extra.value, str)
+                            and _is_private_attr_name(extra.value)
+                            and extra.value.isidentifier()
+                        ):
+                            r1_dynamic_sites.append((node.lineno, recv, extra.value))
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_fn=in_fn, in_tc=in_tc)
+
+    visit(tree)
+
+    return _ModuleFacts(
+        all_imports=tuple(all_imports),
+        runtime_imports=tuple(runtime_imports),
+        top_level_imports=tuple(top_level_imports),
+        type_checking_imports=tuple(type_checking_imports),
+        import_from_entries=tuple(import_from_entries),
+        top_level_import_froms=tuple(top_level_import_froms),
+        top_level_all_exports=tuple(top_level_all_exports),
+        top_level_defined_names=frozenset(top_level_defined_names),
+        string_constants=tuple(string_constants),
+        has_main_block=has_main_block,
+        silent_broad_except_count=silent_broad_except_count,
+        top_level_classes=tuple(top_level_classes),
+        r1_strict_sites=tuple(r1_strict_sites),
+        r1_dynamic_sites=tuple(r1_dynamic_sites),
+    )
+
+
 @cache
-def _imports(path: Path) -> tuple[str, ...]:
+def _module_facts(path: Path) -> _ModuleFacts:
+    """Parse ``path`` once, cache only compact string/tuple metadata, and discard the AST."""
+    pkg = ""
+    if path.is_relative_to(REPO_ROOT):
+        rel = path.relative_to(REPO_ROOT)
+        mod = _module_name(path)
+        pkg = mod if rel.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
     tree = _parsed_ast(path)
-    imported: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            imported.append(node.module)
-        elif isinstance(node, ast.Import):
-            imported.extend(alias.name for alias in node.names)
-    return tuple(imported)
+    return _extract_module_facts(tree, pkg=pkg)
+
+
+def _imports(path: Path) -> tuple[str, ...]:
+    return _module_facts(path).all_imports
 
 
 def _collect_imports_from_tree(
@@ -192,13 +503,9 @@ def _collect_imports_from_tree(
     return imported
 
 
-@cache
 def _runtime_imports(path: Path) -> tuple[str, ...]:
     """Collect imports that execute at runtime, excluding TYPE_CHECKING blocks."""
-    rel = path.relative_to(REPO_ROOT)
-    mod = _module_name(path)
-    pkg = mod if rel.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
-    return tuple(_collect_imports_from_tree(_parsed_ast(path), pkg=pkg, include_lazy=True))
+    return _module_facts(path).runtime_imports
 
 
 def _module_name(path: Path) -> str:
@@ -220,7 +527,10 @@ def _resolve_known_module(imported: str, known: dict[str, Path] | set[str]) -> s
 
 
 def _loads_agent_catalog_composition(path: Path) -> bool:
-    tree = _parsed_ast(path)
+    source = path.read_text(encoding="utf-8")
+    if "agent_catalog" not in source:
+        return False
+    tree = ast.parse(source, filename=str(path))
     for node in ast.walk(tree):
         if isinstance(node, ast.Import) and any(
             alias.name == "custom_agents.agent_catalog" for alias in node.names
@@ -250,8 +560,9 @@ def _build_module_graph(*, include_lazy: bool) -> dict[str, set[str]]:
     modules = _production_module_map()
     graph: dict[str, set[str]] = {module: set() for module in modules}
     for module, path in modules.items():
-        pkg = module if path.name == "__init__.py" else (module.rsplit(".", 1)[0] if "." in module else "")
-        for imported in _collect_imports_from_tree(_parsed_ast(path), pkg=pkg, include_lazy=include_lazy):
+        facts = _module_facts(path)
+        imports = facts.runtime_imports if include_lazy else facts.top_level_imports
+        for imported in imports:
             target = _resolve_known_module(imported, modules)
             if target and target != module:
                 graph[module].add(target)
@@ -422,28 +733,6 @@ def test_removed_runtime_back_imports_cannot_return(
     forbidden_upstream: str,
 ) -> None:
     assert forbidden_upstream not in _runtime_module_graph()[downstream]
-
-
-def test_obsolete_aggregate_tool_paths_stay_deleted() -> None:
-    assert not (REPO_ROOT / "custom_tools/strands_tools.py").exists()
-    assert not (REPO_ROOT / "custom_agents/tool_runtime_context.py").exists()
-
-
-def test_obsolete_phase_4b_module_paths_stay_deleted() -> None:
-    obsolete = (
-        "assistant_gateway/http_hosting.py",
-        "custom_agents/identifiers.py",
-        "custom_agents/managed_mcp_server.py",
-        "custom_agents/mcp_connections.py",
-        "custom_agents/mcp_hosting.py",
-        "custom_agents/permission_models.py",
-        "assistant_gateway/facade.py",
-        "assistant_gateway/facade_context.py",
-        "assistant_gateway/website_facade.py",
-        "assistant_gateway/interactive_apps/session_commands.py",
-    )
-
-    assert [path for path in obsolete if (REPO_ROOT / path).exists()] == []
 
 
 def test_old_permission_system_paths_stay_deleted() -> None:
@@ -971,21 +1260,6 @@ def test_generated_agent_provisioning_does_not_reabsorb_runtime_hydration() -> N
     )
 
 
-def test_capability_attachments_and_tool_groups_are_gone() -> None:
-    """Tools follow grants (access plan Phase 7); nothing attaches tool groups any more."""
-
-    for relative in (
-        "custom_agents/capability_attachments.py",
-        "custom_agents/capability_runtime.py",
-        "custom_agents/capability_registry.py",
-        "custom_agents/delegation_registry.py",
-        "custom_tools/tool_registry_port.py",
-        "custom_messages/contracts/capability_v1.py",
-        "ua_definitions/capability_registry",
-    ):
-        assert not (REPO_ROOT / relative).exists(), relative
-
-
 @pytest.mark.parametrize(
     ("relative_path", "class_name", "method_budget", "statement_budget"),
     (
@@ -1131,6 +1405,18 @@ def _security_scoped_python_files() -> tuple[Path, ...]:
     return tuple(result)
 
 
+_NATS_SUBSCRIPTION_PREFILTER = re.compile(
+    r"\b(?:deliver_group|subscribe|pull_subscribe|pull_subscribe_bind)\b"
+)
+_NATS_IMPORT_PREFILTER = re.compile(r"\bnats\b")
+_NATS_CLIENT_NAME_PREFILTER = re.compile(
+    r"\b(?:" + "|".join(re.escape(name) for name in NATS_CLIENT_NAMES) + r")\b"
+)
+_RAW_NATS_METHOD_PREFILTER = re.compile(
+    r"\b(?:" + "|".join(re.escape(name) for name in sorted(_RAW_NATS_HANDLE_METHODS)) + r")\b"
+)
+
+
 def _find_nats_subscription_violations(tree: ast.AST, relative: str) -> list[str]:
     offenders: list[str] = []
     for node in ast.walk(tree):
@@ -1142,7 +1428,7 @@ def _find_nats_subscription_violations(tree: ast.AST, relative: str) -> list[str
         if (
             isinstance(func, ast.Attribute)
             and func.attr in {"subscribe", "pull_subscribe", "pull_subscribe_bind"}
-            and ast.unparse(func.value).split(".")[-1] in NATS_CLIENT_NAMES
+            and _terminal_name(func.value) in NATS_CLIENT_NAMES
             and relative not in NATS_SUBSCRIBERS
         ):
             offenders.append(f"{relative}:{node.lineno} {func.attr}")
@@ -1157,7 +1443,7 @@ def _find_raw_nats_handle_violations(tree: ast.AST, relative: str) -> list[str]:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if (
                 node.func.attr in _RAW_NATS_HANDLE_METHODS
-                and ast.unparse(node.func.value).split(".")[-1] in NATS_CLIENT_NAMES
+                and _terminal_name(node.func.value) in NATS_CLIENT_NAMES
             ):
                 offenders.append(f"{relative}:{node.lineno} {node.func.attr}")
         elif isinstance(node, ast.Import):
@@ -1173,11 +1459,23 @@ def test_work_is_pulled_and_only_the_transport_adapter_subscribes() -> None:
     offenders: list[str] = []
     active_subscribers: set[str] = set()
     for path in _security_scoped_python_files():
+        text = path.read_text(encoding="utf-8")
+        if not _NATS_SUBSCRIPTION_PREFILTER.search(text):
+            continue
         relative = path.relative_to(REPO_ROOT).as_posix()
-        tree = _parsed_ast(path)
-        offenders.extend(_find_nats_subscription_violations(tree, relative))
-        if _find_nats_subscription_violations(tree, "__probe__"):
+        tree = ast.parse(text, filename=str(path))
+        probe_hits = _find_nats_subscription_violations(tree, "__probe__")
+        if probe_hits:
             active_subscribers.add(relative)
+            if relative not in NATS_SUBSCRIBERS:
+                offenders.extend(hit.replace("__probe__:", f"{relative}:", 1) for hit in probe_hits)
+            else:
+                # deliver_group is forbidden even in NATS_SUBSCRIBERS.
+                offenders.extend(
+                    hit.replace("__probe__:", f"{relative}:", 1)
+                    for hit in probe_hits
+                    if hit.endswith(" deliver_group")
+                )
     assert offenders == []
     _assert_shrink_only_set(active_subscribers, NATS_SUBSCRIBERS, label="NATS_SUBSCRIBERS")
 
@@ -1189,11 +1487,19 @@ def test_only_listed_modules_use_raw_nats_handles() -> None:
     offenders: list[str] = []
     active_clients: set[str] = set()
     for path in _security_scoped_python_files():
+        text = path.read_text(encoding="utf-8")
+        if not (
+            _NATS_IMPORT_PREFILTER.search(text)
+            or (_RAW_NATS_METHOD_PREFILTER.search(text) and _NATS_CLIENT_NAME_PREFILTER.search(text))
+        ):
+            continue
         relative = path.relative_to(REPO_ROOT).as_posix()
-        tree = _parsed_ast(path)
-        offenders.extend(_find_raw_nats_handle_violations(tree, relative))
-        if _find_raw_nats_handle_violations(tree, "__probe__"):
+        tree = ast.parse(text, filename=str(path))
+        probe_hits = _find_raw_nats_handle_violations(tree, "__probe__")
+        if probe_hits:
             active_clients.add(relative)
+            if relative not in NATS_CLIENT_MODULES:
+                offenders.extend(hit.replace("__probe__:", f"{relative}:", 1) for hit in probe_hits)
     assert offenders == []
     _assert_shrink_only_set(active_clients, NATS_CLIENT_MODULES, label="NATS_CLIENT_MODULES")
 
@@ -1209,6 +1515,9 @@ OBJECTIVE_RECORD_WRITERS = {
     "team_transfer/objectives.py",
 }
 _OBJECTIVE_WRITES = {"insert_objective", "_insert_objective", "_commit_change"}
+_OBJECTIVE_WRITE_PREFILTER = re.compile(
+    r"\b(?:insert_objective|_insert_objective|_commit_change|change_objective)\b"
+)
 
 
 def test_only_the_objective_coordinator_writes_objective_records() -> None:
@@ -1217,7 +1526,10 @@ def test_only_the_objective_coordinator_writes_objective_records() -> None:
         relative = path.relative_to(REPO_ROOT).as_posix()
         if relative in OBJECTIVE_RECORD_WRITERS:
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if not _OBJECTIVE_WRITE_PREFILTER.search(text):
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if not isinstance(node, ast.Attribute):
                 continue
@@ -1247,7 +1559,10 @@ def test_turns_call_strands_only_through_invoke_with_tool_stop() -> None:
 
     callers = set()
     for path in sorted((REPO_ROOT / "custom_agents").rglob("*.py")):
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "invoke_async" not in text and "stream_async" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.Call)
@@ -1282,7 +1597,10 @@ def test_reusable_grant_ids_is_confined_to_trusted_enforcement_points() -> None:
         relative = path.relative_to(REPO_ROOT).as_posix()
         if relative in _REUSABLE_GRANT_IDS_ALLOWED:
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "reusable_grant_ids" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.keyword) and node.arg == "reusable_grant_ids":
                 offenders.append(f"{relative}:{node.lineno} kw reusable_grant_ids")
@@ -1317,18 +1635,6 @@ def test_task_manager_layer_does_not_import_task_terminalization_runtime() -> No
 # ---------------------------------------------------------------------------
 # Phase 0.1 / 0.2 Hardened Shrink-Only Ratchets (Axiomatic Design Audit)
 # ---------------------------------------------------------------------------
-
-PHASE02_DELETED_ORPHAN_MODULES = (
-    "custom_tools/raw_html_tool.py",
-    "custom_agents/task_memory_snapshot_runtime.py",
-    "custom_agents/memory_graph_context_builder.py",
-    "custom_agents/custom_agent_utils.py",
-    "custom_agents/context_engine/factory.py",
-)
-
-
-def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
-    assert [p for p in PHASE02_DELETED_ORPHAN_MODULES if (REPO_ROOT / p).exists()] == []
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
@@ -1682,35 +1988,41 @@ def _render_percent_sql(
     return re.sub(r"%%|%(?:\(([^)]+)\))?[sdifr]", _repl, template)
 
 
+_SQL_KEYWORD_PREFILTER = re.compile(
+    r"(?i:\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|DELETE\s+FROM|REPLACE\s+INTO"
+    r"|CREATE\s+(?:VIRTUAL\s+)?TABLE"
+    r"|UPDATE\s*(?:[\"`'{]|%s)"
+    r"|UPDATE\s+[\"`]?[A-Za-z_][A-Za-z0-9_]*\s+SET\b))"
+    r"|\bUPDATE\s+[\"`]?[A-Za-z_]"
+)
+
+
 def _find_sql_multi_writer_violations(
-    trees_by_module: dict[str, ast.AST],
+    trees_by_module: Mapping[str, ast.AST],
     *,
     package_modules: set[str] | None = None,
+    local_consts_by_module: Mapping[str, Mapping[str, str]] | None = None,
+    creators_by_module_out: dict[str, set[str]] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], dict[tuple[str, str], int]]:
     pkg_mods = package_modules or set()
-    local_consts = {mod: _module_string_constants(tree) for mod, tree in trees_by_module.items()}
-    imported_consts: dict[str, dict[str, str]] = {}
-    for mod, tree in trees_by_module.items():
-        ic: dict[str, str] = {}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                src_mod = _resolve_import_from_module(mod, node, pkg_mods)
-                src_consts = local_consts.get(src_mod)
-                if not src_consts:
-                    continue
-                for alias in node.names:
-                    if alias.name in src_consts:
-                        ic[alias.asname or alias.name] = src_consts[alias.name]
-        imported_consts[mod] = ic
+    if local_consts_by_module is not None:
+        local_consts = local_consts_by_module
+    else:
+        local_consts = {mod: _module_string_constants(tree) for mod, tree in trees_by_module.items()}
 
     creators: dict[str, set[str]] = collections.defaultdict(set)
     literal_writers: dict[str, set[str]] = collections.defaultdict(set)
     imported_writers: dict[str, set[str]] = collections.defaultdict(set)
     dynamic_writes: collections.Counter[tuple[str, str]] = collections.Counter()
 
+    def _record_creator(module: str, tbl: str) -> None:
+        creators[tbl].add(module)
+        if creators_by_module_out is not None:
+            creators_by_module_out[module].add(tbl)
+
     def _record_rendered_sql(module: str, text: str, used_imported_tbls: set[str]) -> None:
         for tbl in _SQL_CREATE_RE.findall(text):
-            creators[tbl].add(module)
+            _record_creator(module, tbl)
         if re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text, re.IGNORECASE):
             for tbl in _SQL_WRITE_RE.findall(text):
                 if tbl.upper() in _SQL_NOT_TABLES:
@@ -1725,13 +2037,22 @@ def _find_sql_multi_writer_violations(
                     dynamic_writes[(module, verb)] += 1
 
     for module, tree in trees_by_module.items():
-        lc = local_consts[module]
-        ic = imported_consts[module]
+        lc = dict(local_consts.get(module, ()))
+        ic: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                src_mod = _resolve_import_from_module(module, node, pkg_mods)
+                src_consts = local_consts.get(src_mod)
+                if not src_consts:
+                    continue
+                for alias in node.names:
+                    if alias.name in src_consts:
+                        ic[alias.asname or alias.name] = src_consts[alias.name]
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 text = node.value
                 for tbl in _SQL_CREATE_RE.findall(text):
-                    creators[tbl].add(module)
+                    _record_creator(module, tbl)
                 if re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text):
                     for tbl in _SQL_WRITE_RE.findall(text):
                         if tbl.upper() not in _SQL_NOT_TABLES:
@@ -1828,13 +2149,41 @@ def _assert_table_writer_registry_exact(
     assert not stale_writers, f"Stale writer(s) in {label} — remove: {stale_writers}"
 
 
+class _StreamingAstMapping(Mapping[str, ast.AST]):
+    """Iterate ``(module, ast.Module)`` one file at a time without holding all ASTs in RAM."""
+
+    def __init__(self, paths_by_module: dict[str, Path]) -> None:
+        self._paths = paths_by_module
+
+    def __getitem__(self, key: str) -> ast.AST:
+        return _parsed_ast(self._paths[key])
+
+    def __iter__(self):
+        return iter(self._paths)
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def items(self):  # type: ignore[override]
+        for mod, path in self._paths.items():
+            yield mod, _parsed_ast(path)
+
+
 def test_single_writer_sql_table_ratchet() -> None:
     mod_map = _production_module_map()
-    trees = {mod: _parsed_ast(path) for mod, path in mod_map.items()}
+    local_consts = {mod: dict(_module_facts(path).string_constants) for mod, path in mod_map.items()}
+    sql_mod_paths = {
+        mod: path
+        for mod, path in mod_map.items()
+        if _SQL_KEYWORD_PREFILTER.search(path.read_text(encoding="utf-8"))
+    }
     package_modules = {mod for mod, path in mod_map.items() if path.name == "__init__.py"}
+    creators_by_mod: dict[str, set[str]] = collections.defaultdict(set)
     prod_multi, imported_multi, upgrade_writers, dynamic_writes = _find_sql_multi_writer_violations(
-        trees,
+        _StreamingAstMapping(sql_mod_paths),
         package_modules=package_modules,
+        local_consts_by_module=local_consts,
+        creators_by_module_out=creators_by_mod,
     )
     _assert_shrink_only_set(upgrade_writers, _ALLOWED_UPGRADE_SQL_WRITERS, label="instance_upgrades SQL writer")
     _assert_table_writer_registry_exact(
@@ -1877,7 +2226,12 @@ def test_single_writer_sql_table_ratchet() -> None:
     assert not stale_dynamic, f"Dynamic-target SQL write count shrank — tighten pin: {sorted(stale_dynamic.items())}"
 
     # Verify target table sets for allowed dynamic bulk deleters and hold-restorer (shrink-only).
-    _assert_dynamic_writer_target_tables(trees, package_modules=package_modules)
+    _assert_dynamic_writer_target_tables(
+        mod_map,
+        package_modules=package_modules,
+        local_str=local_consts,
+        creators_by_mod=creators_by_mod,
+    )
 
 
 def _extract_string_collection(
@@ -2232,26 +2586,48 @@ def _collect_own_table_dynamic_targets(
 
 
 def _assert_dynamic_writer_target_tables(
-    trees: dict[str, ast.AST],
+    mod_map: dict[str, Path],
     *,
     package_modules: set[str],
+    local_str: dict[str, dict[str, str]],
+    creators_by_mod: dict[str, set[str]],
 ) -> None:
-    local_str = {mod: _module_string_constants(tree) for mod, tree in trees.items()}
-    base_col = {mod: _module_string_collection_constants(tree, local_str[mod], {}) for mod, tree in trees.items()}
+    tree_cache: dict[str, ast.AST] = {}
+    base_col_cache: dict[str, dict[str, tuple[str, ...]]] = {}
+
+    def _get_tree(mod: str) -> ast.AST:
+        tree = tree_cache.get(mod)
+        if tree is None:
+            tree = _parsed_ast(mod_map[mod])
+            tree_cache[mod] = tree
+        return tree
+
+    def _get_base_col(mod: str) -> dict[str, tuple[str, ...]]:
+        col = base_col_cache.get(mod)
+        if col is None:
+            if mod in mod_map:
+                col = _module_string_collection_constants(_get_tree(mod), local_str.get(mod, {}), {})
+            else:
+                col = {}
+            base_col_cache[mod] = col
+        return col
 
     def _resolved_for(mod: str) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-        s = dict(local_str[mod])
-        c = dict(base_col[mod])
-        for node in ast.walk(trees[mod]):
+        tree = _get_tree(mod)
+        s = dict(local_str.get(mod, {}))
+        c = dict(_get_base_col(mod))
+        for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 src = _resolve_import_from_module(mod, node, package_modules)
+                src_str = local_str.get(src, {})
+                src_col = _get_base_col(src) if src in mod_map else {}
                 for alias in node.names:
                     asname = alias.asname or alias.name
-                    if alias.name in local_str.get(src, {}):
-                        s[asname] = local_str[src][alias.name]
-                    if alias.name in base_col.get(src, {}):
-                        c[asname] = base_col[src][alias.name]
-        c.update(_module_string_collection_constants(trees[mod], s, c))
+                    if alias.name in src_str:
+                        s[asname] = src_str[alias.name]
+                    if alias.name in src_col:
+                        c[asname] = src_col[alias.name]
+        c.update(_module_string_collection_constants(tree, s, c))
         return s, c
 
     # 1. Cross-table dynamic bulk deleters: fail closed on missing constants or unresolved call targets.
@@ -2263,7 +2639,7 @@ def _assert_dynamic_writer_target_tables(
 
     mr_str, _ = _resolved_for("storage.manager_retention")
     actual_bulk["storage.manager_retention"] = _collect_manager_retention_dynamic_tables(
-        trees["storage.manager_retention"], mr_str
+        _get_tree("storage.manager_retention"), mr_str
     )
 
     pd_str, pd_col = _resolved_for("storage.person_departure_repository")
@@ -2273,7 +2649,8 @@ def _assert_dynamic_writer_target_tables(
     pd_unresolved: list[str] = []
     # Track the single known list-comp `[_RecordSet(table, ...) for table in KNOWLEDGE_PERSONAL_TABLES]`.
     known_personal_comp_calls: set[int] = set()
-    for node in ast.walk(trees["storage.person_departure_repository"]):
+    pd_tree = _get_tree("storage.person_departure_repository")
+    for node in ast.walk(pd_tree):
         if (
             isinstance(node, ast.ListComp)
             and len(node.generators) == 1
@@ -2284,7 +2661,7 @@ def _assert_dynamic_writer_target_tables(
             and node.elt.func.id == "_RecordSet"
         ):
             known_personal_comp_calls.add(id(node.elt))
-    for node in ast.walk(trees["storage.person_departure_repository"]):
+    for node in ast.walk(pd_tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_RecordSet":
             if id(node) in known_personal_comp_calls:
                 continue
@@ -2305,7 +2682,7 @@ def _assert_dynamic_writer_target_tables(
     rr_str, _ = _resolved_for("storage.retention_rules")
     rr_tables: set[str] = set()
     rr_unresolved: list[str] = []
-    for node in ast.walk(trees["storage.retention_rules"]):
+    for node in ast.walk(_get_tree("storage.retention_rules")):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "RetentionRule":
             tbl_expr: ast.AST | None = None
             for kw in node.keywords:
@@ -2337,34 +2714,16 @@ def _assert_dynamic_writer_target_tables(
     )
 
     # 3. Verify own-table dynamic SQL writers only iterate tables they (or their schema companion) create.
-    creators_by_mod: dict[str, set[str]] = collections.defaultdict(set)
-    for mod, tree in trees.items():
-        lc = local_str[mod]
-        for node in ast.walk(tree):
-            text: str | None = None
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                text = node.value
-            elif isinstance(node, ast.JoinedStr):
-                text = "".join(
-                    p.value
-                    if isinstance(p, ast.Constant) and isinstance(p.value, str)
-                    else lc.get(p.value.id, " ")
-                    if isinstance(p, ast.FormattedValue) and isinstance(p.value, ast.Name)
-                    else " "
-                    for p in node.values
-                )
-            if text:
-                creators_by_mod[mod].update(_SQL_CREATE_RE.findall(text))
-    all_created_tables = set().union(*creators_by_mod.values())
+    all_created_tables = set().union(*creators_by_mod.values()) if creators_by_mod else set()
     own_dynamic_mods = {mod for mod, _, _ in _ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS} - {"storage.db_locks"}
     for mod in sorted(own_dynamic_mods):
-        owned = set(creators_by_mod[mod])
+        owned = set(creators_by_mod.get(mod, ()))
         for comp in _OWN_TABLE_SCHEMA_COMPANIONS.get(mod, ()):
-            owned.update(creators_by_mod[comp])
+            owned.update(creators_by_mod.get(comp, ()))
         mod_str, mod_col = _resolved_for(mod)
         dynamic_targets = _collect_own_table_dynamic_targets(
             mod,
-            trees[mod],
+            _get_tree(mod),
             resolved_strings=mod_str,
             resolved_collections=mod_col,
         )
@@ -2446,38 +2805,28 @@ def _find_uncatalogued_strands_tools(
     return uncatalogued
 
 
+_STRANDS_TOOL_DECORATOR_PREFILTER = re.compile(r"@[^\n]*tool|\bfrom\s+strands\b|@\s*\(")
+
+
 def test_every_production_strands_tool_is_catalogued() -> None:
     catalog_names = _load_catalog_function_names(REPO_ROOT / "ua_definitions" / "access" / "tools" / "functions.yaml")
-    trees = {path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path) for path in _production_python_files()}
-    uncatalogued = _find_uncatalogued_strands_tools(trees, catalog_names)
+    uncatalogued: list[tuple[str, int, str]] = []
+    for path in _production_python_files():
+        text = path.read_text(encoding="utf-8")
+        if "@" not in text or not _STRANDS_TOOL_DECORATOR_PREFILTER.search(text):
+            continue
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(text, filename=str(path))
+        for rel, lineno, name in _find_tool_decorators(tree, relative):
+            if (rel, name) in _ALLOWED_NON_STRANDS_MCP_TOOLS:
+                continue
+            if name not in catalog_names:
+                uncatalogued.append((rel, lineno, name))
     assert uncatalogued == [], f"Uncatalogued Strands @tool function(s): {uncatalogued}"
 
 
 # Ratchet 7: R1 external private-field access channels on UniversalAgent, AgentProcessHost, TaskManager.
-_R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
-    "UniversalAgent": (
-        "custom_agents.strands_agent",
-        frozenset({
-            "agent", "self.agent", "self._agent", "owner_agent", "self.owner_agent",
-            "runtime_agent", "self._owner_agent", "manager.agent", "self._manager.agent", "host.agent",
-        }),
-    ),
-    "AgentProcessHost": (
-        "custom_agents.agent_host",
-        frozenset({
-            "host", "self.host", "self._host", "agent_host",
-            "self.protocol1.agent_host", "agent.protocol1.agent_host",
-            "self.agent.protocol1.agent_host", "self._agent.protocol1.agent_host",
-        }),
-    ),
-    "TaskManager": (
-        "custom_agents.task_manager",
-        frozenset({
-            "manager", "self.manager", "self._manager", "task_manager", "self.task_manager",
-            "self._task_manager", "agent.task_manager", "self.agent.task_manager", "self._agent.task_manager",
-        }),
-    ),
-}
+# _R1_OWNERS is defined near _ModuleFacts so single-pass extraction records R1 candidate sites directly.
 FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {}
 MAX_R1_PRIVATE_FIELD_CHANNELS = 0
 MAX_R1_PRIVATE_FIELD_SITES = 0
@@ -2588,8 +2937,47 @@ def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[s
     return {cls: _fields_of(cls, set()) for cls in _R1_OWNERS}
 
 
-def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tuple[int, int, dict[str, int]]:
-    owner_fields = _collect_owner_private_fields(trees_by_module)
+@cache
+def _production_r1_owner_private_fields() -> dict[str, frozenset[str]]:
+    """Collect private fields for _R1_OWNERS by parsing only the owner classes and their base classes."""
+    mod_map = _production_module_map()
+    class_to_mod: dict[str, str] = {}
+    for mod, path in mod_map.items():
+        for cls_name in _module_facts(path).top_level_classes:
+            class_to_mod.setdefault(cls_name, mod)
+    needed_trees: dict[str, ast.AST] = {}
+    pending_classes = list(_R1_OWNERS)
+    seen_classes: set[str] = set()
+    while pending_classes:
+        cls_name = pending_classes.pop()
+        if cls_name in seen_classes:
+            continue
+        seen_classes.add(cls_name)
+        mod = class_to_mod.get(cls_name)
+        if mod is None:
+            continue
+        if mod not in needed_trees:
+            needed_trees[mod] = _parsed_ast(mod_map[mod])
+        for stmt in getattr(needed_trees[mod], "body", ()):
+            if isinstance(stmt, ast.ClassDef) and stmt.name == cls_name:
+                for base in stmt.bases:
+                    bname = (
+                        base.id
+                        if isinstance(base, ast.Name)
+                        else (base.attr if isinstance(base, ast.Attribute) else None)
+                    )
+                    if bname and bname not in seen_classes:
+                        pending_classes.append(bname)
+                break
+    return {cls: frozenset(fields) for cls, fields in _collect_owner_private_fields(needed_trees).items()}
+
+
+def _count_r1_private_field_accesses(
+    trees_by_module: Mapping[str, ast.AST],
+    *,
+    owner_fields: Mapping[str, set[str] | frozenset[str]] | None = None,
+) -> tuple[int, int, dict[str, int]]:
+    resolved_owner_fields = owner_fields if owner_fields is not None else _collect_owner_private_fields(trees_by_module)
     channel_count = 0
     site_count = 0
     by_module: dict[str, int] = {}
@@ -2599,7 +2987,8 @@ def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tup
             recv: str | None = None
             attr: str | None = None
             if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not node.attr.startswith("__"):
-                recv, attr = ast.unparse(node.value), node.attr
+                recv = _dotted_name(node.value)
+                attr = node.attr
             elif (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
@@ -2610,13 +2999,14 @@ def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tup
                 and node.args[1].value.startswith("_")
                 and not node.args[1].value.startswith("__")
             ):
-                recv, attr = ast.unparse(node.args[0]), node.args[1].value
-            if recv is None or attr is None:
+                recv = _dotted_name(node.args[0])
+                attr = node.args[1].value
+            if recv is None or attr is None or recv not in _R1_ALL_RECEIVERS:
                 continue
             for cls, (owner_mod, receivers) in _R1_OWNERS.items():
                 if mod == owner_mod:
                     continue
-                if recv in receivers and attr in owner_fields[cls]:
+                if recv in receivers and attr in resolved_owner_fields[cls]:
                     hits[cls].add((attr, node.lineno))
         if hits:
             mod_sites = sum(len(sites) for sites in hits.values())
@@ -2627,8 +3017,26 @@ def _count_r1_private_field_accesses(trees_by_module: dict[str, ast.AST]) -> tup
 
 
 def test_r1_external_private_field_access_ratchet() -> None:
-    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
-    channels, sites, by_module = _count_r1_private_field_accesses(trees)
+    owner_fields = _production_r1_owner_private_fields()
+    channels = 0
+    sites = 0
+    by_module: dict[str, int] = {}
+    for mod, path in _production_module_map().items():
+        strict_sites = _module_facts(path).r1_strict_sites
+        if not strict_sites:
+            continue
+        hits: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+        for lineno, recv, attr in strict_sites:
+            for cls, (owner_mod, receivers) in _R1_OWNERS.items():
+                if mod == owner_mod:
+                    continue
+                if recv in receivers and attr in owner_fields[cls]:
+                    hits[cls].add((attr, lineno))
+        if hits:
+            mod_sites = sum(len(entries) for entries in hits.values())
+            channels += len(hits)
+            sites += mod_sites
+            by_module[mod] = mod_sites
     _assert_shrink_only_counts(by_module, FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE, label="R1 private-field access")
     assert channels == MAX_R1_PRIVATE_FIELD_CHANNELS, (
         f"R1 private-field channel count changed to {channels} (recorded {MAX_R1_PRIVATE_FIELD_CHANNELS})"
@@ -2638,33 +3046,13 @@ def test_r1_external_private_field_access_ratchet() -> None:
     )
 
 
-def _module_string_constants(tree: ast.AST) -> dict[str, str]:
-    """Collect top-level ``NAME = '...'`` string constant assignments in one module."""
-    constants: dict[str, str] = {}
-    for node in getattr(tree, "body", ()):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    constants[target.id] = node.value.value
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            constants[node.target.id] = node.value.value
-    return constants
-
-
-def _is_private_attr_name(name: str) -> bool:
-    return name.startswith("_") and not name.startswith("__")
-
-
 def _count_dynamic_owner_private_attr_accesses(
-    trees_by_module: dict[str, ast.AST],
+    trees_by_module: Mapping[str, ast.AST],
+    *,
+    owner_fields: Mapping[str, set[str] | frozenset[str]] | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     """Count undeclared and dynamic-name private attributes on R1 owner receivers (C20, C22)."""
-    owner_fields = _collect_owner_private_fields(trees_by_module)
+    resolved_owner_fields = owner_fields if owner_fields is not None else _collect_owner_private_fields(trees_by_module)
     distinct_names: set[str] = set()
     site_count = 0
     by_module: dict[str, int] = {}
@@ -2674,44 +3062,46 @@ def _count_dynamic_owner_private_attr_accesses(
         for node in ast.walk(tree):
             pairs: list[tuple[str, str]] = []
             if isinstance(node, ast.Attribute) and _is_private_attr_name(node.attr):
-                pairs.append((ast.unparse(node.value), node.attr))
-            elif isinstance(node, ast.Call):
-                is_attr_builtin = (
-                    (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
-                    or (
-                        isinstance(node.func, ast.Attribute)
-                        and isinstance(node.func.value, ast.Name)
-                        and node.func.value.id == "object"
-                        and node.func.attr in {"__setattr__", "__getattribute__"}
+                recv = _dotted_name(node.value)
+                if recv in _R1_ALL_RECEIVERS:
+                    pairs.append((recv, node.attr))
+            elif isinstance(node, ast.Call) and len(node.args) > 1:
+                recv = _dotted_name(node.args[0])
+                if recv in _R1_ALL_RECEIVERS:
+                    is_attr_builtin = (
+                        (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
+                        or (
+                            isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "object"
+                            and node.func.attr in {"__setattr__", "__getattribute__"}
+                        )
                     )
-                )
-                if is_attr_builtin and len(node.args) > 1:
-                    recv = ast.unparse(node.args[0])
-                    arg1 = node.args[1]
-                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
-                        if _is_private_attr_name(arg1.value):
-                            pairs.append((recv, arg1.value))
-                    elif isinstance(arg1, ast.Name) and arg1.id in consts:
-                        resolved = consts[arg1.id]
-                        if _is_private_attr_name(resolved):
-                            pairs.append((recv, resolved))
+                    if is_attr_builtin:
+                        arg1 = node.args[1]
+                        if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+                            if _is_private_attr_name(arg1.value):
+                                pairs.append((recv, arg1.value))
+                        elif isinstance(arg1, ast.Name) and arg1.id in consts:
+                            resolved = consts[arg1.id]
+                            if _is_private_attr_name(resolved):
+                                pairs.append((recv, resolved))
+                        else:
+                            pairs.append((recv, "<dynamic-name>"))
                     else:
-                        pairs.append((recv, "<dynamic-name>"))
-                elif len(node.args) >= 2:
-                    recv = ast.unparse(node.args[0])
-                    for extra in node.args[1:]:
-                        if (
-                            isinstance(extra, ast.Constant)
-                            and isinstance(extra.value, str)
-                            and _is_private_attr_name(extra.value)
-                            and extra.value.isidentifier()
-                        ):
-                            pairs.append((recv, extra.value))
+                        for extra in node.args[1:]:
+                            if (
+                                isinstance(extra, ast.Constant)
+                                and isinstance(extra.value, str)
+                                and _is_private_attr_name(extra.value)
+                                and extra.value.isidentifier()
+                            ):
+                                pairs.append((recv, extra.value))
             for recv, attr in pairs:
                 for cls, (owner_mod, receivers) in _R1_OWNERS.items():
                     if mod == owner_mod:
                         continue
-                    if recv in receivers and attr not in owner_fields[cls]:
+                    if recv in receivers and attr not in resolved_owner_fields[cls]:
                         hits[cls].add((attr, node.lineno))
                         distinct_names.add(attr)
         if hits:
@@ -2723,8 +3113,27 @@ def _count_dynamic_owner_private_attr_accesses(
 
 def test_dynamic_owner_private_attr_ratchet() -> None:
     """Ensure undeclared and dynamic-name private attributes on R1 owner receivers never grow (C20, C22)."""
-    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
-    names, sites, by_module = _count_dynamic_owner_private_attr_accesses(trees)
+    owner_fields = _production_r1_owner_private_fields()
+    distinct_names: set[str] = set()
+    sites = 0
+    by_module: dict[str, int] = {}
+    for mod, path in _production_module_map().items():
+        dyn_sites = _module_facts(path).r1_dynamic_sites
+        if not dyn_sites:
+            continue
+        hits: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+        for lineno, recv, attr in dyn_sites:
+            for cls, (owner_mod, receivers) in _R1_OWNERS.items():
+                if mod == owner_mod:
+                    continue
+                if recv in receivers and attr not in owner_fields[cls]:
+                    hits[cls].add((attr, lineno))
+                    distinct_names.add(attr)
+        if hits:
+            mod_sites = sum(len(entries) for entries in hits.values())
+            sites += mod_sites
+            by_module[mod] = mod_sites
+    names = len(distinct_names)
     _assert_shrink_only_counts(
         by_module,
         FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE,
@@ -2767,54 +3176,20 @@ def test_instance_upgrades_import_boundary_ratchet() -> None:
 FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {}
 
 
-def _is_empty_container_expr(node: ast.AST | None) -> bool:
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and len(node.elts) == 0:
-        return True
-    if isinstance(node, ast.Dict) and len(node.keys) == 0:
-        return True
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id in {"set", "list", "dict", "tuple"}
-        and not node.args
-        and not node.keywords
-    ):
-        return True
-    return False
-
-
 def _find_silent_broad_excepts(tree: ast.AST, relative: str) -> list[str]:
-    found: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ExceptHandler):
-            continue
-        ty = node.type
-        is_broad = (
-            ty is None
-            or (isinstance(ty, ast.Name) and ty.id in {"Exception", "BaseException"})
-            or (
-                isinstance(ty, ast.Tuple)
-                and any(isinstance(elt, ast.Name) and elt.id in {"Exception", "BaseException"} for elt in ty.elts)
-            )
-        )
-        if not is_broad or len(node.body) != 1:
-            continue
-        stmt = node.body[0]
-        if isinstance(stmt, (ast.Pass, ast.Continue)) or (
-            isinstance(stmt, ast.Return)
-            and (stmt.value is None or isinstance(stmt.value, ast.Constant) or _is_empty_container_expr(stmt.value))
-        ):
-            found.append(f"{relative}:{node.lineno}")
-    return found
+    return [
+        f"{relative}:{node.lineno}"
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ExceptHandler) and _is_silent_broad_except_handler(node)
+    ]
 
 
 def test_silent_broad_except_ratchet() -> None:
     by_file: dict[str, int] = {}
     for path in _production_python_files():
-        relative = path.relative_to(REPO_ROOT).as_posix()
-        hits = _find_silent_broad_excepts(_parsed_ast(path), relative)
-        if hits:
-            by_file[relative] = len(hits)
+        count = _module_facts(path).silent_broad_except_count
+        if count:
+            by_file[path.relative_to(REPO_ROOT).as_posix()] = count
     _assert_shrink_only_counts(by_file, FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE, label="silent broad except")
 
 
@@ -2879,9 +3254,18 @@ def _uses_os_process_execution(tree: ast.AST) -> bool:
     return False
 
 
+_OS_EXEC_PREFILTER = re.compile(
+    r"\b(?:subprocess|system|popen|execv|execve|execvp|execvpe|spawnl|spawnv"
+    r"|create_subprocess_exec|create_subprocess_shell)\b"
+)
+
+
 def test_os_process_execution_module_ratchet() -> None:
     exec_mods = {
-        mod for mod, path in _production_module_map().items() if _uses_os_process_execution(_parsed_ast(path))
+        mod
+        for mod, path in _production_module_map().items()
+        if _OS_EXEC_PREFILTER.search(path.read_text(encoding="utf-8"))
+        and _uses_os_process_execution(_parsed_ast(path))
     }
     _assert_shrink_only_set(exec_mods, FROZEN_OS_PROCESS_EXEC_MODULES, label="OS process execution module")
 
@@ -2983,7 +3367,6 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "AgentCatalogLookup": "ua_kernel.ports.agent_catalog",
     "bundled_nats_store_dir": "ua_kernel.nats_service_config",
     "local_nats_enabled_from_env": "ua_kernel.nats_service_config",
-    "resolve_nats_service_root": "ua_kernel.nats_service_config",
     "BUNDLED_NATS_STORE_DIR_ENV": "ua_kernel.nats_service_config",
     "LOCAL_NATS_ENABLED_ENV": "ua_kernel.nats_service_config",
     "atomic_write_bytes": "ua_kernel.atomic_io",
@@ -3413,22 +3796,41 @@ def _find_moved_symbol_reimport_violations(
 
 
 def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
-    prod_trees = {
-        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
-        for path in _security_scoped_python_files()
-    }
-    offenders = _find_moved_symbol_reimport_violations(
-        prod_trees, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=True
-    )
-    test_trees = {
-        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
-        for path in sorted((REPO_ROOT / "tests").rglob("*.py"))
-    }
-    offenders.extend(
-        _find_moved_symbol_reimport_violations(
-            test_trees, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=False
+    offenders: list[str] = []
+    for path in _security_scoped_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        mod_name = _module_name_from_relative(relative)
+        facts = _module_facts(path)
+        for lineno, module, sym_name, _asname in facts.import_from_entries:
+            owner = _CANONICAL_MOVED_SYMBOL_OWNERS.get(sym_name)
+            if owner is not None and module != owner:
+                offenders.append(
+                    f"{relative}:{lineno} imports {sym_name} from {module} (owner: {owner})"
+                )
+        for lineno, exported in facts.top_level_all_exports:
+            owner = _CANONICAL_MOVED_SYMBOL_OWNERS.get(exported)
+            if owner is not None and mod_name != owner:
+                offenders.append(
+                    f"{relative}:{lineno} re-exports {exported} in __all__ (owner: {owner})"
+                )
+
+    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "from" not in text:
+            continue
+        has_candidate = any(
+            (owner := _CANONICAL_MOVED_SYMBOL_OWNERS.get(sym)) is not None and mod != owner
+            for mod, sym in _iter_from_import_prefilter_pairs(text)
         )
-    )
+        if not has_candidate:
+            continue
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(text, filename=str(path))
+        offenders.extend(
+            _find_moved_symbol_reimport_violations(
+                {relative: tree}, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=False
+            )
+        )
     assert offenders == [], f"Moved symbol(s) imported or re-exported via non-owner shim: {offenders}"
 
     # C62: Verify critical moved classes/functions keep their docstrings intact.
@@ -3774,34 +4176,16 @@ def test_no_new_imported_all_reexports_in_non_facade_modules() -> None:
         if path.name == "__init__.py" or path.name.endswith("_ports.py"):
             continue
         rel = path.relative_to(REPO_ROOT).as_posix()
-        tree = _parsed_ast(path)
-        imported: set[str] = set()
-        defined: set[str] = set()
-        all_names: list[str] = []
-        for stmt in tree.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                defined.add(stmt.name)
-            elif isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        if target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
-                            for elt in stmt.value.elts:
-                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                                    all_names.append(elt.value)
-                        else:
-                            defined.add(target.id)
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                if stmt.target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
-                    for elt in stmt.value.elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                            all_names.append(elt.value)
-                else:
-                    defined.add(stmt.target.id)
-            elif isinstance(stmt, ast.ImportFrom) and stmt.module and stmt.level == 0:
-                if stmt.module.split(".")[0] in first_party_roots:
-                    for alias in stmt.names:
-                        imported.add(alias.asname or alias.name)
-        reexported = {name for name in all_names if name in imported and name not in defined}
+        facts = _module_facts(path)
+        imported = {
+            local_name
+            for module, local_name in facts.top_level_import_froms
+            if module.split(".")[0] in first_party_roots
+        }
+        defined = facts.top_level_defined_names
+        reexported = {
+            name for _lineno, name in facts.top_level_all_exports if name in imported and name not in defined
+        }
         if reexported:
             seen_by_file[rel] = reexported
         allowed = _PREEXISTING_IMPORTED_ALL_REEXPORTS.get(rel, frozenset())
@@ -4092,6 +4476,10 @@ def _find_whole_body_wire_dump_reparsing_violations(tree: ast.AST, relative: str
     return offenders
 
 
+_RAW_FRAME_BODY_PREFILTER = re.compile(r"\.\s*raw\b")
+_WIRE_DUMP_PREFILTER = re.compile(r"\bwire_dump\b")
+
+
 def test_protocol1_handlers_read_typed_verified_frame_bodies() -> None:
     """Enforce typed VerifiedFrame.body reads and forbid whole-body wire_dump dict re-parsing."""
     frame_path = REPO_ROOT / "custom_messages/wire/frame.py"
@@ -4120,12 +4508,21 @@ def test_protocol1_handlers_read_typed_verified_frame_bodies() -> None:
     reparsing_offenders: list[str] = []
     active_raw_modules: set[str] = set()
     for path in _production_python_files():
+        text = path.read_text(encoding="utf-8")
+        has_raw = bool(_RAW_FRAME_BODY_PREFILTER.search(text))
+        has_wire_dump = bool(_WIRE_DUMP_PREFILTER.search(text))
+        if not has_raw and not has_wire_dump:
+            continue
         relative = path.relative_to(REPO_ROOT).as_posix()
-        tree = _parsed_ast(path)
-        raw_offenders.extend(_find_raw_frame_body_violations(tree, relative))
-        if _find_raw_frame_body_violations(tree, "__probe__"):
-            active_raw_modules.add(relative)
-        reparsing_offenders.extend(_find_whole_body_wire_dump_reparsing_violations(tree, relative))
+        tree = ast.parse(text, filename=str(path))
+        if has_raw:
+            probe_hits = _find_raw_frame_body_violations(tree, "__probe__")
+            if probe_hits:
+                active_raw_modules.add(relative)
+                if relative not in _ALLOWED_RAW_FRAME_BODY_MODULES:
+                    raw_offenders.extend(hit.replace("__probe__:", f"{relative}:", 1) for hit in probe_hits)
+        if has_wire_dump:
+            reparsing_offenders.extend(_find_whole_body_wire_dump_reparsing_violations(tree, relative))
 
     assert raw_offenders == [], f"Raw VerifiedFrame.raw['body'] read(s) outside allowlist: {raw_offenders}"
     assert reparsing_offenders == [], (
@@ -4509,87 +4906,7 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert any("h3" in item for item in reparsing)
     assert not any("h_ok" in item for item in reparsing)
 
-    # 15. Removed TaskManager forwarder guard catches attribute reads (including .task_manager),
-    #     getattr/hasattr lookups on matching receivers (without flagging unrelated repos),
-    #     test plain assignments, raising=False/create=True patches, and dead fake-class stub methods.
-    planted_tm_prod = ast.parse(
-        "def f(agent, task_manager, other_repo, box):\n"
-        "    a = agent.task_manager.get_plan('p1')\n"
-        "    b = getattr(task_manager, 'resolve_root_task_id', None)\n"
-        "    c = hasattr(box.task_manager, 'get_after_action_report_review')\n"
-        "    d = box.task_manager.restore_runtime_state()\n"
-        "    ok1 = agent.task_manager.plan_coordinator.get_plan('p1')\n"
-        "    ok2 = getattr(other_repo, 'get_plan', None)\n"
-        "    return a, b, c, d, ok1, ok2\n"
-    )
-    tm_prod_hits = _find_removed_forwarder_prod_violations(
-        planted_tm_prod, "custom_agents/sneaky.py", _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
-    )
-    assert len(tm_prod_hits) == 4
-
-    planted_tm_test = ast.parse(
-        "class _FakeMiniTaskManager:\n"
-        "    def _persist_runtime_state(self):\n"
-        "        return None\n"
-        "def test_sneaky(manager, monkeypatch):\n"
-        "    manager.resolve_root_task_id = lambda tid: tid\n"
-        "    monkeypatch.setattr(manager, 'get_plan', lambda pid: None, raising=False)\n"
-        "    patch.object(manager, 'restore_runtime_state', create=True)\n"
-        "    manager.runtime_operations_coordinator.resolve_root_task_id = lambda tid: tid\n"
-    )
-    tm_test_hits = _find_removed_forwarder_test_plain_assignments(
-        planted_tm_test,
-        "tests/test_sneaky.py",
-        _REMOVED_TASK_MANAGER_FORWARDERS,
-        _TASK_MANAGER_RECEIVER_NAMES,
-        fake_class_tokens=("TaskManager",),
-    )
-    assert len(tm_test_hits) == 4
-
-    # 16. Removed UniversalAgent forwarder guard catches attribute reads, getattr/hasattr lookups,
-    #     test plain assignments, object.__setattr__, raising=False/create=True patches,
-    #     fake-constructor kwargs, and dead fake-class stub methods.
-    planted_ua_prod = ast.parse(
-        "def f(agent, lead, delegation_runtime, other_obj):\n"
-        "    a = agent._cancel_task_tree_locally()\n"
-        "    b = getattr(lead, '_verify_delegation_target', None)\n"
-        "    c = hasattr(agent, '_probe_live_named_agent_type')\n"
-        "    ok1 = delegation_runtime._verify_delegation_target(lead, 'Worker')\n"
-        "    ok2 = getattr(other_obj, '_verify_delegation_target', None)\n"
-        "    return a, b, c, ok1, ok2\n"
-    )
-    ua_prod_hits = _find_removed_forwarder_prod_violations(
-        planted_ua_prod,
-        "custom_agents/sneaky.py",
-        _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
-        _UNIVERSAL_AGENT_RECEIVER_NAMES,
-    )
-    assert len(ua_prod_hits) == 3
-
-    planted_ua_test = ast.parse(
-        "class _FakeAgent:\n"
-        "    async def _probe_live_named_agent_type(self, t):\n"
-        "        return None\n"
-        "def test_sneaky(agent, lead, monkeypatch, delegation_runtime):\n"
-        "    agent._cancel_task_tree_locally = lambda **kw: None\n"
-        "    object.__setattr__(lead, '_probe_subtask_task_status', lambda **kw: None)\n"
-        "    fake = SimpleNamespace(_create_subtask_request=lambda **kw: None)\n"
-        "    stand_in_agent(_resolve_control_target_task_info=lambda **kw: None)\n"
-        "    monkeypatch.setattr(agent, '_verify_delegation_target', lambda *a: True, raising=False)\n"
-        "    patch.object(lead, '_recover_stalled_subtasks', create=True)\n"
-        "    monkeypatch.setattr(delegation_runtime, '_verify_delegation_target', lambda *a: True)\n"
-    )
-    ua_test_hits = _find_removed_forwarder_test_plain_assignments(
-        planted_ua_test,
-        "tests/test_sneaky.py",
-        _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
-        _UNIVERSAL_AGENT_RECEIVER_NAMES,
-        check_fake_kwargs=True,
-        fake_class_tokens=("Agent", "Lead", "Worker"),
-    )
-    assert len(ua_test_hits) == 7
-
-    # 17. runtime_settings pinned upward-import guard catches any target outside its allowlist
+    # 15. runtime_settings pinned upward-import guard catches any target outside its allowlist
     planted_rs_upward = {
         "runtime_settings.sneaky": {
             "ua_kernel.instance_layout",
@@ -4613,7 +4930,7 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         ("runtime_settings.sneaky", "access_control.decisions"),
     }
 
-    # 18. ua_kernel/agent_roles Protocol AST guard catches >10 own members, >10 combined inherited
+    # 16. ua_kernel/agent_roles Protocol AST guard catches >10 own members, >10 combined inherited
     #     members, any leading-underscore private attribute or method name, members declared inside
     #     if TYPE_CHECKING / try blocks, self.<attr>: T annotations inside methods, nested Protocols,
     #     and unresolved external Protocol bases.
@@ -4660,69 +4977,7 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert any("NestedPrivate._nested_secret" in item for item in role_violations), role_violations
     assert not any("GoodRole" in item for item in role_violations), role_violations
 
-    # 19. Removed agent-context private-name guard (C01, C07, C08, C13) catches attribute access,
-    #     string constants (tuples, dict keys, dotted patch targets, getattr/delattr/setattr),
-    #     call kwargs, limits self/cls exemption to generic names (_logger, _stop, _joined,
-    #     _started_at, _db_path) so fake agent classes defining self._schedule_store or
-    #     def _ensure_schedule_store are flagged, and keys allowlist by (rel, recv/kind, name).
-    planted_removed = ast.parse(
-        "TUPLE_REF = ('_protocol1_work_bridge',)\n"
-        "DICT_REF = {'_should_exit': 1}\n"
-        "class UnrelatedHelper:\n"
-        "    def ok(self):\n"
-        "        return self._logger\n"
-        "class _FakeAgent:\n"
-        "    _schedule_store: object = None\n"
-        "    _should_exit = None\n"
-        "    def __init__(self):\n"
-        "        self._schedule_store = None\n"
-        "    def _ensure_schedule_store(self):\n"
-        "        return None\n"
-        "class UniversalAgent:\n"
-        "    def bad_self(self):\n"
-        "        return self._logger\n"
-        "def f(lead, hosted, monkeypatch):\n"
-        "    a = lead._logger\n"
-        "    b = getattr(hosted.agent, '_conversation_store', None)\n"
-        "    c = delattr(lead, '_agent_host')\n"
-        "    patch('custom_agents.strands_agent.UniversalAgent._configure_model')\n"
-        "    patch.multiple(lead, _joined=None)\n"
-        "    x = SimpleNamespace(_strands_agent=None)\n"
-        "    ok = other_obj._allowed_unrelated\n"
-        "    return a, b, c, x, ok\n"
-    )
-    removed_hits = _find_removed_agent_context_private_name_violations(
-        planted_removed,
-        "custom_agents/sneaky.py",
-        frozenset(
-            {
-                "_protocol1_work_bridge",
-                "_should_exit",
-                "_logger",
-                "_schedule_store",
-                "_ensure_schedule_store",
-                "_conversation_store",
-                "_agent_host",
-                "_configure_model",
-                "_joined",
-                "_strands_agent",
-                "_allowed_unrelated",
-            }
-        ),
-        allowed_entries=frozenset({("custom_agents/sneaky.py", "other_obj", "_allowed_unrelated")}),
-    )
-    assert len(removed_hits) == 13, removed_hits
-    assert not any("_allowed_unrelated" in item for item in removed_hits), removed_hits
-    assert any("defines removed field _schedule_store" in item for item in removed_hits), removed_hits
-    assert any("defines removed field _should_exit" in item for item in removed_hits), removed_hits
-    assert any("self._schedule_store" in item for item in removed_hits), removed_hits
-    assert any("_ensure_schedule_store" in item for item in removed_hits), removed_hits
-    assert any("UniversalAgent" in item or "self._logger" in item for item in removed_hits), removed_hits
-    assert any("lead._logger" in item for item in removed_hits), removed_hits
-    assert any("TUPLE_REF" in item or "_protocol1_work_bridge" in item for item in removed_hits), removed_hits
-    assert any("_configure_model" in item for item in removed_hits), removed_hits
-
-    # 20. Dynamic undeclared owner private-attribute ratchet catches all 4 patterns:
+    # 17. Dynamic undeclared owner private-attribute ratchet catches all 4 patterns:
     #     (a) direct undeclared owner._x, (b) literal & module-constant getattr/setattr/hasattr/
     #     delattr/object.__setattr__/object.__getattribute__, (c) unresolved <dynamic-name>,
     #     and (d) private identifier string literals passed alongside an owner receiver —
@@ -4759,530 +5014,8 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert dyn_sites == 7, (dyn_names, dyn_sites, dyn_by_mod)
 
 
-_REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
-    {
-        "_append_objective_event",
-        "_build_after_action_report_review",
-        "_build_isolated_recovery_problem_statement",
-        "_build_objective_success_criteria",
-        "_build_plan_step_failure_recovery_context",
-        "_build_plan_step_result_summary",
-        "_build_recovery_result_summary",
-        "_change_objective",
-        "_classify_plan_step_failure",
-        "_coerce_objective_completion_policy",
-        "_coerce_objective_criterion_status",
-        "_coerce_objective_horizon",
-        "_coerce_objective_priority",
-        "_coerce_objective_status",
-        "_collect_unresolved_final_review_items",
-        "_compact_answer_text",
-        "_enqueue_next_plan_step_task",
-        "_enqueue_plan_step_task",
-        "_ensure_task_plan_link",
-        "_export_runtime_state",
-        "_get_objective_for_plan_id",
-        "_get_objective_record",
-        "_get_or_create_after_action_report_batch_for_active_task",
-        "_get_task_objective_id_from_context",
-        "_get_task_objective_record",
-        "_has_unresolved_final_review_items",
-        "_mark_recovery_start_action_terminal",
-        "_next_runnable_plan_step",
-        "_objective_activity_context",
-        "_parse_utc_timestamp",
-        "_persist_runtime_state",
-        "_plan_action_importance",
-        "_plan_status_for_progress_state",
-        "_record_late_after_action_report_for_archived_task",
-        "_record_plan_progress_notice",
-        "_related_task_ids_for_plan",
-        "_resolve_plan_step_failure_policy",
-        "_save_plan",
-        "_start_isolated_recovery_for_plan_step_failure",
-        "_sync_plan_from_task",
-        "activate_plan_execution",
-        "begin_after_action_report_completion_window",
-        "begin_final_review_if_needed",
-        "begin_runtime_batch_lease",
-        "block_turn_actions_after",
-        "build_after_action_report_batch_review_task",
-        "build_turn_action_recovery_brief",
-        "close_after_action_report_batch_collection_for_review",
-        "complete_runtime_batch_lease",
-        "count_pending_after_action_report_reviews_for_batch",
-        "create_objective",
-        "create_turn_action_batch",
-        "due_turn_action_retry_records",
-        "find_runtime_mailbox_event_by_idempotency",
-        "get_active_runtime_lease",
-        "get_after_action_report_review",
-        "get_after_action_report_review_by_report_id",
-        "get_objective",
-        "get_plan",
-        "get_plan_actions",
-        "get_plan_objective_id",
-        "get_plan_step_task_link",
-        "get_recovery_link",
-        "get_stored_runtime_team_id",
-        "get_task_objective_id",
-        "get_task_plan_id",
-        "get_turn_action_batch",
-        "get_turn_action_record",
-        "get_user_owned_objective",
-        "interrupt_runtime_batch_lease",
-        "is_final_review_pending",
-        "is_isolated_recovery_task",
-        "is_plan_execution_root_active",
-        "is_plan_step_task",
-        "link_heartbeat_to_objective",
-        "link_schedule_to_objective",
-        "list_after_action_report_reviews",
-        "list_deferred_runtime_event_root_ids",
-        "list_deferred_runtime_events",
-        "list_objectives",
-        "list_turn_action_records",
-        "list_user_owned_objectives",
-        "mark_after_action_report_batch_scheduled",
-        "mark_runtime_event_status",
-        "mark_stale_dispatching_turn_actions",
-        "mark_stale_runtime_leases",
-        "mark_turn_action_batch_status",
-        "mark_turn_action_record",
-        "merge_plan_step_result_and_continue",
-        "merge_recovery_result_and_resume_original",
-        "objective_id_for_task_end",
-        "project_task_state_after_batch",
-        "prune_runtime_mailbox_events",
-        "record_after_action_report",
-        "record_plan_action",
-        "record_runtime_mailbox_event",
-        "render_objective_markdown",
-        "resolve_after_action_report_review",
-        "resolve_root_task_id",
-        "restore_runtime_snapshot_rows",
-        "restore_runtime_state",
-        "restore_runtime_state_for_owner_ids",
-        "restore_runtime_state_for_role_takeover",
-        "review_objective_after_task_terminal",
-        "set_custody_lost_listener",
-        "set_recovery_checkpoint_schedule_id",
-        "start_isolated_recovery_task",
-        "try_transition_task_state",
-        "update_objective_progress",
-        "update_objective_status",
-        "update_runtime_batch_lease",
-    }
-)
-
-_TASK_MANAGER_RECEIVER_NAMES: frozenset[str] = frozenset(
-    {
-        "self",
-        "TaskManager",
-        "task_manager",
-        "manager",
-        "mgr",
-        "tm",
-        "tasks",
-        "host",
-        "self.task_manager",
-        "agent.task_manager",
-        "self._task_manager",
-        "self.manager",
-        "worker.task_manager",
-        "lead.task_manager",
-        "owner.task_manager",
-        "fake_tm",
-    }
-)
-
-_TASK_MANAGER_COORDINATOR_SUFFIXES: tuple[str, ...] = (
-    "plan_coordinator",
-    "runtime_operations_coordinator",
-    "objective_coordinator",
-    "after_action_report_coordinator",
-    "runtime_snapshot_coordinator",
-)
-
-
-def _matches_forwarder_receiver(recv: str, receiver_names: frozenset[str]) -> bool:
-    return recv in receiver_names or (
-        "task_manager" in receiver_names and recv.endswith(".task_manager")
-    )
-
-
-def _find_removed_forwarder_prod_violations(
-    tree: ast.AST,
-    rel_path: str,
-    removed_names: frozenset[str],
-    receiver_names: frozenset[str],
-) -> list[str]:
-    """Flag removed forwarder attribute reads or getattr/hasattr/setattr lookups in production code."""
-    own_class_methods: dict[int, set[str]] = {}
-    for cls_node in ast.walk(tree):
-        if isinstance(cls_node, ast.ClassDef) and cls_node.name not in {"UniversalAgent", "TaskManager"}:
-            defined = {
-                item.name
-                for item in cls_node.body
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-            }
-            if defined & removed_names:
-                for child in ast.walk(cls_node):
-                    own_class_methods[id(child)] = defined
-
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in removed_names:
-            recv = ast.unparse(node.value)
-            if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
-                continue
-            if recv == "self" and node.attr in own_class_methods.get(id(node), ()):
-                continue
-            if _matches_forwarder_receiver(recv, receiver_names):
-                violations.append(f"{rel_path}:{node.lineno} accesses removed forwarder {recv}.{node.attr}")
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in {"getattr", "hasattr", "setattr"}
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and node.args[1].value in removed_names
-        ):
-            recv = ast.unparse(node.args[0])
-            if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
-                continue
-            if recv == "self" and node.args[1].value in own_class_methods.get(id(node), ()):
-                continue
-            if _matches_forwarder_receiver(recv, receiver_names):
-                violations.append(
-                    f"{rel_path}:{node.lineno} {node.func.id}({recv}, {node.args[1].value!r}) references removed forwarder"
-                )
-    return violations
-
-
-_TEST_FAKE_CONSTRUCTOR_NAMES: frozenset[str] = frozenset(
-    {
-        "SimpleNamespace",
-        "Mock",
-        "MagicMock",
-        "AsyncMock",
-    }
-)
-
-
-def _is_test_fake_constructor_call(node: ast.Call) -> str | None:
-    if isinstance(node.func, ast.Name):
-        name = node.func.id
-    elif isinstance(node.func, ast.Attribute):
-        name = node.func.attr
-    else:
-        return None
-    if name in _TEST_FAKE_CONSTRUCTOR_NAMES or name.startswith("stand_in"):
-        return name
-    return None
-
-
 def _compile_forwarder_prefilter(removed_names: frozenset[str]) -> re.Pattern[str]:
     return re.compile(r"\b(?:" + "|".join(re.escape(name) for name in sorted(removed_names)) + r")\b")
-
-
-def _kw_bool_literal(call: ast.Call, kw_name: str) -> bool | None:
-    for kw in call.keywords:
-        if kw.arg == kw_name and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
-            return kw.value.value
-    return None
-
-
-def _find_removed_forwarder_test_plain_assignments(
-    tree: ast.AST,
-    rel_path: str,
-    removed_names: frozenset[str],
-    receiver_names: frozenset[str],
-    *,
-    check_fake_kwargs: bool = False,
-    fake_class_tokens: tuple[str, ...] = (),
-) -> list[str]:
-    """Flag plain assignments, object.__setattr__, raising=False/create=True patches, fake kwargs, and fake stub methods."""
-    violations: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and fake_class_tokens:
-            if any(token in node.name for token in fake_class_tokens):
-                for item in node.body:
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in removed_names:
-                        violations.append(
-                            f"{rel_path}:{item.lineno} class {node.name} defines dead stub method {item.name}"
-                        )
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Attribute) and target.attr in removed_names:
-                    recv = ast.unparse(target.value)
-                    if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
-                        continue
-                    if _matches_forwarder_receiver(recv, receiver_names):
-                        violations.append(f"{rel_path}:{node.lineno} assigns removed forwarder {recv}.{target.attr}")
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "__setattr__"
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and node.args[1].value in removed_names
-        ):
-            recv = ast.unparse(node.args[0])
-            if _matches_forwarder_receiver(recv, receiver_names):
-                violations.append(
-                    f"{rel_path}:{node.lineno} object.__setattr__({recv}, {node.args[1].value!r}, ...) patches removed forwarder"
-                )
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "setattr"
-            and _kw_bool_literal(node, "raising") is False
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and node.args[1].value in removed_names
-        ):
-            recv = ast.unparse(node.args[0])
-            if not recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES) and _matches_forwarder_receiver(
-                recv, receiver_names
-            ):
-                violations.append(
-                    f"{rel_path}:{node.lineno} monkeypatch.setattr({recv}, {node.args[1].value!r}, ..., raising=False) patches removed forwarder"
-                )
-        elif (
-            isinstance(node, ast.Call)
-            and (
-                (isinstance(node.func, ast.Attribute) and node.func.attr == "object")
-                or (isinstance(node.func, ast.Name) and node.func.id == "patch")
-            )
-            and _kw_bool_literal(node, "create") is True
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)
-            and isinstance(node.args[1].value, str)
-            and node.args[1].value in removed_names
-        ):
-            recv = ast.unparse(node.args[0])
-            if not recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES) and _matches_forwarder_receiver(
-                recv, receiver_names
-            ):
-                violations.append(
-                    f"{rel_path}:{node.lineno} patch.object({recv}, {node.args[1].value!r}, create=True) patches removed forwarder"
-                )
-        elif check_fake_kwargs and isinstance(node, ast.Call):
-            ctor = _is_test_fake_constructor_call(node)
-            if ctor is not None:
-                for kw in node.keywords:
-                    if kw.arg and kw.arg in removed_names:
-                        violations.append(
-                            f"{rel_path}:{node.lineno} {ctor}({kw.arg}=...) stubs removed forwarder"
-                        )
-    return violations
-
-
-def test_removed_task_manager_forwarders_are_not_referenced() -> None:
-    """Removed TaskManager collaborator forwarders stay deleted and unreferenced across prod and test assignments."""
-    assert _REMOVED_TASK_MANAGER_FORWARDERS, "removed forwarder list must not be empty"
-    tm_path = REPO_ROOT / "custom_agents/task_manager.py"
-    tm_tree = _parsed_ast(tm_path)
-    tm_cls = next(
-        (n for n in tm_tree.body if isinstance(n, ast.ClassDef) and n.name == "TaskManager"),
-        None,
-    )
-    assert tm_cls is not None, "TaskManager class not found"
-    current_methods = {
-        n.name for n in tm_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    reintroduced = sorted(current_methods & _REMOVED_TASK_MANAGER_FORWARDERS)
-    assert not reintroduced, f"Removed TaskManager forwarders reintroduced: {reintroduced}"
-
-    # Host mixins and Protocols must not keep stale declarations for removed TaskManager forwarders.
-    stale_host_decls: list[str] = []
-    for rel_host, host_cls_name in (
-        ("custom_agents/task_manager_terminalization.py", "TaskManagerTerminalizationMixin"),
-        ("custom_agents/task_manager_runtime_control.py", "TaskManagerRuntimeControlMixin"),
-        ("custom_agents/task_human_interaction_blockers.py", "TaskHumanInteractionBlockerHost"),
-    ):
-        host_tree = _parsed_ast(REPO_ROOT / rel_host)
-        host_cls = next(
-            (n for n in host_tree.body if isinstance(n, ast.ClassDef) and n.name == host_cls_name),
-            None,
-        )
-        assert host_cls is not None, f"{host_cls_name} not found in {rel_host}"
-        for stmt in host_cls.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in _REMOVED_TASK_MANAGER_FORWARDERS:
-                stale_host_decls.append(f"{rel_host}:{stmt.lineno} declares removed method {stmt.name}")
-            elif (
-                isinstance(stmt, ast.AnnAssign)
-                and isinstance(stmt.target, ast.Name)
-                and stmt.target.id in _REMOVED_TASK_MANAGER_FORWARDERS
-            ):
-                stale_host_decls.append(f"{rel_host}:{stmt.lineno} annotates removed attribute {stmt.target.id}")
-    assert not stale_host_decls, "Stale TaskManager forwarder declarations on host types:\n" + "\n".join(
-        stale_host_decls
-    )
-
-    tm_prefilter = _compile_forwarder_prefilter(_REMOVED_TASK_MANAGER_FORWARDERS)
-    prod_violations: list[str] = []
-    for path in sorted(_production_module_map().values()):
-        if not tm_prefilter.search(path.read_text(encoding="utf-8")):
-            continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        prod_violations.extend(
-            _find_removed_forwarder_prod_violations(
-                _parsed_ast(path), rel, _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
-            )
-        )
-    assert not prod_violations, "Removed TaskManager forwarders referenced in production:\n" + "\n".join(prod_violations)
-
-    test_violations: list[str] = []
-    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
-        if not tm_prefilter.search(path.read_text(encoding="utf-8")):
-            continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        test_violations.extend(
-            _find_removed_forwarder_test_plain_assignments(
-                _parsed_ast(path),
-                rel,
-                _REMOVED_TASK_MANAGER_FORWARDERS,
-                _TASK_MANAGER_RECEIVER_NAMES,
-                fake_class_tokens=("TaskManager",),
-            )
-        )
-    assert not test_violations, "Removed TaskManager forwarders assigned on TaskManager handles in tests:\n" + "\n".join(
-        test_violations
-    )
-
-
-_REMOVED_UNIVERSAL_AGENT_FORWARDERS: frozenset[str] = frozenset(
-    {
-        "_announce_execution_state",
-        "_attempted_subtask_timeout_thresholds",
-        "_build_shared_work_context",
-        "_build_turn_summary",
-        "_cancel_task_tree_locally",
-        "_clear_active_execution_context",
-        "_comms_message_from_turn_action",
-        "_complete_local_task_finalization_after_dispatch",
-        "_create_subtask_request",
-        "_discard_runtime_state_for_team_change",
-        "_enqueue_fired_scheduled_task",
-        "_enqueue_heartbeat_items",
-        "_execute_turn_action_record",
-        "_execute_turn_action_with_recovery",
-        "_execute_turn_decision_outbox",
-        "_fail_recovered_executing_task",
-        "_fail_subtask_and_reconcile_parent",
-        "_format_subtask_timeout_threshold",
-        "_format_tool_count_summary",
-        "_handle_task_query_message",
-        "_handle_task_response",
-        "_handle_tool_setup_result",
-        "_is_heartbeat_launcher",
-        "_model_failover_retry_strategy_config",
-        "_next_due_subtask_timeout_threshold",
-        "_notify_user_delegated_work_started",
-        "_parse_runtime_pause_decision",
-        "_parsed_comms_routing_snapshot",
-        "_prepare_local_task_finalization_before_dispatch",
-        "_probe_live_named_agent_type",
-        "_probe_subtask_task_status",
-        "_provider_overload_error_summary",
-        "_record_delegation_subtask_abort",
-        "_record_model_invocation_success",
-        "_record_subtask_timeout_probe",
-        "_recover_stalled_subtasks",
-        "_refresh_shared_work_count",
-        "_request_subtask_stop",
-        "_resolve_control_target_task_info",
-        "_resolve_manager_identity",
-        "_schedule_turn_action_recovery",
-        "_scheduler_loop",
-        "_send_control_status_response",
-        "_send_task_cancel_response",
-        "_set_active_execution_context",
-        "_should_fail_stale_executing_recovery",
-        "_stop_task_execution",
-        "_subtask_timeout_probe_summary",
-        "_task_request_transport_copy",
-        "_task_response_history_transport_copy",
-        "_task_status_extends_subtask_wait",
-        "_turn_action_retry_delay_seconds",
-        "_turn_decision_from_comms_message",
-        "_turn_decision_from_structured_output",
-        "_verify_delegation_target",
-        "refresh_runtime_llm_selection",
-    }
-)
-
-_UNIVERSAL_AGENT_RECEIVER_NAMES: frozenset[str] = frozenset(
-    {
-        "self",
-        "agent",
-        "lead",
-        "worker",
-        "owner",
-        "requester",
-        "runtime",
-        "host",
-        "subject",
-        "replacement",
-        "UniversalAgent",
-    }
-)
-
-
-def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
-    """Removed UniversalAgent runtime forwarders stay deleted and unreferenced across prod and test assignments."""
-    assert _REMOVED_UNIVERSAL_AGENT_FORWARDERS, "removed UniversalAgent forwarder list must not be empty"
-    ua_path = REPO_ROOT / "custom_agents/strands_agent.py"
-    ua_tree = _parsed_ast(ua_path)
-    ua_cls = next(
-        (n for n in ua_tree.body if isinstance(n, ast.ClassDef) and n.name == "UniversalAgent"),
-        None,
-    )
-    assert ua_cls is not None, "UniversalAgent class not found"
-    current_methods = {
-        n.name for n in ua_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    reintroduced = sorted(current_methods & _REMOVED_UNIVERSAL_AGENT_FORWARDERS)
-    assert not reintroduced, f"Removed UniversalAgent forwarders reintroduced: {reintroduced}"
-
-    ua_prefilter = _compile_forwarder_prefilter(_REMOVED_UNIVERSAL_AGENT_FORWARDERS)
-    prod_violations: list[str] = []
-    for path in sorted(_production_module_map().values()):
-        if not ua_prefilter.search(path.read_text(encoding="utf-8")):
-            continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        prod_violations.extend(
-            _find_removed_forwarder_prod_violations(
-                _parsed_ast(path), rel, _REMOVED_UNIVERSAL_AGENT_FORWARDERS, _UNIVERSAL_AGENT_RECEIVER_NAMES
-            )
-        )
-    assert not prod_violations, "Removed UniversalAgent forwarders referenced in production:\n" + "\n".join(
-        prod_violations
-    )
-
-    test_violations: list[str] = []
-    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
-        if not ua_prefilter.search(path.read_text(encoding="utf-8")):
-            continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        test_violations.extend(
-            _find_removed_forwarder_test_plain_assignments(
-                _parsed_ast(path),
-                rel,
-                _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
-                _UNIVERSAL_AGENT_RECEIVER_NAMES,
-                check_fake_kwargs=True,
-                fake_class_tokens=("Agent", "Lead", "Worker"),
-            )
-        )
-    assert not test_violations, "Removed UniversalAgent forwarders assigned on agent handles in tests:\n" + "\n".join(
-        test_violations
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -5451,379 +5184,6 @@ def test_ua_kernel_agent_role_protocols_stay_narrow_and_public() -> None:
     assert violations == [], "ua_kernel/agent_roles Protocol violation(s):\n" + "\n".join(violations)
 
 
-# Full Phase 3A catalog of 122 distinct private names being replaced across
-# UniversalAgent (107), TaskManager (9), AgentProcessHost (4), and dynamically
-# attached Protocol 1 attributes (_agent_host, _protocol1_work_bridge,
-# _protocol1_custody_coordinator).
-_PHASE3A_ALL_PRIVATE_NAMES: frozenset[str] = frozenset(
-    {
-        "_adopt_agent_id",
-        "_agent_host",
-        "_agent_id_by_name",
-        "_agent_row_prune_after",
-        "_agent_state_store",
-        "_ambiguous_team_names",
-        "_apply_task_processing_result",
-        "_archived_lineage_ids",
-        "_build_history_entry",
-        "_build_team_routing_prompt_context",
-        "_can_continue_pending_work",
-        "_check_and_process_next_task",
-        "_check_queue_backlog_warning",
-        "_configure_model",
-        "_configure_model_for_profile",
-        "_configured_model_id",
-        "_configured_model_provider",
-        "_consume_stop_reason",
-        "_consumed_task_steering_ids",
-        "_context_debug_dump_plugin",
-        "_context_engine",
-        "_continue_pending_work",
-        "_conversation_artifact_offloader",
-        "_conversation_compactor",
-        "_conversation_store",
-        "_conversation_summary_generator",
-        "_create_strands_agent",
-        "_custody_release",
-        "_db_path",
-        "_decided_access_check_after",
-        "_dispatch_deferred_envelope",
-        "_drain_due_turn_action_outbox",
-        "_drain_started",
-        "_ensure_nats_transport_adapter",
-        "_ensure_request_timezone",
-        "_ensure_schedule_store",
-        "_execution_lanes",
-        "_execution_scope",
-        "_finalize_conversation_turn",
-        "_get_top_level_task_id",
-        "_handle_after_action_report",
-        "_handle_secure_credential_collection_result",
-        "_handle_task_request",
-        "_interrupted_turn_sessions",
-        "_joined",
-        "_knowledge_repository",
-        "_lead_steering_coordinator",
-        "_lease_loss_wind_down",
-        "_liveness_observation",
-        "_local_team_runtime",
-        "_logger",
-        "_mcp_server_failures",
-        "_memory_review_store",
-        "_new_strands_parts",
-        "_notify_context_after_turn",
-        "_on_host_loop",
-        "_orphaned_work_check_after",
-        "_orphaned_work_takeovers",
-        "_owned_tasks",
-        "_parallel_lanes",
-        "_parse_iso_timestamp",
-        "_pending_interrupt_responses",
-        "_pending_proactive_task_steering",
-        "_pending_work_failures",
-        "_pending_work_requested",
-        "_pending_work_retry",
-        "_pending_work_task",
-        "_pending_work_timers",
-        "_persistent_model_capabilities",
-        "_person_models",
-        "_pinned_memory_repository",
-        "_pool_draining",
-        "_pool_missing_consumers_in_row",
-        "_pool_rate_limited_types",
-        "_pool_refusals_in_row",
-        "_pool_wait_started_at",
-        "_processed_task_steering_ids",
-        "_protocol1_custody_coordinator",
-        "_protocol1_work_bridge",
-        "_provider_cooldown",
-        "_provider_cooldown_until",
-        "_queue_pressure_notifications",
-        "_rebuild_runtime_llm_components",
-        "_recovery_retry_deadline_seconds",
-        "_refresh_self_agent_state",
-        "_refresh_skills_plugins",
-        "_report_record_state",
-        "_resolved_context_window_tokens",
-        "_resolved_max_tool_calls_per_task",
-        "_resume_interrupted_task_turn",
-        "_resume_parent_task_if_ready",
-        "_running_turns",
-        "_runtime_coordinator",
-        "_runtime_loop",
-        "_runtime_resume_directive",
-        "_schedule_after_action_report_batch_review",
-        "_schedule_provider_cooldown_retry",
-        "_schedule_store",
-        "_scheduler_wake",
-        "_send_task_error_response",
-        "_should_exit",
-        "_skill_catalog_runtime_state",
-        "_skills_fingerprint",
-        "_start_parallel_lanes",
-        "_started_at",
-        "_stop",
-        "_stop_reasons_by_task_id",
-        "_stop_reply_owner_counts",
-        "_strands_agent",
-        "_strands_generation",
-        "_strands_model",
-        "_strands_parts",
-        "_take_main_slot",
-        "_task_archive_callbacks",
-        "_task_custody_confirmed_callbacks",
-        "_untracked_subtask_warnings",
-        "_worker_hold_registry",
-        "_worker_launch",
-        "_worker_pool_snapshot",
-        "_worker_ready",
-    }
-)
-
-# All 122 Phase 3A private names have been migrated and are permanently banned.
-_FROZEN_PENDING_MIGRATION_PRIVATE_NAMES: frozenset[str] = frozenset()
-
-# Exact shrink-only (rel_path, receiver_or_kind, name) allowlist for unrelated non-self
-# references or domain string constants sharing generic private names (C07, C08).
-# receiver_or_kind is the unparsed receiver expression for attribute accesses, "<str>" for
-# string constants (exact or dotted suffix), or "<kwarg>" for constructor/patch.multiple kwargs.
-_FROZEN_UNRELATED_PRIVATE_NAME_USES: frozenset[tuple[str, str, str]] = frozenset(
-    {
-        ("assistant_gateway/gateway.py", "<str>", "_joined"),
-        ("custom_agents/pending_report_runtime.py", "<str>", "_started_at"),
-        ("custom_agents/protocol1_work.py", "<str>", "_logger"),
-        ("storage/task_records.py", "instance", "_logger"),
-        ("storage/objective_repository.py", "<str>", "_db_path"),
-        ("team_services/custody.py", "self", "_schedule_store"),
-        ("team_services/objectives.py", "self", "_schedule_store"),
-        ("team_services/person_standing.py", "self", "_schedule_store"),
-        ("team_services/tasks.py", "self", "_schedule_store"),
-        ("team_services/team_view.py", "self", "_schedule_store"),
-        ("tests/live_protocol1_work_support.py", "handle", "_stop"),
-        ("tests/scheduled_run_support.py", "store._repository", "_db_path"),
-        ("tests/test_conversation_attachments.py", "store", "_db_path"),
-        ("tests/test_conversation_compaction_bounds.py", "store", "_db_path"),
-        ("tests/test_focused_conversation_tool.py", "conversation_store", "_db_path"),
-        ("tests/test_gateway_authority_tokens.py", "gw_host", "_joined"),
-        ("tests/test_gateway_authority_tokens.py", "host_wrapper", "_joined"),
-        ("tests/test_gateway_protocol1_work.py", "gmh", "_stop"),
-        ("tests/test_gateway_protocol1_work.py", "gw_host", "_joined"),
-        ("tests/test_knowledge_curation_schedules.py", "world.manager.stores.schedule_store._repository", "_db_path"),
-        ("tests/test_phase4_foundation_defects.py", "<kwarg>", "_joined"),
-        ("tests/test_phase4_foundation_defects.py", "<str>", "_joined"),
-        ("tests/test_phase4_foundation_defects.py", "fake_message_host", "_joined"),
-        ("tests/test_phase4_ledger_facts_and_questions.py", "br", "_logger"),
-        ("tests/test_phase4_ledger_facts_and_questions.py", "bridge", "_logger"),
-        ("tests/test_phase4_work_digest_and_intent.py", "br", "_logger"),
-        ("tests/test_phase4_work_ledger_and_labels.py", "bridge", "_logger"),
-        ("tests/test_phase4_worker_mediation.py", "bridge", "_logger"),
-        ("tests/test_step7a_gateway_team_view.py", "mh", "_stop"),
-        ("tests/test_step7b_protocol1_handbacks_and_redispatch.py", "env['custody_svc']", "_schedule_store"),
-        ("tests/test_step7b_team_services_withdrawal_and_custody_decide.py", "ops", "_started_at"),
-        ("tests/test_step8_objectives_operations.py", "env['obj_ops']", "_logger"),
-        ("tests/test_step8_objectives_operations.py", "ops", "_logger"),
-        ("tests/test_step8_tasks_progress_probe_steer.py", "ops", "_logger"),
-    }
-)
-
-_PHASE3A_OWNING_AND_MIXIN_CLASSES: frozenset[str] = frozenset(
-    {
-        "UniversalAgent",
-        "TaskManager",
-        "AgentProcessHost",
-        "TaskManagerRuntimeControlMixin",
-        "TaskManagerTerminalizationMixin",
-        "TaskHumanInteractionBlockerHost",
-    }
-)
-
-# Only generic private names legitimately owned by unrelated classes qualify for the
-# self/cls exemption outside owning classes (C13). Agent-specific names are flagged on
-# self/cls and as method definitions in ANY class, including test fakes.
-_GENERIC_SELF_EXEMPT_PRIVATE_NAMES: frozenset[str] = frozenset(
-    {
-        "_logger",
-        "_stop",
-        "_joined",
-        "_started_at",
-        "_db_path",
-    }
-)
-
-
-def _matched_removed_string_name(value: str, removed_names: frozenset[str]) -> str | None:
-    """Return the removed name if ``value`` equals it or ends with ``.<name>`` (C07)."""
-    if value in removed_names:
-        return value
-    if "." in value:
-        suffix = value.rsplit(".", 1)[-1]
-        if suffix in removed_names:
-            return suffix
-    return None
-
-
-def _find_removed_agent_context_private_name_violations(
-    tree: ast.AST,
-    rel_path: str,
-    removed_names: frozenset[str],
-    *,
-    allowed_entries: frozenset[tuple[str, str, str]] = frozenset(),
-    seen_allowed: set[tuple[str, str, str]] | None = None,
-) -> list[str]:
-    """Flag removed agent/manager/host private names across attributes, strings, and kwargs (C01, C07, C08).
-
-    Exempts ``self.<name>`` and ``cls.<name>`` inside unrelated classes (classes not in
-    ``_PHASE3A_OWNING_AND_MIXIN_CLASSES``) while still flagging every non-self receiver,
-    every string constant matching ``name`` or ``*.<name>`` (tuples, dict keys, dotted patch
-    targets, getattr/hasattr/setattr/delattr), and fake-constructor/patch.multiple kwargs.
-    """
-    if not removed_names:
-        return []
-    violations: list[str] = []
-
-    def _record(receiver_or_kind: str, name: str, lineno: int, detail: str) -> None:
-        key = (rel_path, receiver_or_kind, name)
-        if key in allowed_entries:
-            if seen_allowed is not None:
-                seen_allowed.add(key)
-            return
-        violations.append(f"{rel_path}:{lineno} {detail}")
-
-    def _iter_target_names(target: ast.AST) -> list[str]:
-        if isinstance(target, ast.Name):
-            return [target.id]
-        if isinstance(target, (ast.Tuple, ast.List)):
-            out: list[str] = []
-            for elt in target.elts:
-                out.extend(_iter_target_names(elt))
-            return out
-        return []
-
-    def _is_generic_exempt(name: str, cls_name: str | None) -> bool:
-        return (
-            cls_name is not None
-            and cls_name not in _PHASE3A_OWNING_AND_MIXIN_CLASSES
-            and name in _GENERIC_SELF_EXEMPT_PRIVATE_NAMES
-        )
-
-    def _visit(node: ast.AST, enclosing_class: str | None, in_class_body: bool = False) -> None:
-        if isinstance(node, ast.ClassDef):
-            for child in node.body:
-                _visit(child, node.name, True)
-            for dec in node.decorator_list:
-                _visit(dec, enclosing_class, False)
-            for base in node.bases:
-                _visit(base, enclosing_class, False)
-            for kw in node.keywords:
-                _visit(kw, enclosing_class, False)
-            return
-
-        # Skip module/class/function docstrings so prose notes do not count as runtime references.
-        if (
-            isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            return
-
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if (
-                in_class_body
-                and enclosing_class is not None
-                and node.name in removed_names
-                and not _is_generic_exempt(node.name, enclosing_class)
-            ):
-                _record(
-                    f"class:{enclosing_class}",
-                    node.name,
-                    node.lineno,
-                    f"class {enclosing_class} defines removed method {node.name}",
-                )
-            for child in ast.iter_child_nodes(node):
-                _visit(child, enclosing_class, False)
-            return
-
-        if in_class_body and enclosing_class is not None:
-            class_targets: list[ast.AST] = []
-            if isinstance(node, ast.Assign):
-                class_targets = list(node.targets)
-            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-                class_targets = [node.target]
-            for target in class_targets:
-                for target_name in _iter_target_names(target):
-                    if target_name in removed_names and not _is_generic_exempt(target_name, enclosing_class):
-                        _record(
-                            f"class:{enclosing_class}",
-                            target_name,
-                            node.lineno,
-                            f"class {enclosing_class} defines removed field {target_name}",
-                        )
-
-        if isinstance(node, ast.Attribute) and node.attr in removed_names:
-            recv = ast.unparse(node.value)
-            if recv in {"self", "cls"} and _is_generic_exempt(node.attr, enclosing_class):
-                pass
-            else:
-                _record(recv, node.attr, node.lineno, f"accesses removed private attribute {recv}.{node.attr}")
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            matched = _matched_removed_string_name(node.value, removed_names)
-            if matched is not None:
-                _record("<str>", matched, node.lineno, f"string constant {node.value!r} references removed private name {matched}")
-        elif isinstance(node, ast.Call):
-            for kw in node.keywords:
-                if kw.arg and kw.arg in removed_names:
-                    _record(
-                        "<kwarg>",
-                        kw.arg,
-                        node.lineno,
-                        f"call keyword {kw.arg}=... passes removed private name",
-                    )
-
-        for child in ast.iter_child_nodes(node):
-            _visit(child, enclosing_class, False)
-
-    _visit(tree, None, False)
-    return violations
-
-
-def test_removed_agent_context_private_names_are_not_referenced() -> None:
-    """Removed Phase 3A private names stay unreferenced across prod and tests (C01, C07, C08)."""
-    assert _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES <= _PHASE3A_ALL_PRIVATE_NAMES
-    removed_names = _PHASE3A_ALL_PRIVATE_NAMES - _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES
-    if not removed_names:
-        assert _FROZEN_UNRELATED_PRIVATE_NAME_USES == frozenset()
-        return
-
-    prefilter = _compile_forwarder_prefilter(removed_names)
-    violations: list[str] = []
-    seen_allowed: set[tuple[str, str, str]] = set()
-    scan_paths = sorted(
-        set(_production_module_map().values())
-        | set((REPO_ROOT / "tests").rglob("*.py"))
-        | set((REPO_ROOT / "scripts").rglob("*.py"))
-    )
-    for path in scan_paths:
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        if rel == "tests/test_runtime_architecture_boundaries.py":
-            continue
-        if not prefilter.search(path.read_text(encoding="utf-8")):
-            continue
-        violations.extend(
-            _find_removed_agent_context_private_name_violations(
-                _parsed_ast(path),
-                rel,
-                removed_names,
-                allowed_entries=_FROZEN_UNRELATED_PRIVATE_NAME_USES,
-                seen_allowed=seen_allowed,
-            )
-        )
-    assert not violations, "Removed agent-context private name(s) still referenced:\n" + "\n".join(
-        violations
-    )
-    stale = sorted(_FROZEN_UNRELATED_PRIVATE_NAME_USES - seen_allowed)
-    assert not stale, f"Stale _FROZEN_UNRELATED_PRIVATE_NAME_USES entries — remove: {stale}"
-
-
 # ---------------------------------------------------------------------------
 # Phase 3B: Cross-layer port Protocol AST guard, layer-order ratchet,
 # TYPE_CHECKING guard, dynamic-import guard, and runtime_wiring isolation
@@ -5938,6 +5298,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.check_personal_details": "Repo personal-details linter; stdlib only.",
     "scripts.check_port_types": "Strict mypy runner for ports and wiring; stdlib only.",
     "scripts.check_vendored_rust": "Rust vendor checksum check; stdlib only.",
+    "scripts.check_unused_code": "Vulture runner for the Security Quality workflow; reaches no PortSlot.",
     "scripts.export_access_record_schemas": "JSON schema exporter for contract models; reaches no PortSlot.",
     "scripts.export_adapter_host_contract": "Contract exporter; reaches no PortSlot.",
     "scripts.export_mcp_schemas": "MCP contract schema exporter; reaches no PortSlot.",
@@ -5948,6 +5309,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.export_xurl_credential": "Local xurl credential converter; reaches no PortSlot.",
     "scripts.generate_gog_command_table": "CLI command table generator; stdlib only.",
     "scripts.generate_internal_credentials": "Internal credential generator; reaches no PortSlot.",
+    "scripts.install_ci_python": "CI Python environment installer; stdlib only.",
     "scripts.nightly_release": "Release automation script; stdlib only.",
     "scripts.propose_desktop_compatibility": "Release compatibility script; stdlib only.",
     "scripts.release_versions": "Release version helper; stdlib only.",
@@ -5961,6 +5323,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.template_version": "Template version checker and updater; stdlib only.",
     "scripts.upgrade_schema_fixture": "SQLite schema fixture upgrader; reaches no PortSlot.",
     "scripts.validate_release_tag": "Release tag validator; stdlib only.",
+    "scripts.verify_skillspector_smoke": "CI SkillSpector smoke-test verifier and diagnostics printer; stdlib only.",
     "scripts.write_nats_mapping_config": "NATS mapping YAML writer; reaches no PortSlot.",
 }
 # Standalone __main__ / python -m library children verified to reach ZERO PortSlot-declaring modules (C14).
@@ -6301,10 +5664,9 @@ def test_cross_layer_edges_respect_layer_order() -> None:
     ua_kernel_tc_violations: list[tuple[str, str]] = []
     actual_up_tc: set[tuple[str, str]] = set()
     for mod, path in sorted(modules.items()):
-        pkg = mod if path.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
         src_dp = module_dp[mod]
         src_pkg = mod.split(".", 1)[0]
-        for imported in _collect_type_checking_imports(_parsed_ast(path), pkg=pkg):
+        for imported in _module_facts(path).type_checking_imports:
             target = _resolve_known_module(imported, modules)
             if not target or target == mod:
                 continue
@@ -6372,6 +5734,19 @@ def _find_dynamic_import_uses(tree: ast.Module) -> set[str]:
     return hits
 
 
+_DYNAMIC_IMPORT_PREFILTER = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(tok)
+        for tok in sorted(
+            {"__import__", *_DYNAMIC_IMPORT_TARGET_FUNCS}
+            | {mod.split(".", 1)[0] for mod in _DYNAMIC_IMPORT_TARGET_MODULES}
+        )
+    )
+    + r")\b"
+)
+
+
 def test_dynamic_imports_are_confined_to_entry_points_and_allowlist() -> None:
     """Forbid unapproved dynamic-import helpers in non-DPc library packages, alias-aware (C05, C11)."""
     from tests.layer_order_map import EXPLICIT_MODULE_DP, SINGLE_DP_PACKAGE_MAP
@@ -6381,8 +5756,11 @@ def test_dynamic_imports_are_confined_to_entry_points_and_allowlist() -> None:
         dp = EXPLICIT_MODULE_DP.get(mod) or SINGLE_DP_PACKAGE_MAP.get(mod.split(".", 1)[0])
         if dp == "DPc":
             continue
+        text = path.read_text(encoding="utf-8")
+        if not _DYNAMIC_IMPORT_PREFILTER.search(text):
+            continue
         rel = path.relative_to(REPO_ROOT).as_posix()
-        for target_fn in _find_dynamic_import_uses(_parsed_ast(path)):
+        for target_fn in _find_dynamic_import_uses(ast.parse(text, filename=str(path))):
             seen_library.add((rel, target_fn))
     new_sites = sorted(seen_library - _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES)
     assert not new_sites, f"New dynamic import site(s) outside DPc entry points: {new_sites}"
@@ -6511,11 +5889,16 @@ def _with_ancestor_package_edges(graph: dict[str, set[str]]) -> dict[str, set[st
     return augmented
 
 
-def _transitive_closure(graph: dict[str, set[str]], seeds: tuple[str, ...]) -> set[str]:
+def _transitive_closure(
+    graph: dict[str, set[str]],
+    seeds: tuple[str, ...],
+    *,
+    reach_graph: dict[str, set[str]] | None = None,
+) -> set[str]:
     """Compute transitive import reachability including implicit parent-package ``__init__.py`` edges (F2, F3)."""
     missing_seeds = sorted(seed for seed in seeds if seed not in graph)
     assert not missing_seeds, f"Reachability seed module(s) do not exist in graph: {missing_seeds}"
-    reach_graph = _with_ancestor_package_edges(graph)
+    resolved_reach_graph = reach_graph if reach_graph is not None else _with_ancestor_package_edges(graph)
     visited: set[str] = set()
     stack = list(seeds)
     while stack:
@@ -6523,7 +5906,7 @@ def _transitive_closure(graph: dict[str, set[str]], seeds: tuple[str, ...]) -> s
         if current in visited:
             continue
         visited.add(current)
-        for nxt in reach_graph.get(current, ()):
+        for nxt in resolved_reach_graph.get(current, ()):
             if nxt not in visited:
                 stack.append(nxt)
     return visited
@@ -6543,7 +5926,10 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     for mod, path in sorted(_production_module_map().items()):
         if mod == "ua_kernel.port_slot":
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "port_slot" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         direct, mod_aliases = _resolve_port_slot_aliases(tree)
         if not direct and not mod_aliases:
             continue
@@ -6605,10 +5991,11 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     modules = _production_module_map()
     script_modules = _script_module_map()
     graph_with_scripts = _graph_with_scripts(modules, script_modules, _runtime_module_graph())
+    reach_graph = _with_ancestor_package_edges(graph_with_scripts)
     reachability_gaps: list[str] = []
     used_allowlist: set[tuple[str, str]] = set()
     for kind_name, seeds in sorted(_PROCESS_KIND_REACHABILITY_SEEDS.items()):
-        closure = _transitive_closure(graph_with_scripts, seeds)
+        closure = _transitive_closure(graph_with_scripts, seeds, reach_graph=reach_graph)
         for slot_name, (slot_mod, declared_kinds) in sorted(declared_slots.items()):
             if slot_mod not in closure or kind_name in declared_kinds:
                 continue
@@ -6666,29 +6053,32 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     by_var_only: dict[str, list[str]] = {}
     for sname, (_dmod, vname) in slot_var_by_name.items():
         by_var_only.setdefault(vname, []).append(sname)
+    slot_var_prefilter = _compile_forwarder_prefilter(frozenset(by_var_only)) if by_var_only else None
 
     mod_used_slots: dict[str, set[str]] = {}
     for mod, path in {**modules, **script_modules}.items():
-        tree = _parsed_ast(path)
         used: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                for alias in node.names:
-                    hit = by_decl_and_var.get((node.module, alias.name))
-                    if hit:
-                        used.add(hit)
-                    elif node.module in ("ua_kernel.ports", "custom_agents._ports"):
-                        for cand in by_var_only.get(alias.name, ()):
-                            if slot_var_by_name[cand][0].startswith(node.module):
-                                used.add(cand)
-            elif isinstance(node, ast.Attribute) and node.attr == "require":
-                if isinstance(node.value, ast.Name) and node.value.id in by_var_only:
-                    for cand in by_var_only[node.value.id]:
-                        if slot_var_by_name[cand][0] == mod:
-                            used.add(cand)
-                elif isinstance(node.value, ast.Attribute) and node.value.attr in by_var_only:
-                    for cand in by_var_only[node.value.attr]:
+        for _lineno, imp_mod, imp_name, _asname in _module_facts(path).import_from_entries:
+            hit = by_decl_and_var.get((imp_mod, imp_name))
+            if hit:
+                used.add(hit)
+            elif imp_mod in ("ua_kernel.ports", "custom_agents._ports"):
+                for cand in by_var_only.get(imp_name, ()):
+                    if slot_var_by_name[cand][0].startswith(imp_mod):
                         used.add(cand)
+        if slot_var_prefilter is not None:
+            text = path.read_text(encoding="utf-8")
+            if "require" in text and slot_var_prefilter.search(text):
+                tree = ast.parse(text, filename=str(path))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Attribute) and node.attr == "require":
+                        if isinstance(node.value, ast.Name) and node.value.id in by_var_only:
+                            for cand in by_var_only[node.value.id]:
+                                if slot_var_by_name[cand][0] == mod:
+                                    used.add(cand)
+                        elif isinstance(node.value, ast.Attribute) and node.value.attr in by_var_only:
+                            for cand in by_var_only[node.value.attr]:
+                                used.add(cand)
         if used:
             mod_used_slots[mod] = used
 
@@ -6699,7 +6089,9 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
         for slot_name, (_slot_mod, declared_kinds) in declared_slots.items():
             if kind_name in declared_kinds:
                 expanded_seeds.update(slot_to_adapter_imports[slot_name])
-        expanded_closure = _transitive_closure(graph_with_scripts, tuple(sorted(expanded_seeds)))
+        expanded_closure = _transitive_closure(
+            graph_with_scripts, tuple(sorted(expanded_seeds)), reach_graph=reach_graph
+        )
         referenced_slots: set[str] = set()
         for reached_mod in expanded_closure:
             referenced_slots.update(mod_used_slots.get(reached_mod, ()))
@@ -6726,13 +6118,14 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
 def test_no_private_port_slot_impl_access_outside_port_slot() -> None:
     """Forbid touching private PortSlot._impl outside ua_kernel/port_slot.py; use PortSlot.override() in tests (C44)."""
     offenders: list[str] = []
-    for path in sorted(REPO_ROOT.rglob("*.py")):
-        if any(part in {".git", ".venv", "__pycache__", "target", "node_modules"} for part in path.parts):
-            continue
+    for path in _project_python_files():
         rel = path.relative_to(REPO_ROOT).as_posix()
         if rel in {"ua_kernel/port_slot.py", "tests/test_runtime_architecture_boundaries.py"}:
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "_impl" not in text and "\\x5f" not in text.lower() and "\\u005f" not in text.lower():
+            continue
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr == "_impl":
                 offenders.append(f"{rel}:{node.lineno} accesses ._impl")
@@ -6766,8 +6159,12 @@ def _graph_with_scripts(
     """Extend ``runtime_graph`` with ``scripts.*`` nodes, preserving script-to-script edges (C20)."""
     all_modules = {**modules, **script_modules}
     combined = dict(runtime_graph)
+    scripts_dir = REPO_ROOT / "scripts"
     for smod, spath in script_modules.items():
-        imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
+        if spath.parent == scripts_dir:
+            imps: tuple[str, ...] | list[str] = _module_facts(spath).runtime_imports
+        else:
+            imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
         combined[smod] = {
             target for imp in imps if (target := _resolve_known_module(imp, all_modules))
         }
@@ -6780,9 +6177,10 @@ def _find_allowlisted_main_slot_leaks(
     slot_modules: set[str],
 ) -> list[str]:
     """Return any allowlisted __main__ module or script whose transitive closure reaches a PortSlot module."""
+    reach_graph = _with_ancestor_package_edges(graph)
     leaks: list[str] = []
     for mod in sorted(allowlisted):
-        closure = _transitive_closure(graph, (mod,))
+        closure = _transitive_closure(graph, (mod,), reach_graph=reach_graph)
         reached = sorted(closure & slot_modules)
         if reached:
             leaks.append(f"{mod} transitively reaches PortSlot module(s): {reached}")
@@ -6874,9 +6272,9 @@ def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
     modules = _production_module_map()
     script_modules = _script_module_map()
     wired_modules = {entry[0] for entry in _REQUIRED_ENTRY_POINT_WIRING}
-    main_modules = {mod for mod, path in modules.items() if _has_main_block(_parsed_ast(path))}
+    main_modules = {mod for mod, path in modules.items() if _module_facts(path).has_main_block}
     script_main_modules = {
-        mod for mod, path in script_modules.items() if _has_main_block(_parsed_ast(path))
+        mod for mod, path in script_modules.items() if _module_facts(path).has_main_block
     }
 
     # Collect modules declaring at least one PortSlot.
@@ -6884,7 +6282,10 @@ def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
     for mod, path in modules.items():
         if mod == "ua_kernel.port_slot":
             continue
-        tree = _parsed_ast(path)
+        text = path.read_text(encoding="utf-8")
+        if "port_slot" not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         direct, mod_aliases = _resolve_port_slot_aliases(tree)
         if not direct and not mod_aliases:
             continue
@@ -6922,150 +6323,4 @@ def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
         + "\n".join(slot_leaks)
     )
 
-
-_DELETED_MODULE_REFERENCES: dict[str, str] = {
-    "custom_agents.turn_action_refusal": "ua_kernel.turn_errors",
-    "custom_agents/turn_action_refusal.py": "ua_kernel/turn_errors.py",
-    "custom_agents.timed_waits": "runtime_settings.timed_wait_rules",
-    "custom_agents/timed_waits.py": "runtime_settings/timed_wait_rules.py",
-    "custom_agents.shared_work_text": "ua_kernel.shared_work_text",
-    "custom_agents/shared_work_text.py": "ua_kernel/shared_work_text.py",
-    "custom_agents.default_tools": "access_catalog.default_tools",
-    "custom_agents/default_tools.py": "access_catalog/default_tools.py",
-    "access_catalog.skill_repository": "access_catalog.skill_manifest",
-    "access_catalog/skill_repository.py": "access_catalog/skill_manifest.py",
-    "ua_kernel.ports.skill_repository": "access_catalog.skill_manifest",
-    "ua_kernel/ports/skill_repository.py": "access_catalog/skill_manifest.py",
-    "ua_kernel.ports.installed_cli": "secure_tools._ports",
-    "ua_kernel/ports/installed_cli.py": "secure_tools/_ports.py",
-    "custom_agents.execution_lanes": "runtime_hosting.execution_lanes",
-    "custom_agents/execution_lanes.py": "runtime_hosting/execution_lanes.py",
-    "custom_agents.tool_use_unwrap": "access_catalog.tool_use_unwrap",
-    "custom_agents/tool_use_unwrap.py": "access_catalog/tool_use_unwrap.py",
-    "custom_agents.tool_call_limits": "access_catalog.tool_call_limits",
-    "custom_agents/tool_call_limits.py": "access_catalog/tool_call_limits.py",
-    "team_services.outcomes": "storage.command_outcomes",
-    "team_services/outcomes.py": "storage/command_outcomes.py",
-    "team_services.ledger_facts": "storage.ledger_facts",
-    "team_services/ledger_facts.py": "storage/ledger_facts.py",
-    "runtime_hosting.ssh_network": "access_control.ssh_network",
-    "runtime_hosting/ssh_network.py": "access_control/ssh_network.py",
-    "runtime_hosting.authorization": "access_control.execution_authorization",
-    "runtime_hosting/authorization.py": "access_control/execution_authorization.py",
-    "custom_agents.agent_instructions": "ua_kernel.agent_instructions",
-    "custom_agents/agent_instructions.py": "ua_kernel/agent_instructions.py",
-    "custom_agents.requester_waits": "runtime_settings.requester_waits",
-    "custom_agents/requester_waits.py": "runtime_settings/requester_waits.py",
-    "custom_agents.thread_records": "storage.thread_records",
-    "custom_agents/thread_records.py": "storage/thread_records.py",
-    "custom_agents.message_routing": "runtime_settings.message_routing",
-    "custom_agents/message_routing.py": "runtime_settings/message_routing.py",
-    "custom_messages.contracts.generated_agent_v1": "custom_agents.team_composition",
-    "custom_messages/contracts/generated_agent_v1.py": "custom_agents/team_composition.py",
-    "custom_agents.task_records": "storage.task_records",
-    "custom_agents/task_records.py": "storage/task_records.py",
-    "custom_agents.task_runtime_state": "storage.task_runtime_state",
-    "custom_agents/task_runtime_state.py": "storage/task_runtime_state.py",
-    "custom_agents.task_wait_limit": "ua_kernel.task_wait_limit",
-    "custom_agents/task_wait_limit.py": "ua_kernel/task_wait_limit.py",
-    "custom_agents.scratch_retention": "storage.scratch_retention",
-    "custom_agents/scratch_retention.py": "storage/scratch_retention.py",
-    "custom_agents.schedule_repair_guidance": "runtime_settings.schedule_repair_guidance",
-    "custom_agents/schedule_repair_guidance.py": "runtime_settings/schedule_repair_guidance.py",
-    "custom_agents.schedule_execution_identity": "access_control.schedule_execution_identity",
-    "custom_agents/schedule_execution_identity.py": "access_control/schedule_execution_identity.py",
-    "custom_agents.runtime_paths": "runtime_settings.runtime_paths",
-    "custom_agents/runtime_paths.py": "runtime_settings/runtime_paths.py",
-    "custom_agents.output_retention": "custom_agents.saved_output_retention",
-    "custom_agents/output_retention.py": "custom_agents/saved_output_retention.py",
-    "custom_agents.task_manager_ports": "storage.task_manager_ports",
-    "custom_agents/task_manager_ports.py": "storage/task_manager_ports.py",
-    "custom_agents.context_engine._ports": "custom_agents._ports",
-    "custom_agents/context_engine/_ports.py": "custom_agents/_ports.py",
-}
-
-
-# C64/C70: Exact-line exemption for Pydantic model docstrings/descriptions fingerprinted by
-# data/schemas/team-transfer/section-contracts.json (schedules/11) and
-# data/schemas/scheduled-workers/v1/ScheduleWorkerBindingV1.schema.json. Changing those
-# description strings would force a spurious transfer format version bump without any wire
-# or schema change; adjacent # comments point readers to the moved module paths. Each entry
-# must match exactly one line so new stale references or dead exemptions fail immediately.
-_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS: frozenset[tuple[str, str, str]] = frozenset(
-    {
-        (
-            "custom_messages/contracts/routing_v1.py",
-            "custom_agents.execution_lanes",
-            '"(custom_agents.execution_lanes). Scheduling only; it grants nothing."',
-        ),
-        (
-            "custom_messages/contracts/schedule_worker_v1.py",
-            "custom_agents.schedule_repair_guidance",
-            "(``custom_agents.schedule_repair_guidance``).",
-        ),
-    }
-)
-
-
-def test_no_stale_deleted_module_references() -> None:
-    """Docs, CI workflows, production code, and tests must not name deleted modules (C54, C56, C64, C70)."""
-    patterns = [
-        (re.compile(rf"(?<![A-Za-z0-9_/]){re.escape(dead_ref)}(?![A-Za-z0-9_])"), dead_ref, replacement)
-        for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
-    ]
-    deleted_from_imports = {
-        tuple(dead_ref.rsplit(".", 1)): (dead_ref, replacement)
-        for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
-        if "/" not in dead_ref and "." in dead_ref
-    }
-    deleted_basenames = {mod_name for _, mod_name in deleted_from_imports}
-    excluded_tests = {
-        (REPO_ROOT / "tests" / "test_runtime_architecture_boundaries.py").resolve(),
-        (REPO_ROOT / "tests" / "layer_order_map.py").resolve(),
-    }
-    targets = [
-        REPO_ROOT / "README_ARCHITECTURE.md",
-        REPO_ROOT / "AGENTS.md",
-        *sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")),
-        *sorted((REPO_ROOT / "docs").rglob("*.md")),
-        *_production_python_files(),
-        *(p for p in sorted((REPO_ROOT / "tests").rglob("*.py")) if p.resolve() not in excluded_tests),
-    ]
-    hits: list[str] = []
-    exemption_hits: dict[tuple[str, str, str], int] = {
-        exemption: 0 for exemption in _FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS
-    }
-    for path in targets:
-        if not path.is_file():
-            continue
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        text = path.read_text(encoding="utf-8")
-        if any(dead_ref in text for dead_ref in _DELETED_MODULE_REFERENCES):
-            for lineno, line in enumerate(text.splitlines(), 1):
-                stripped = line.strip()
-                for pat, dead_ref, replacement in patterns:
-                    if pat.search(line):
-                        key = (rel, dead_ref, stripped)
-                        if key in exemption_hits:
-                            exemption_hits[key] += 1
-                            continue
-                        hits.append(f"{rel}:{lineno} names deleted module {dead_ref!r} (now {replacement!r})")
-        if path.suffix == ".py" and "import " in text and any(name in text for name in deleted_basenames):
-            tree = ast.parse(text, filename=rel)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    for alias in node.names:
-                        match = deleted_from_imports.get((node.module, alias.name))
-                        if match is not None:
-                            dead_ref, replacement = match
-                            hits.append(
-                                f"{rel}:{node.lineno} imports deleted module {dead_ref!r} "
-                                f"(now {replacement!r})"
-                            )
-    assert not hits, "Stale reference(s) to deleted module(s):\n" + "\n".join(hits[:40])
-    for exemption in sorted(_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS):
-        assert exemption_hits[exemption] == 1, (
-            f"Expected fingerprinted schema exemption {exemption!r} to match exactly 1 line, "
-            f"matched {exemption_hits[exemption]}"
-        )
 

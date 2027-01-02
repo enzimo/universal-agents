@@ -66,9 +66,11 @@ from custom_messages.contracts.mcp_v1 import MCPDiscoveryRequestV1, MCPInvocatio
 from mcp_control import sdk_compat
 from mcp_control.registry import (
     MCPConnectionSource,
+    MCPConnectionStore,
     MCPOperationDefinitionV1,
     brokered_mcp_server_config,
     reconcile_instance_mcp_connections,
+    resolve_mcp_connection_paths,
     resolve_record_source_config,
     validate_mcp_network_target,
 )
@@ -871,3 +873,86 @@ def test_network_policy_allows_only_an_exact_named_private_host(monkeypatch) -> 
             allow_private_networks=False,
             allowed_private_hosts=("crawl4ai",),
         )
+
+
+@pytest.mark.parametrize(
+    "blocked_address",
+    [
+        "169.254.169.254",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "240.0.0.1",
+    ],
+)
+def test_network_policy_always_rejects_link_local_unspecified_reserved_and_multicast(
+    monkeypatch,
+    blocked_address: str,
+) -> None:
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", (blocked_address, 443))],
+    )
+    with pytest.raises(PermissionError, match="link-local|reserved|non-routable"):
+        validate_mcp_network_target(
+            "https://metadata.internal/mcp",
+            allow_loopback=True,
+            allow_private_networks=True,
+            allowed_private_hosts=("metadata.internal",),
+        )
+
+
+def test_network_policy_treats_cgnat_as_non_public_and_handles_ipv6_loopback(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(2, 1, 6, "", ("100.64.0.1", 443))],
+    )
+    with pytest.raises(PermissionError, match="private|non-routable"):
+        validate_mcp_network_target(
+            "https://tailnet-node.example.test/mcp",
+            allow_loopback=False,
+            allow_private_networks=False,
+        )
+    assert validate_mcp_network_target(
+        "https://tailnet-node.example.test/mcp",
+        allow_loopback=False,
+        allow_private_networks=False,
+        allowed_private_hosts=("tailnet-node.example.test",),
+    ) == ("100.64.0.1",)
+    assert validate_mcp_network_target(
+        "https://tailnet-node.example.test/mcp",
+        allow_loopback=False,
+        allow_private_networks=True,
+    ) == ("100.64.0.1",)
+
+    for loopback in ("::1", "::ffff:127.0.0.1"):
+        monkeypatch.setattr(
+            "socket.getaddrinfo",
+            lambda *_args, _addr=loopback, **_kwargs: [(10, 1, 6, "", (_addr, 443))],
+        )
+        with pytest.raises(PermissionError, match="loopback"):
+            validate_mcp_network_target(
+                "https://loop.example.test/mcp",
+                allow_loopback=False,
+                allow_private_networks=True,
+            )
+        assert validate_mcp_network_target(
+            "https://loop.example.test/mcp",
+            allow_loopback=True,
+            allow_private_networks=False,
+        ) == (loopback,)
+
+
+def test_connection_store_rejects_path_traversal_ids(tmp_path) -> None:
+    paths = resolve_mcp_connection_paths(tmp_path / "instance")
+    store = MCPConnectionStore(paths)
+    (paths.root / "outside.json").write_text("{}", encoding="utf-8")
+
+    for bad_id in ("../outside", "sub/conn", "..", ".", "bad\\id", "bad\x00id"):
+        assert store.get(bad_id) is None
+        with pytest.raises(FileNotFoundError):
+            store.require(bad_id)

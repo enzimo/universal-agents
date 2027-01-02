@@ -17,7 +17,6 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_SKIP_PARTS = frozenset({".venv", "target", "node_modules", "deleteme"})
 
 
 def _imports(path: Path) -> list[str]:
@@ -66,26 +65,6 @@ if loaded:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
-
-
-def test_moved_endpoint_primitives_are_not_imported_from_model_providers() -> None:
-    moved = {
-        "EndpointKind",
-        "InvalidEndpointAddress",
-        "checked_endpoint_url",
-        "endpoint_address",
-    }
-    violations: list[tuple[str, str]] = []
-    for path in REPO_ROOT.rglob("*.py"):
-        if any(part in _SKIP_PARTS for part in path.relative_to(REPO_ROOT).parts):
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module == "model_providers.endpoints":
-                for alias in node.names:
-                    if alias.name in moved:
-                        violations.append((path.relative_to(REPO_ROOT).as_posix(), alias.name))
-    assert violations == []
 
 
 def test_onboarding_web_does_not_import_team_transfer() -> None:

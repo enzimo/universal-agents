@@ -79,11 +79,36 @@ export function inferAttachmentKind(fileOrAttachment) {
   return "document";
 }
 
+export function sanitizeAttachmentUrl(value) {
+  const raw = String(value || "").trim();
+  if (!raw) {
+    return "";
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return "";
+    }
+  }
+  if (raw.startsWith("/")) {
+    return raw.startsWith("//") || raw.startsWith("/\\") ? "" : raw;
+  }
+  const schemeMatch = raw.match(/^([A-Za-z][A-Za-z0-9+.-]*):/);
+  if (!schemeMatch) {
+    return "";
+  }
+  const scheme = schemeMatch[1].toLowerCase();
+  return scheme === "https" || scheme === "http" || scheme === "blob" ? raw : "";
+}
+
 export function normalizeAttachmentPayload(attachment) {
   const source = attachment || {};
   const normalizedContentType = normalizeMediaType(
     source.content_type || source.type || ""
   );
+  const safeUrl =
+    sanitizeAttachmentUrl(source.url) || sanitizeAttachmentUrl(source.preview_url);
+  const safePreviewUrl = sanitizeAttachmentUrl(source.preview_url) || safeUrl;
   return {
     attachment_id: String(source.attachment_id || source.id || ""),
     filename: String(source.filename || source.name || "attachment"),
@@ -91,8 +116,8 @@ export function normalizeAttachmentPayload(attachment) {
     kind: inferAttachmentKind({ content_type: normalizedContentType }),
     size_bytes: Number(source.size_bytes || source.size || 0),
     sha256: String(source.sha256 || ""),
-    url: String(source.url || source.preview_url || ""),
-    preview_url: String(source.preview_url || source.url || ""),
+    url: safeUrl,
+    preview_url: safePreviewUrl,
   };
 }
 

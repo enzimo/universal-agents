@@ -671,3 +671,129 @@ def test_start_postgres_passes_max_connections_200(
     assert isinstance(command, list)
     shell_cmd = command[-1]
     assert "-c max_connections=200" in shell_cmd
+
+
+def test_seed_postgres_from_targets_handles_multiple_databases_without_closing_outer_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Seeding multiple Postgres targets must not shadow and close the outer admin cursor/connection."""
+    import psycopg
+    from docker.run_bundle import BundlePostgresTarget, seed_postgres_from_targets
+
+    executed: list[tuple[str, str]] = []
+
+    class _FakeCursor:
+        def __init__(self, dsn: str) -> None:
+            self._dsn = dsn
+            self.closed = False
+
+        def __enter__(self) -> "_FakeCursor":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self.closed = True
+
+        def execute(self, query: object, params: object = None) -> None:
+            if self.closed:
+                raise RuntimeError(f"cursor already closed on {self._dsn}")
+            rendered = query.as_string(None) if hasattr(query, "as_string") else str(query)
+            if params is not None:
+                rendered = f"{rendered} {params}"
+            executed.append((self._dsn, rendered))
+
+        def fetchone(self) -> None:
+            if self.closed:
+                raise RuntimeError(f"cursor already closed on {self._dsn}")
+            return None
+
+    class _FakeConnection:
+        def __init__(self, dsn: str) -> None:
+            self._dsn = dsn
+            self.closed = False
+
+        def __enter__(self) -> "_FakeConnection":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            self.closed = True
+
+        def cursor(self) -> _FakeCursor:
+            if self.closed:
+                raise RuntimeError(f"connection already closed on {self._dsn}")
+            return _FakeCursor(self._dsn)
+
+    monkeypatch.setattr(psycopg, "connect", lambda dsn, **_kw: _FakeConnection(dsn))
+
+    targets = [
+        BundlePostgresTarget(
+            dsn="postgresql://mgr:pw1@127.0.0.1:5432/manager_db",
+            database_name="manager_db",
+            username="mgr",
+            password="pw1",
+        ),
+        BundlePostgresTarget(
+            dsn="postgresql://gw:pw2@127.0.0.1:5432/state_db",
+            database_name="state_db",
+            username="gw",
+            password="pw2",
+        ),
+    ]
+    seed_postgres_from_targets(targets)
+
+    admin_postgres_dsn = "postgresql://postgres@127.0.0.1:5432/postgres"
+    assert (admin_postgres_dsn, 'CREATE DATABASE "manager_db" OWNER "mgr"') in executed
+    assert (admin_postgres_dsn, 'CREATE DATABASE "state_db" OWNER "gw"') in executed
+    assert ("postgresql://postgres@127.0.0.1:5432/manager_db", "CREATE EXTENSION IF NOT EXISTS vector") in executed
+    assert ("postgresql://postgres@127.0.0.1:5432/state_db", "CREATE EXTENSION IF NOT EXISTS vector") in executed
+    assert (targets[0].dsn, "SELECT 1") in executed
+    assert (targets[1].dsn, "SELECT 1") in executed
+
+
+@pytest.mark.parametrize("failing_stage", ["pm_ready", "pg_isready"])
+def test_start_postgres_terminates_process_on_readiness_failure_and_tracks_process_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_stage: str
+) -> None:
+    """start_postgres must pass process to _wait_for_ready and terminate it on any readiness failure."""
+    fake_paths = types.SimpleNamespace(postgres_data=tmp_path / "pgdata")
+    terminated: list[tuple[object, str, float | None]] = []
+    wait_for_ready_kwargs: dict[str, object] = {}
+
+    class _FakeProc:
+        pid = 54321
+
+        def poll(self) -> int | None:
+            return None
+
+    proc = _FakeProc()
+    monkeypatch.setattr(run_bundle_module, "initialize_postgres_data_dir", lambda: None)
+    monkeypatch.setattr(run_bundle_module, "_bundle_paths", lambda: fake_paths)
+    monkeypatch.setattr(run_bundle_module, "_resolve_postgres_binary", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(run_bundle_module, "_postgres_environment", lambda: {"PATH": "/usr/bin"})
+    monkeypatch.setattr(run_bundle_module.subprocess, "Popen", lambda *_a, **_kw: proc)
+    monkeypatch.setattr(
+        run_bundle_module,
+        "terminate_process",
+        lambda process, name, *, timeout_seconds=None: terminated.append((process, name, timeout_seconds)),
+    )
+
+    if failing_stage == "pm_ready":
+        monkeypatch.setattr(
+            run_bundle_module,
+            "_wait_for_postgres_pm_ready",
+            lambda **_kw: (_ for _ in ()).throw(RuntimeError("pm timeout")),
+        )
+    else:
+        monkeypatch.setattr(run_bundle_module, "_wait_for_postgres_pm_ready", lambda **_kw: None)
+
+        def _fail_ready(*_a: object, **kw: object) -> None:
+            wait_for_ready_kwargs.update(kw)
+            raise RuntimeError("pg_isready timeout")
+
+        monkeypatch.setattr(run_bundle_module, "_wait_for_ready", _fail_ready)
+
+    with pytest.raises(RuntimeError, match="timeout"):
+        run_bundle_module.start_postgres()
+
+    assert terminated == [(proc, "postgres", BUNDLE_POSTGRES_SHUTDOWN_TIMEOUT_SECONDS)]
+    if failing_stage == "pg_isready":
+        assert wait_for_ready_kwargs.get("process") is proc

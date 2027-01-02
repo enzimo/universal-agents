@@ -319,6 +319,12 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             lead_host.attach(lead, agent_type="TeamArchitect", definition=DEFINITION, nc=lead_nc, state=("idle", True))
             worker_host.attach(worker, agent_type="Researcher", definition=DEFINITION, nc=worker_nc, state=("idle", True))
             await _until(lambda: worker_id in lead.known_agents.agent_map, timeout=30)
+            # The lead may see the worker before its own session is open. What it sends then waits
+            # for the outbox drainer, which a real host runs and this test leaves out.
+            await _until(
+                lambda: lead_host.host.live.identity.can_sign_at(team=TEAM, agent=lead_id, moment=utc_now()),
+                timeout=30,
+            )
 
             lead_bridge = create_agent_protocol1_work_bridge(
                 team_id=TEAM,
@@ -350,7 +356,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             lead.protocol1.work_bridge = lead_bridge
 
             async def delegate(task_id: str) -> None:
-                await lead_bridge._outbox.enqueue_and_publish(
+                sent = await lead_bridge._outbox.enqueue_and_publish(
                     kind="task.request",
                     team=TEAM,
                     body={
@@ -373,6 +379,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
                     },
                     agent=lead_id,
                 )
+                assert sent.published, sent.reason
                 records.record_published(team_id=TEAM, task_id=task_id, parent_task_id="root", root_task_id="root",
                                          requester_agent_id=lead_id, named_agent_type="Researcher",
                                          target_agent_name="Researcher-1", publish_sequence=None)

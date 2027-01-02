@@ -1870,6 +1870,8 @@ def test_c17_file_write_does_not_hold_sqlite_write_lock_during_disk_copy(
         forget_task_context_keys()
 
 
+@pytest.mark.live
+@pytest.mark.postgres
 def test_c12_postgres_live_upgrade_single_use_and_single_winner() -> None:
     """C12: Real PostgreSQL in-place R1b->R2 upgrade, FOR UPDATE consumption, ON CONFLICT, and single-winner race."""
 

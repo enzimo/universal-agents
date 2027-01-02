@@ -76,9 +76,13 @@ def ensure_agent_query_token_for_launch(
             )
             return False
 
-        if str(existing_file.get(key) or "").strip() or str(existing_file.get(file_key) or "").strip():
-            if existing_file.get(key):
+        existing_val = str(existing_file.get(key) or "").strip()
+        existing_file_val = str(existing_file.get(file_key) or "").strip()
+        if existing_val or existing_file_val:
+            if existing_val:
                 inherited_env[key] = existing_file[key]
+            elif existing_file_val:
+                inherited_env[file_key] = existing_file[file_key]
             return False
         manages_collector_tokens = any(
             str(existing_file.get(tok) or "").strip()

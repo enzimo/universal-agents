@@ -11,9 +11,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
 
 from config_loader import resolve_team_templates_path
+from ua_kernel.yaml_loading import load_yaml
 
 
 def get_team_templates_path(
@@ -40,7 +40,7 @@ def load_team_templates(
     if not path.exists():
         raise ValueError(f"Team templates file does not exist: {path}")
 
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = load_yaml(path.read_text(encoding="utf-8")) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"Team templates file must contain a YAML mapping: {path}")
 

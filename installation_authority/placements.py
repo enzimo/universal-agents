@@ -43,16 +43,18 @@ consumer grants nothing, since every reader's NATS permissions name its own cons
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Optional, Protocol
+from typing import Any, AsyncGenerator, Awaitable, Callable, Iterable, Optional, Protocol
 
 from pydantic import TypeAdapter, ValidationError
 
 from custom_messages.wire.models import AgentId
 from custom_messages.wire.partitions import RELEASED
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import PARTITION_OWNER, PLACEMENT, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
@@ -97,7 +99,7 @@ class PlacementRecords(Protocol):
     """The placement records as ``custom_transport.protocol1.state_records.StateRecords`` reads them."""
 
     def watch(self, record: str, keys: str = ">", *, team: Optional[str] = None,
-              caught_up: Optional[asyncio.Event] = None) -> AsyncIterator[tuple[str, Optional[bytes]]]: ...
+              caught_up: Optional[asyncio.Event] = None) -> AsyncGenerator[tuple[str, Optional[bytes]], None]: ...
 
     async def raw(self, record: str, key: str) -> Optional[tuple[int, bytes]]: ...
 
@@ -187,7 +189,15 @@ class PlacedConsumers:
             try:
                 await self._watch(team, caught_up)
                 raise RuntimeError("the placement watch ended")
-            except Exception:
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                reraise_if_cancelling(
+                    error,
+                    logger=self._logger,
+                    event="placement_watch_cancelled_with_error",
+                    context=f"team={team}",
+                )
                 self._logger.warning("A placement watch stopped; it is opened again in %s seconds. "
                                      "event=placement_watch_failed team=%s", self._retry_seconds, team, exc_info=True)
             finally:
@@ -219,31 +229,38 @@ class PlacedConsumers:
 
     async def _watch_events(
         self, team: str, caught_up: asyncio.Event
-    ) -> AsyncIterator[tuple[str, int, Optional[bytes]]]:
+    ) -> AsyncGenerator[tuple[str, int, Optional[bytes]], None]:
         watch_revisions = getattr(self._records, "watch_revisions", None)
         if watch_revisions is not None:
-            async for key, revision, raw in watch_revisions(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up):
-                yield key, int(revision), raw
+            async with contextlib.aclosing(
+                watch_revisions(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up)
+            ) as changes:
+                async for key, revision, raw in changes:
+                    yield key, int(revision), raw
             return
-        async for key, raw in self._records.watch(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up):
-            yield key, 0, raw
+        async with contextlib.aclosing(
+            self._records.watch(PLACEMENT, f"{team}.*", team=team, caught_up=caught_up)
+        ) as changes:
+            async for key, raw in changes:
+                yield key, 0, raw
 
     async def _watch(self, team: str, caught_up: asyncio.Event) -> None:
         present = self._present[team] = set()
         self._watched = {k: v for k, v in self._watched.items() if k[0] != team}
-        async for key, revision, raw in self._watch_events(team, caught_up):
-            agent = self._agent_of(team, key)
-            if agent is None:
-                continue
-            self._record_watched(team, agent, revision=revision, deleted=(raw is None))
-            if raw is None:
-                present.discard(agent)
-                if caught_up.is_set():  # a deleted key among the first values ended nothing new
-                    await self._guarded(team, agent, "remove", self._end(team, agent))
-                continue
-            present.add(agent)
-            if self._verifies(team, agent, key, raw):
-                await self._guarded(team, agent, "create", self._ensure(team, agent))
+        async with contextlib.aclosing(self._watch_events(team, caught_up)) as events:
+            async for key, revision, raw in events:
+                agent = self._agent_of(team, key)
+                if agent is None:
+                    continue
+                self._record_watched(team, agent, revision=revision, deleted=(raw is None))
+                if raw is None:
+                    present.discard(agent)
+                    if caught_up.is_set():  # a deleted key among the first values ended nothing new
+                        await self._guarded(team, agent, "remove", self._end(team, agent))
+                    continue
+                present.add(agent)
+                if self._verifies(team, agent, key, raw):
+                    await self._guarded(team, agent, "create", self._ensure(team, agent))
 
     async def _sweep_once(self, team: str, caught_up: asyncio.Event) -> None:
         await caught_up.wait()
@@ -477,15 +494,24 @@ class ReleasedPartitionWatcher:
     async def _follow(self, team: str, stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
-                async for key, raw in self._records.watch(PARTITION_OWNER, f"{team}.partition.*", team=team):
-                    if stop.is_set():
-                        return
-                    if raw is None:
-                        continue
-                    await self._handle_record(team, key, raw)
+                async with contextlib.aclosing(
+                    self._records.watch(PARTITION_OWNER, f"{team}.partition.*", team=team)
+                ) as changes:
+                    async for key, raw in changes:
+                        if stop.is_set():
+                            return
+                        if raw is None:
+                            continue
+                        await self._handle_record(team, key, raw)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                reraise_if_cancelling(
+                    error,
+                    logger=self._logger,
+                    event="authority_release_watch_cancelled_with_error",
+                    context=f"team={team}",
+                )
                 self._logger.warning(
                     "Partition release watch failed; reopening in %s seconds. "
                     "event=authority_release_watch_failed team=%s",

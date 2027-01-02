@@ -1,0 +1,147 @@
+{
+  "$id": "https://universal-agents.dev/schemas/scheduled-workers/v1/ScheduleExecutionRecordV1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The schedule's execution identity as saved with its worker policy.\n\nKept beside the binding so a schedule paused with\n``schedule_execution_changed_review_required`` can show what changed.\nIt is evidence for review, never authority.",
+  "properties": {
+    "agent_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Agent Id"
+    },
+    "agent_type": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Agent Type"
+    },
+    "delivery": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "title": "Delivery",
+      "type": "object"
+    },
+    "execution_digest": {
+      "title": "Execution Digest",
+      "type": "string"
+    },
+    "owner": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Owner"
+    },
+    "policy_revision": {
+      "minimum": 1,
+      "title": "Policy Revision",
+      "type": "integer"
+    },
+    "problem_statement": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Problem Statement"
+    },
+    "problem_statement_digest": {
+      "title": "Problem Statement Digest",
+      "type": "string"
+    },
+    "problem_statement_length": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Problem Statement Length",
+      "type": "integer"
+    },
+    "recorded_at_utc": {
+      "format": "date-time",
+      "title": "Recorded At Utc",
+      "type": "string"
+    },
+    "response_route": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Response Route"
+    },
+    "schedule_id": {
+      "title": "Schedule Id",
+      "type": "string"
+    },
+    "task_digest": {
+      "title": "Task Digest",
+      "type": "string"
+    },
+    "task_field_digests": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Task Field Digests",
+      "type": "object"
+    },
+    "team": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Team"
+    },
+    "team_id": {
+      "title": "Team Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schedule_id",
+    "team_id",
+    "policy_revision",
+    "execution_digest",
+    "problem_statement_digest",
+    "task_digest"
+  ],
+  "title": "ScheduleExecutionRecordV1",
+  "type": "object"
+}

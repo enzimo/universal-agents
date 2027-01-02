@@ -214,8 +214,10 @@ def _wind_down_state(**fields) -> wind_down.LeaseLossWindDown:
     )
 
 
-async def _wait_for_exit(agent, timeout=5.0):
-    await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=timeout)
+async def _wait_for_exit(agent):
+    # Only a wind-down that hangs reaches this limit: its own waits are 30 minutes or 0.05 seconds.
+    # A few seconds were too short on a CI host that was building an image at the same time.
+    await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=60.0)
 
 
 # --- contract ---------------------------------------------------------------
@@ -497,7 +499,7 @@ async def test_wind_down_fails_hopeless_timed_wait_immediately_on_wind_down_star
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
-        await _wait_for_exit(agent, timeout=2.0)
+        await _wait_for_exit(agent)
 
     assert agent.exited
     assert agent.protocol1.work_bridge.handbacks() == []
@@ -585,7 +587,7 @@ async def test_wind_down_does_not_early_fail_held_answer_or_person_waits(manager
     # All three finish normally before the 30-minute deadline; worker exits cleanly.
     for task_id in ("held_wait", "person_wait", "setup_wait"):
         manager.complete_task(task_id, start.isoformat())
-    await _wait_for_exit(agent, timeout=2.0)
+    await _wait_for_exit(agent)
 
     assert agent.exited
     agent.send_task_error_response.assert_not_awaited()
@@ -644,7 +646,7 @@ async def test_wind_down_for_another_contract_fails_hopeless_timed_wait_immediat
             reason="Its process runs another message contract than its installation.",
             cause=WIND_DOWN_OTHER_CONTRACT,
         )
-        await _wait_for_exit(agent, timeout=2.0)
+        await _wait_for_exit(agent)
 
     assert agent.exited
     agent.send_task_error_response.assert_awaited_once()
@@ -708,7 +710,7 @@ async def test_wind_down_for_another_contract_fails_late_timed_wait_naming_that_
             reason="Its process runs another message contract than its installation.",
             cause=WIND_DOWN_OTHER_CONTRACT,
         )
-        await _wait_for_exit(agent, timeout=2.0)
+        await _wait_for_exit(agent)
 
     assert agent.exited
     agent.send_task_error_response.assert_awaited_once()
@@ -778,7 +780,7 @@ async def test_c06_discard_steering_failure_after_saved_fail_still_notifies_requ
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="wind_down_reason", cause=cause)
-        await _wait_for_exit(agent, timeout=2.0)
+        await _wait_for_exit(agent)
 
     assert agent.exited
     assert stop_requests == [("early_parent", "early_child")]
@@ -804,7 +806,7 @@ async def test_c06_discard_steering_failure_after_saved_fail_still_notifies_requ
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent2, reason="wind_down_reason", cause=cause)
-        await _wait_for_exit(agent2, timeout=2.0)
+        await _wait_for_exit(agent2)
 
     assert agent2.exited
     notified_ids = {call.args[0].task_id for call in agent2.send_task_error_response.await_args_list}
@@ -860,7 +862,7 @@ async def test_wind_down_leaves_a_taken_over_timed_wait_alone_without_answering_
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
-        await _wait_for_exit(agent, timeout=5.0)
+        await _wait_for_exit(agent)
 
     assert agent.exited
     agent.send_task_error_response.assert_not_awaited()

@@ -8,6 +8,7 @@ from assistant_gateway.inbound_attachments import (
     AttachmentValidationError,
     InboundAttachmentStoragePolicy,
     check_inbound_attachment_bytes,
+    safe_attachment_session_dir_name,
     sanitize_attachment_filename,
     store_inbound_attachment_bytes_with_policy,
 )
@@ -94,3 +95,27 @@ def test_an_upload_is_saved_under_the_name_type_and_kind_its_check_gives(
 def test_sanitize_attachment_filename_blocks_hidden_and_weird_names() -> None:
     assert sanitize_attachment_filename("../../.env") == "attachment.env"
     assert sanitize_attachment_filename("my<>file?.txt") == "my_file_.txt"
+
+
+@pytest.mark.parametrize("session_key", ["..", ".", "...", " .. ", "a\\..\\b", "a\x00b"])
+def test_store_inbound_attachment_never_escapes_cache_dir_for_traversal_session_keys(
+    tmp_path: Path, session_key: str
+) -> None:
+    policy = _policy(tmp_path, max_file_bytes=1024)
+    dir_name = safe_attachment_session_dir_name(session_key)
+    assert dir_name not in {"", ".", ".."}
+    assert "/" not in dir_name and "\\" not in dir_name and "\x00" not in dir_name
+
+    stored = store_inbound_attachment_bytes_with_policy(
+        data=b"hello",
+        filename="note.txt",
+        content_type="text/plain",
+        policy=policy,
+        session_key=session_key,
+        conversation_id=None,
+    )
+
+    cache_root = policy.cache_dir.resolve()
+    assert stored.local_path.is_relative_to(cache_root)
+    assert stored.local_path.parent != cache_root
+    assert stored.local_path.read_bytes() == b"hello"

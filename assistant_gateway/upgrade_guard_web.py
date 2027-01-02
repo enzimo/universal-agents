@@ -32,6 +32,7 @@ from runtime_settings.upgrade_policy import (
     MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION,
     build_upgrade_required_warning,
 )
+from ua_kernel.yaml_loading import load_yaml
 
 LOGGER = logging.getLogger(__name__)
 
@@ -84,7 +85,7 @@ def resolve_splash_bind_target(
 
     raw_data: dict[str, Any] = {}
     try:
-        loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        loaded = load_yaml(config_path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             raw_data = loaded
     except (OSError, yaml.YAMLError):

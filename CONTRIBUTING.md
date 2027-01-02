@@ -82,8 +82,7 @@ depend on review.
 
 ## Development setup
 
-Use Python 3.13 and the repository virtual environment. Python 3.12 remains the
-supported fallback for experimental native installs:
+Use Python 3.13 and the repository virtual environment:
 
 ```bash
 python3 -m venv .venv
@@ -94,7 +93,7 @@ python3 -m venv .venv
 `requirements.lock.txt`. `requirements-dev.txt` adds documentation, tests, lint,
 typing, and audit tools. Its generated lock constrains shared packages to the
 runtime lock, so verification exercises the production versions. CI also installs
-only the runtime lock into a fresh environment on Python 3.12 and 3.13, checks the
+only the runtime lock into a fresh environment on Python 3.13, checks the
 installed graph, and exercises entry-point imports, configuration, and SQLite.
 
 Both Dockerfiles build documentation in the disposable `user-docs-builder` stage
@@ -292,8 +291,11 @@ Live storage validation logs and saved reports use this same helper.
 The PostgreSQL tests are the ones marked `postgres`: the knowledge store tests
 and the PostgreSQL variants of the storage, runtime recovery, snapshot and
 schedule-worker transaction tests. The CI PostgreSQL job runs exactly that
-marker, so a new PostgreSQL variant must carry it next to `live`
-(`tests/test_ci_workflows.py` fails otherwise). Run them against an isolated
+marker, and the hermetic `fast` and `upgrade` profiles in `scripts/run_tests.sh`
+exclude both `postgres` and `nats` alongside `live` and `external`. Every new
+PostgreSQL test must carry both `live` and `postgres` markers
+(`tests/postgres_marker_guard.py`, invoked by `tests/conftest.py`, refuses
+collection otherwise). Run them against an isolated
 database created with UTF-8 encoding; on a `SQL_ASCII` database psycopg returns
 bytes and most of them fail:
 
@@ -536,9 +538,9 @@ Apache License 2.0.
 
 ## Local CI runners
 
-Security coverage runs the hermetic test profile. Tests marked `live` or
-`external` need their dedicated service jobs; the NATS job starts a broker
-before running live message and permission tests.
+The fast profile runs the hermetic tests, the security tests among them. Tests
+marked `live` or `external` need their dedicated service jobs; the NATS job starts
+a broker before running live message and permission tests.
 
 All workflows select the local Linux runner, including audits, docs, and publishing. Install the reviewed job hooks before enabling its labels. Dependencies, build output, and job Docker resources are reclaimed after each job; failed cleanup blocks the next job. [Local CI](docs/LOCAL_CI.md) describes the shared Windows, macOS, and WSL 2 hosts and their setup. The runtime remains a Linux container on all three host platforms.
 

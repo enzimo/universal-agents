@@ -983,3 +983,70 @@ async def test_f18_polish_pull_runner_recover_closed_consumer_info_unsubscribe_a
     finally:
         nats_pull_module._ERROR_BACKOFF_SECONDS = orig_backoff
     assert isinstance(runner2._connection_closed_error, ConnectionClosedError)
+
+
+def test_strip_url_credentials_and_safe_server_label_handle_malformed_urls() -> None:
+    from urllib.parse import urlsplit
+
+    from custom_transport.nats_adapter import _safe_server_label, _strip_url_credentials
+
+    assert _strip_url_credentials("nats://user:secret@127.0.0.1:4222") == "nats://127.0.0.1:4222"
+    assert _strip_url_credentials("nats://user:secret@host:badport") == "unknown"
+    assert _strip_url_credentials("nats://[bad") == "unknown"
+    assert _strip_url_credentials(urlsplit("nats://user:secret@host:99999")) == "unknown"
+
+    bad_nc = SimpleNamespace(connected_url=urlsplit("nats://user:secret@host:badport"))
+    label = _safe_server_label(bad_nc, ["nats://user:secret@host:badport", "tls://127.0.0.1:4222"])
+    assert "secret" not in label
+    assert label == "unknown,tls://127.0.0.1:4222"
+
+
+def test_tls_policy_config_renderers_reject_half_mtls_and_control_newlines(tmp_path) -> None:
+    from custom_transport.tls_policy import (
+        render_federation_leaf_remote_block,
+        render_hub_tls_leafnode_block,
+        render_remote_leaf_server_config,
+    )
+
+    ca = tmp_path / "ca.pem"
+    cert = tmp_path / "client.pem"
+    key = tmp_path / "client.key"
+
+    with pytest.raises(ValueError, match="Both client_cert_file and client_key_file"):
+        render_remote_leaf_server_config(
+            hub_leaf_url="tls://hub.example.test:7422",
+            ca_file=ca,
+            client_cert_file=cert,
+        )
+    with pytest.raises(ValueError, match="Both client_cert_file and client_key_file"):
+        render_remote_leaf_server_config(
+            hub_leaf_url="tls://hub.example.test:7422",
+            ca_file=ca,
+            client_key_file=key,
+        )
+    with pytest.raises(ValueError, match="Both client_cert_file and client_key_file"):
+        render_federation_leaf_remote_block(
+            peer_leaf_url="tls://peer.example.test:7422",
+            ca_file=ca,
+            client_cert_file=cert,
+        )
+    with pytest.raises(ValueError, match="Both client_cert_file and client_key_file"):
+        render_federation_leaf_remote_block(
+            peer_leaf_url="tls://peer.example.test:7422",
+            ca_file=ca,
+            client_key_file=key,
+        )
+
+    for bad_name in ("leaf\nport: 9999", "leaf\rport: 9999", "leaf\x00name"):
+        with pytest.raises(ValueError, match="newline or NUL"):
+            render_remote_leaf_server_config(
+                hub_leaf_url="tls://hub.example.test:7422",
+                ca_file=ca,
+                server_name=bad_name,
+            )
+    with pytest.raises(ValueError, match="newline or NUL"):
+        render_hub_tls_leafnode_block(
+            cert_file=cert,
+            key_file=key,
+            leaf_listen_host="0.0.0.0\nverify: false",
+        )

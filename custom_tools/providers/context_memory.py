@@ -17,6 +17,10 @@ from custom_agents.context_engine.topic_state import (
 )
 from custom_agents.conversation_compaction.synopsis import build_manual_epoch_summary_json
 from custom_agents.conversation_compaction.watermark_policy import contiguous_completed_prefix
+from custom_agents.dream_recall_tools import (
+    enrich_search_past_threads_with_dream_topics,
+    recall_topic_history_for_agent,
+)
 from custom_agents.saved_output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_agents.turn_provenance import neutralize_fence_tags, peek_unpersisted_taint
 from custom_agents.verified_sender import sanitize_single_line_metadata
@@ -392,12 +396,25 @@ def search_past_threads(
         if tainted_cid:
             tainted_ids.append(tainted_cid)
 
+    dream_topics, tainted_topic_ids = enrich_search_past_threads_with_dream_topics(
+        agent,
+        owner_canonical_user_id=current_owner,
+        query=str(query or ""),
+        tags=tag_list,
+        cards=cards,
+        limit=min(safe_limit, 5),
+    )
+
     payload: dict[str, Any] = {
         "returned": len(cards),
-        "external_content_tainted": bool(tainted_ids),
+        "external_content_tainted": bool(tainted_ids or tainted_topic_ids),
         "tainted_conversation_ids": tainted_ids,
         "threads": cards,
     }
+    if dream_topics:
+        payload["dream_topics"] = dream_topics
+    if tainted_topic_ids:
+        payload["tainted_topic_ids"] = tainted_topic_ids
     if scan_truncated:
         payload["scan_truncated"] = True
         payload["scanned_count"] = scanned_count
@@ -411,6 +428,41 @@ def search_past_threads(
             "Archive state is tracked on Web Chat sessions rather than agent conversation records, "
             "so results may include archived threads."
         )
+    return json.dumps(payload, default=str)
+
+
+@tool
+def recall_topic_history(
+    topic_id: str = "",
+    query: str = "",
+    include_superseded: bool = True,
+    include_retracted: bool = True,
+    include_dormant: bool = True,
+    changed_since: str = "",
+    limit: int = 5,
+) -> str:
+    """Recall a verified person's longitudinal personal topic history, decisions, episodes, and linked changes.
+
+    TeamLead-only read-only tool. Resolves ``merged_into_topic_id`` redirects, enforces
+    private ownership and active standing, propagates external-content taint, and reports
+    per-resource authorized ``changed_since`` deltas for explicitly linked records updated
+    after ``changed_since`` (or the topic's ``last_active_at_utc``).
+    """
+    agent = get_agent_ref()
+    if agent is None:
+        return json.dumps({"error": "Agent reference not set"})
+    current_owner = _current_private_history_owner(agent)
+    payload = recall_topic_history_for_agent(
+        agent,
+        owner_canonical_user_id=current_owner,
+        topic_id=topic_id,
+        query=query,
+        include_superseded=include_superseded,
+        include_retracted=include_retracted,
+        include_dormant=include_dormant,
+        changed_since=changed_since,
+        limit=limit,
+    )
     return json.dumps(payload, default=str)
 
 
@@ -1516,6 +1568,7 @@ CONVERSATIONS_PROVIDER = ToolProvider(
         get_conversation_summary,
         get_conversation_turns,
         search_past_threads,
+        recall_topic_history,
         create_focused_conversation,
         get_conversation_context_slice,
         list_pending_after_action_reports,

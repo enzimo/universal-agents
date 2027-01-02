@@ -47,9 +47,12 @@ def resolve_telemetry_binary(
         )
 
     if allow_path_lookup:
+        # When an explicit ``env`` mapping omits PATH, pass ``""`` so
+        # ``shutil.which`` does not fall back to the ambient process PATH.
+        path_value = source.get("PATH") if env is None else (source.get("PATH") or "")
         discovered = shutil.which(
             UA_TELEMETRY_BINARY_NAME,
-            path=source.get("PATH"),
+            path=path_value,
         )
         if discovered:
             return Path(discovered).resolve()

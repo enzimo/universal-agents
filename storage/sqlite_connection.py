@@ -1,8 +1,21 @@
 """Shared SQLite connection configuration for repository-owned stores.
 
-Repositories open one short-lived connection per call, from several processes
-(gateway, manager, workers, broker) against the same database file. Two SQLite
-behaviors made that pattern block callers for seconds:
+Repositories ask for one short-lived connection per call, from several processes
+(gateway, manager, workers, broker) against the same database file. Some SQLite
+behaviors make that pattern slow or block callers:
+
+- A new connection reads and parses the file's whole schema before its first
+  statement. The manager database has over 500 tables and indexes, so an open
+  cost about 1.3 ms of CPU, against 4 microseconds for a query on a connection
+  already open, and one chat message made the team lead open over 200. So,
+  like the PostgreSQL connections, a caller gets a ``SqliteConnection`` of its
+  own, and closing it keeps the connection underneath for the process's next
+  open of the same file (``_keep_idle``, at most ``IDLE_CONNECTIONS`` in all).
+  The closed object never works again, whoever uses the connection next. Open
+  cursors are closed first, so an idle connection holds no read snapshot or
+  lock. The connection is really closed instead when its block failed, a
+  transaction was left open, a statement changed a connection setting, or the
+  file at that path is no longer the one it opened.
 
 - When the last open connection to a file closes, SQLite by default
   checkpoints the whole write-ahead log (WAL) into the database and deletes it
@@ -121,17 +134,23 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 from pathlib import Path
 
 from .sql_dialect import SQLITE
 from .read_only import repositories_are_read_only
 
 
-DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 2500
+# Wait long enough for multi-process synchronous=FULL writer bursts on slower
+# disks (e.g. 8 concurrent agent processes committing across ~0.5-0.7 s disk
+# flushes) instead of failing prematurely under SQLite's non-FIFO busy polling.
+# Uncontended calls pay no wait, and waits >= SLOW_SQLITE_OPERATION_SECONDS
+# still log warnings.
+DEFAULT_SQLITE_BUSY_TIMEOUT_MS = 30_000
 # How every connection commits once the file is in WAL mode (module docstring):
 # a commit is on the disk before it returns.
 SQLITE_SYNCHRONOUS = "FULL"
@@ -168,6 +187,14 @@ DEFAULT_SQLITE_WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
 HELD_OPEN_DATABASES = 32
 _HELD_OPEN: "OrderedDict[str, sqlite3.Connection]" = OrderedDict()
 _HELD_OPEN_LOCK = threading.Lock()
+# Connections kept for the next open (module docstring), newest last, each with
+# what an open must ask for to get it.
+IDLE_CONNECTIONS = 16
+_IDLE: "list[tuple[_IdleKey, sqlite3.Connection]]" = []
+_IDLE_LOCK = threading.Lock()
+_FORKED_AWAY: "list[tuple[_IdleKey, sqlite3.Connection]]" = []
+# How many cursors a connection remembers before it forgets the ones already gone.
+_REMEMBERED_CURSORS = 256
 # An open or statement slower than this is logged (module docstring).
 SLOW_SQLITE_OPERATION_SECONDS = 1.0
 # How often a statement runs at most when SQLite reports that the schema
@@ -208,88 +235,188 @@ class SqliteCompactionResult:
     duration_seconds: float = 0.0
 
 
-@lru_cache(maxsize=2)
-def _owned_connection_type(connection_type: type) -> type:
-    # Subclass the SQLite connection type directly without wrapping its API.
-    class OwnedConnection(connection_type):
-        """A repository transaction scope also owns the connection lifetime."""
+@dataclass(frozen=True)
+class _IdleKey:
+    """What an open must have in common with an earlier one to reuse its connection."""
 
-        dialect = SQLITE
+    db_path: str
+    file_identity: tuple[int, int]
+    synchronous_level: str
+    busy_timeout_ms: int
+    # A forked child must not use the connections its parent opened.
+    pid: int
 
-        def begin_write(self):
-            self.execute("BEGIN IMMEDIATE")
 
-        def execute(self, sql: str, parameters: Any = (), /) -> Any:
-            started = time.perf_counter()
-            if _writes(sql):
-                # Noted before running: a statement that fails part way is
-                # flushed for nothing, never left out (_note_unflushed).
-                self.wrote = True
-            level = getattr(self, "synchronous_level", "")
-            unflushed_setup = bool(level) and not self.in_transaction and _is_schema_setup(sql)
-            try:
-                if unflushed_setup:
-                    # Schema setup re-runs at every start, so it needs no flush
-                    # (module docstring); the next flushed commit covers it.
-                    super().execute(f"PRAGMA synchronous={DEFERRED_FLUSH_SYNCHRONOUS}")
-                return _execute_with_schema_retry(
-                    super().execute, sql, parameters, db_path=getattr(self, "slow_log_path", "")
-                )
-            finally:
-                if unflushed_setup:
-                    super().execute(f"PRAGMA synchronous={level}")
-                _log_if_slow(
-                    getattr(self, "slow_log_path", ""),
-                    "statement",
-                    time.perf_counter() - started,
-                    statement=str(sql),
-                )
+class SqliteConnection:
+    """One caller's use of a SQLite connection: a transaction scope that also ends the use.
 
-        def commit(self) -> None:
-            started = time.perf_counter()
-            try:
-                super().commit()
-            finally:
-                _log_if_slow(getattr(self, "slow_log_path", ""), "commit", time.perf_counter() - started)
-            self._note_unflushed()
+    Leaving ``with`` commits (or rolls back) and closes. Only the thread that
+    opened it may use it, and nothing may after it is closed.
+    """
 
-        def close(self) -> None:
-            # Autocommitted statements (a CREATE TABLE outside a transaction)
-            # never pass through commit(), so closing notes them too, once:
-            # a closed connection cannot report its changes.
-            if not getattr(self, "closed_by_owner", False):
-                self.closed_by_owner = True
-                self._note_unflushed()
-            super().close()
+    dialect = SQLITE
+    OperationalError = sqlite3.OperationalError
+    ProgrammingError = sqlite3.ProgrammingError
+    IntegrityError = sqlite3.IntegrityError
 
-        def _note_unflushed(self) -> None:
-            path = getattr(self, "unflushed_path", "")
-            if path and (getattr(self, "wrote", False) or self.total_changes):
-                _note_unflushed_commit(path)
+    def __init__(
+        self,
+        raw: sqlite3.Connection,
+        *,
+        db_path: str = "",
+        idle_key: _IdleKey | None = None,
+        synchronous_level: str = "",
+        unflushed_path: str = "",
+    ) -> None:
+        self._raw: sqlite3.Connection | None = raw
+        self._thread = threading.get_ident()
+        self._db_path = db_path
+        self._idle_key = idle_key
+        self.synchronous_level = synchronous_level
+        self.unflushed_path = unflushed_path
+        self._wrote = False
+        self._changes_before = raw.total_changes
+        self._cursors: list[weakref.ref[sqlite3.Cursor]] = []
 
-        def __exit__(self, exc_type, exc, traceback):
-            started = time.perf_counter()
-            try:
-                # Commits (or rolls back) the transaction the block left open.
-                return super().__exit__(exc_type, exc, traceback)
-            finally:
-                _log_if_slow(
-                    getattr(self, "slow_log_path", ""),
-                    "commit" if exc_type is None else "rollback",
-                    time.perf_counter() - started,
-                )
-                self.close()
+    def _use(self) -> sqlite3.Connection:
+        raw = self._raw
+        if raw is None:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if threading.get_ident() != self._thread:
+            raise sqlite3.ProgrammingError("A SQLite connection can only be used in the thread that opened it.")
+        return raw
 
-        def iterate(self, query, params=(), *, batch_size=256):
-            """Read a query without materializing all candidate rows in Python."""
-            cursor = self.execute(query, params)
-            try:
-                while rows := cursor.fetchmany(batch_size):
-                    yield from rows
-            finally:
+    def _remember(self, cursor: sqlite3.Cursor) -> sqlite3.Cursor:
+        if self._idle_key is not None:
+            if len(self._cursors) >= _REMEMBERED_CURSORS:
+                self._cursors = [reference for reference in self._cursors if reference() is not None]
+            self._cursors.append(weakref.ref(cursor))
+        return cursor
+
+    @property
+    def row_factory(self) -> Any:
+        return self._use().row_factory
+
+    @row_factory.setter
+    def row_factory(self, factory: Any) -> None:
+        self._use().row_factory = factory
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._use().in_transaction
+
+    @property
+    def total_changes(self) -> int:
+        return self._use().total_changes - self._changes_before
+
+    def cursor(self) -> sqlite3.Cursor:
+        # What a bare cursor runs is not seen here, so assume it writes and
+        # changes the connection.
+        self._wrote = True
+        self._idle_key = None
+        return self._use().cursor()
+
+    def begin_write(self) -> None:
+        self.execute("BEGIN IMMEDIATE")
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        raw = self._use()
+        started = time.perf_counter()
+        if _writes(sql):
+            # Noted before running: a statement that fails part way is
+            # flushed for nothing, never left out (_note_unflushed).
+            self._wrote = True
+            if _changes_connection(sql):
+                self._idle_key = None
+        level = self.synchronous_level
+        unflushed_setup = bool(level) and not raw.in_transaction and _is_schema_setup(sql)
+        try:
+            if unflushed_setup:
+                # Schema setup re-runs at every start, so it needs no flush
+                # (module docstring); the next flushed commit covers it.
+                raw.execute(f"PRAGMA synchronous={DEFERRED_FLUSH_SYNCHRONOUS}")
+            return self._remember(_execute_with_schema_retry(raw.execute, sql, parameters, db_path=self._db_path))
+        finally:
+            if unflushed_setup:
+                raw.execute(f"PRAGMA synchronous={level}")
+            _log_if_slow(self._db_path, "statement", time.perf_counter() - started, statement=str(sql))
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
+        raw = self._use()
+        self._wrote = True
+        return self._remember(raw.executemany(sql, parameters))
+
+    def executescript(self, script: str, /) -> sqlite3.Cursor:
+        raw = self._use()
+        self._wrote = True
+        # A script can hold any statement, also ones that change the connection.
+        self._idle_key = None
+        return raw.executescript(script)
+
+    def commit(self) -> None:
+        raw = self._use()
+        started = time.perf_counter()
+        try:
+            raw.commit()
+        finally:
+            _log_if_slow(self._db_path, "commit", time.perf_counter() - started)
+        self._note_unflushed()
+
+    def rollback(self) -> None:
+        self._use().rollback()
+
+    def close(self) -> None:
+        """End this use; closing again does nothing."""
+
+        if self._raw is None:
+            return
+        raw = self._use()
+        # Autocommitted statements (a CREATE TABLE outside a transaction)
+        # never pass through commit(), so closing notes them too.
+        self._note_unflushed()
+        self._raw = None
+        for reference in self._cursors:
+            cursor = reference()
+            if cursor is not None:
+                # A half-read query holds a snapshot, which keeps the WAL from being reused.
                 cursor.close()
+        self._cursors = []
+        if self._idle_key is None or raw.in_transaction or not _keep_idle(self._idle_key, raw):
+            raw.close()
 
-    return OwnedConnection
+    def _note_unflushed(self) -> None:
+        if self.unflushed_path and (self._wrote or self.total_changes):
+            _note_unflushed_commit(self.unflushed_path)
+
+    def __enter__(self) -> SqliteConnection:
+        self._use()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> Literal[False]:
+        started = time.perf_counter()
+        if exc_type is not None:
+            self._idle_key = None  # Its state after a failure is unknown.
+        try:
+            # Commits (or rolls back) the transaction the block left open.
+            self._use().__exit__(exc_type, exc, traceback)
+            return False
+        finally:
+            _log_if_slow(
+                self._db_path,
+                "commit" if exc_type is None else "rollback",
+                time.perf_counter() - started,
+            )
+            self.close()
+
+    def iterate(self, query: str, params: Any = (), *, batch_size: int = 256) -> Iterator[Any]:
+        """Read a query without materializing all candidate rows in Python."""
+
+        cursor = self.execute(query, params)
+        try:
+            while rows := cursor.fetchmany(batch_size):
+                yield from rows
+        finally:
+            cursor.close()
 
 
 def connect_sqlite(
@@ -299,7 +426,7 @@ def connect_sqlite(
     row_factory: Any | None = None,
     busy_timeout_ms: int = DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
     defer_flush: bool = False,
-) -> sqlite3.Connection:
+) -> SqliteConnection:
     """Open a connection closed by its transaction context or explicit owner.
 
     Reusing a connection after leaving ``with`` is intentionally unsupported.
@@ -316,47 +443,120 @@ def connect_sqlite(
     started = time.perf_counter()
     if repositories_are_read_only():
         # Do not create a file, switch journal mode, or open a held writer.
-        conn = sqlite3.connect(
+        raw = sqlite3.connect(
             Path(db_path).resolve().as_uri() + "?mode=ro",
             uri=True,
             timeout=normalized_timeout_ms / 1000.0,
-            factory=_owned_connection_type(sqlite3.Connection),
         )
-        conn.row_factory = row_factory
-        conn.execute("PRAGMA query_only=ON")
-        return conn
-    conn = sqlite3.connect(
+        try:
+            raw.row_factory = row_factory
+            raw.execute("PRAGMA query_only=ON")
+        except BaseException:
+            raw.close()
+            raise
+        return SqliteConnection(raw)
+    is_wal_file = _should_enable_wal(db_path)
+    deferred = defer_flush and _FLUSHES_DEFERRED and is_wal_file
+    level = DEFERRED_FLUSH_SYNCHRONOUS if deferred else SQLITE_SYNCHRONOUS
+    unflushed_path = os.path.realpath(db_path) if deferred else ""
+    idle_key = _idle_key(db_path, level, normalized_timeout_ms) if is_wal_file else None
+    kept = _take_idle(idle_key) if idle_key is not None else None
+    if kept is not None:
+        kept.row_factory = row_factory
+        return SqliteConnection(
+            kept, db_path=db_path, idle_key=idle_key, synchronous_level=level, unflushed_path=unflushed_path
+        )
+    raw = sqlite3.connect(
         db_path,
         timeout=normalized_timeout_ms / 1000.0,
-        factory=_owned_connection_type(sqlite3.Connection),
+        # SqliteConnection checks the thread: a kept connection moves to the
+        # thread that opens the file next.
+        check_same_thread=False,
     )
     try:
         if row_factory is not None:
-            conn.row_factory = row_factory
+            raw.row_factory = row_factory
         configure_sqlite_connection(
-            conn,
+            raw,
             db_path=db_path,
             logger=logger,
             busy_timeout_ms=normalized_timeout_ms,
             operational_error_type=sqlite3.OperationalError,
         )
+        if deferred:
+            raw.execute(f"PRAGMA synchronous={DEFERRED_FLUSH_SYNCHRONOUS}")
     except BaseException:
-        conn.close()
+        raw.close()
         raise
     finally:
         _log_if_slow(db_path, "open", time.perf_counter() - started, logger=logger)
-    conn.synchronous_level = SQLITE_SYNCHRONOUS
-    if defer_flush and _FLUSHES_DEFERRED and _should_enable_wal(db_path):
-        conn.execute(f"PRAGMA synchronous={DEFERRED_FLUSH_SYNCHRONOUS}")
-        conn.synchronous_level = DEFERRED_FLUSH_SYNCHRONOUS
-        conn.unflushed_path = os.path.realpath(db_path)
-    # Set after configuring, so the open's own statements count once, as the
-    # open, and its PRAGMAs do not count as writes.
-    conn.slow_log_path = db_path
-    conn.wrote = False
-    if _should_enable_wal(db_path):
+    if is_wal_file:
         _hold_open(db_path, logger=logger, busy_timeout_ms=normalized_timeout_ms)
-    return conn
+        # Asked again: this open may have just created the file.
+        idle_key = _idle_key(db_path, level, normalized_timeout_ms)
+    return SqliteConnection(
+        raw, db_path=db_path, idle_key=idle_key, synchronous_level=level, unflushed_path=unflushed_path
+    )
+
+
+def _idle_key(db_path: str, synchronous_level: str, busy_timeout_ms: int) -> _IdleKey | None:
+    """The key for the file at this path now; None when there is none."""
+
+    try:
+        found = os.stat(db_path)
+    except OSError:
+        return None
+    return _IdleKey(str(db_path), (found.st_dev, found.st_ino), synchronous_level, busy_timeout_ms, os.getpid())
+
+
+def _take_idle(key: _IdleKey) -> sqlite3.Connection | None:
+    """The newest kept connection for this file and these settings, if there is one."""
+
+    with _IDLE_LOCK:
+        for index in range(len(_IDLE) - 1, -1, -1):
+            if _IDLE[index][0] == key:
+                return _IDLE.pop(index)[1]
+    return None
+
+
+def _keep_idle(key: _IdleKey, raw: sqlite3.Connection) -> bool:
+    """Keep a connection for the next open; False when its file was replaced or this is a forked child."""
+
+    if _idle_key(key.db_path, key.synchronous_level, key.busy_timeout_ms) != key:
+        return False
+    with _IDLE_LOCK:
+        _IDLE.append((key, raw))
+        oldest = _IDLE.pop(0)[1] if len(_IDLE) > IDLE_CONNECTIONS else None
+    if oldest is not None:
+        oldest.close()
+    return True
+
+
+def _forget_idle_after_fork() -> None:
+    """In a forked child, drop the parent's connections without closing them.
+
+    SQLite connections must not cross a fork, and closing one in the child can
+    release the parent's file locks.
+    """
+
+    global _IDLE_LOCK
+    _IDLE_LOCK = threading.Lock()
+    _FORKED_AWAY.extend(_IDLE)
+    _IDLE.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_idle_after_fork)
+
+
+def close_idle_connections() -> None:
+    """Really close every kept connection."""
+
+    with _IDLE_LOCK:
+        kept = [raw for _key, raw in _IDLE]
+        _IDLE.clear()
+    for raw in kept:
+        raw.close()
 
 
 def _hold_open(db_path: str, *, logger: logging.Logger | None, busy_timeout_ms: int) -> None:
@@ -445,8 +645,9 @@ def held_open_databases() -> list[str]:
 
 
 def close_held_open_databases() -> None:
-    """Close every held connection (tests, and a caller about to replace database files)."""
+    """Close every held and kept connection (tests, and a caller about to replace database files)."""
 
+    close_idle_connections()
     with _HELD_OPEN_LOCK:
         held = list(_HELD_OPEN.values())
         _HELD_OPEN.clear()
@@ -503,6 +704,13 @@ def _writes(sql: Any) -> bool:
     if first == "PRAGMA":
         return "=" in text
     return first not in _NON_WRITING_STATEMENTS
+
+
+def _changes_connection(sql: Any) -> bool:
+    """Whether a writing statement leaves something behind on its connection rather than in the file."""
+
+    words = str(sql).upper().split(None, 2)[:2]
+    return words[0] in {"PRAGMA", "ATTACH", "DETACH"} or (words[0] == "CREATE" and words[-1] in {"TEMP", "TEMPORARY"})
 
 
 def _is_schema_setup(sql: Any) -> bool:

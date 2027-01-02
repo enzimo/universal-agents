@@ -1856,9 +1856,15 @@ async def test_gateway_interactive_submission_clarification_and_guidance_carry_k
 
     class _FakeResponses:
         async def await_terminal_response(
-            self, *, correlation_id: str, session_key: str, query_handler: Any, response_task_id: str
+            self,
+            *,
+            correlation_id: str,
+            session_key: str,
+            query_handler: Any,
+            response_task_id: str,
+            commit_terminal_response: Any = None,
         ) -> GatewayResponse:
-            del session_key, query_handler
+            del session_key, query_handler, commit_terminal_response
             return GatewayResponse(
                 correlation_id=correlation_id,
                 conversation_id="conv_1",

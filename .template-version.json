@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "template_version": "1.0.0",
+  "template_version": "1.1.1",
   "template_repo": "https://github.com/enzimo/agentic_project_template",
   "template_branch": "main",
   "check_interval_hours": 48,
-  "template_commit": "5c5953ad80cd03700e3ab3c23efbb56a46b313d4",
+  "template_commit": "a80d09587ba8eb3e9470b0adfb655fbe42efccc4",
   "excluded_files": [
     "TODO.md",
     "tests/test_check_personal_details.py"
@@ -33,6 +33,7 @@
     ],
     "starter": [
       "GOTCHAS.md",
+      "LICENSE",
       "QUICKSTART.md",
       "README.md",
       "TODO.md"

@@ -49,8 +49,10 @@ def roster_agent_types_from_yaml(roster_path: Path, *, label: str | None = None)
         return []
     import yaml
 
+    from ua_kernel.yaml_loading import load_yaml
+
     try:
-        raw = yaml.safe_load(roster_path.read_text(encoding="utf-8"))
+        raw = load_yaml(roster_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise Protocol1IdCheckFailed(f"The team roster {roster_path} could not be read: {exc}") from exc
     if not isinstance(raw, dict):

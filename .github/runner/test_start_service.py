@@ -57,7 +57,7 @@ class ServiceTests(unittest.TestCase):
         ) as docker:
             start_service.start("nats", str(config))
         args = list(docker.call_args.args)
-        image = args.index("nats:2.15.1-alpine")
+        image = args.index("nats:2.15.3-alpine")
         mount = f"{config.resolve()}:{start_service.NATS_CONFIG_IN_CONTAINER}:ro"
         self.assertEqual(args[args.index("--volume") + 1], mount)
         self.assertLess(args.index("--volume"), image)
@@ -65,6 +65,19 @@ class ServiceTests(unittest.TestCase):
             args[image + 1:],
             ["-c", start_service.NATS_CONFIG_IN_CONTAINER, "--jetstream"],
         )
+
+    def test_nats_keeps_its_store_in_memory_with_room_for_reservations(self):
+        for config in (None, str(self.root / "mappings.conf")):
+            args = start_service.nats_image_args(config)
+            self.assertEqual(args[args.index("--tmpfs") + 1], "/tmp:size=8g")
+            self.assertLess(args.index("--tmpfs"), args.index("nats:2.15.3-alpine"))
+
+    def test_postgres_keeps_its_data_in_memory(self):
+        with patch.object(start_service, "docker", return_value=self.result(stdout="id")) as docker:
+            start_service.start("postgres")
+        args = list(docker.call_args.args)
+        self.assertEqual(args[args.index("--tmpfs") + 1], "/var/lib/postgresql:size=2g")
+        self.assertLess(args.index("--tmpfs"), args.index("postgres:18-alpine"))
 
     def test_port_race_retries_after_removing_only_owned_failed_container(self):
         replies = [

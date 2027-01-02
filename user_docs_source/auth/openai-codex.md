@@ -57,7 +57,7 @@ docker run -it \
   -p 18600:18600 \
   -e NETWORK_PUBLIC_ORIGIN="http://localhost" \
   -e INTERNAL_WEBSITE_PUBLIC_PORT=18090 \
-  -e SECURE_TOOL_BROKER_PUBLIC_PORT=8766 \
+  -e SECURE_TOOL_BROKER_PUBLIC_PORT=18600 \
   -e LLM_PROVIDER=openai-codex \
   -e LLM_MODEL_ID=gpt-5.5 \
   -e OPENAI_CODEX_SHARED_HOME=/codex-home \
@@ -102,7 +102,7 @@ docker run -it \
   -p 18600:18600 \
   -e NETWORK_PUBLIC_ORIGIN="http://localhost" \
   -e INTERNAL_WEBSITE_PUBLIC_PORT=18090 \
-  -e SECURE_TOOL_BROKER_PUBLIC_PORT=8766 \
+  -e SECURE_TOOL_BROKER_PUBLIC_PORT=18600 \
   -e LLM_PROVIDER=openai-codex \
   -e LLM_MODEL_ID=gpt-5.5 \
   -e OPENAI_CODEX_SHARED_HOME=/codex-home \
@@ -148,7 +148,7 @@ docker run -it `
   -p 18600:18600 `
   -e NETWORK_PUBLIC_ORIGIN="http://localhost" `
   -e INTERNAL_WEBSITE_PUBLIC_PORT=18090 `
-  -e SECURE_TOOL_BROKER_PUBLIC_PORT=8766 `
+  -e SECURE_TOOL_BROKER_PUBLIC_PORT=18600 `
   -e LLM_PROVIDER=openai-codex `
   -e LLM_MODEL_ID=gpt-5.5 `
   -e OPENAI_CODEX_SHARED_HOME=/codex-home `

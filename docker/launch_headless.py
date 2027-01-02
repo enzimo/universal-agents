@@ -1263,16 +1263,20 @@ def ensure_openshell_gateway(
         command, cwd=REPO_ROOT, env=build_openshell_gateway_env(config, env=env)
     )
     gateway = ManagedOpenShellGateway(name=name, endpoint=endpoint, process=process)
-    register_openshell_gateway(name, endpoint, env=env)
-    wait_for_openshell_gateway_ready(
-        gateway,
-        env=env,
-        timeout_seconds=_env_int(
-            env,
-            "OPENSHELL_GATEWAY_READY_TIMEOUT_SECONDS",
-            config.security_layer.openshell.gateway_ready_timeout_seconds,
-        ),
-    )
+    try:
+        register_openshell_gateway(name, endpoint, env=env)
+        wait_for_openshell_gateway_ready(
+            gateway,
+            env=env,
+            timeout_seconds=_env_int(
+                env,
+                "OPENSHELL_GATEWAY_READY_TIMEOUT_SECONDS",
+                config.security_layer.openshell.gateway_ready_timeout_seconds,
+            ),
+        )
+    except BaseException:
+        terminate_process(process, "OpenShell gateway")
+        raise
     return gateway
 
 
@@ -1361,7 +1365,7 @@ def ensure_managed_sealbox_service(
         wait_for_sealbox_tcp(
             runtime, process, timeout_seconds=runtime.ready_timeout_seconds
         )
-    except Exception:
+    except BaseException:
         terminate_process(process, "Sealbox service")
         raise
     return ManagedSealboxService(runtime=runtime, process=process)
@@ -2067,14 +2071,23 @@ def terminate_process(
         return
     LOGGER.info("Stopping %s (pid=%s)", name, process.pid)
     process.terminate()
-    deadline = time.time() + timeout_seconds
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
         if process.poll() is not None:
             return
         time.sleep(0.2)
     LOGGER.warning("%s did not stop after %.1fs; killing it.", name, timeout_seconds)
     process.kill()
-    process.wait(timeout=5.0)
+    try:
+        process.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        LOGGER.error(
+            "%s did not exit within 5.0s of SIGKILL and may still be running. "
+            "event=process_kill_wait_timeout process=%s pid=%s",
+            name,
+            name,
+            process.pid,
+        )
 
 
 def _runtime_restart_authority_error(payload: object) -> str | None:

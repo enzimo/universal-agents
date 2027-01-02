@@ -14,19 +14,21 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from custom_agents.token_estimation import truncate_to_token_budget
+from custom_agents.tool_result_json import summarize_json_text
 
 # Saved results live in state/tool_results, which file tools and the sandbox
 # cannot reach; inspect_tool_result_artifact is the one way an agent reads them.
 SAVED_RESULT_MESSAGE = (
-    "The full result is saved. Read the parts you need with inspect_tool_result_artifact("
-    'manifest_path=<artifact_manifest_path>, action="head", "grep" or "read_range"); '
-    "do not read all of it back into context."
+    "Full result saved. Read parts with inspect_tool_result_artifact("
+    'manifest_path=<artifact_manifest_path>, action="read_json", "json_outline", '
+    '"read_chars", "head", "grep" or "read_range").'
 )
 
 DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS = 6250
 DEFAULT_PRESERVE_HEAD_TOKENS = 300
 DEFAULT_PRESERVE_TAIL_TOKENS = 200
 DEFAULT_MAX_HYGIENE_PAYLOAD_RATIO = 0.6
+MIN_HYGIENE_PREVIEW_TOKENS = 32
 _CLASSIFY_SCAN_CHARS = 200_000
 _BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{1200,}")
 _BASE64_DATA_URI_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{200,}")
@@ -207,7 +209,7 @@ def parse_managed_replacement(text: str) -> Optional[Dict[str, Any]]:
         return None
     try:
         parsed = json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     if isinstance(parsed, dict) and (
         parsed.get("filtered_tool_result")
@@ -216,16 +218,6 @@ def parse_managed_replacement(text: str) -> Optional[Dict[str, Any]]:
     ):
         return parsed
     return None
-
-
-def is_managed_replacement(text: str) -> bool:
-    """Whether ``text`` is already a managed offload or filter replacement payload."""
-
-    parsed = parse_managed_replacement(text)
-    return bool(
-        isinstance(parsed, dict)
-        and (parsed.get("offloaded_tool_result") or parsed.get("filtered_tool_result"))
-    )
 
 
 def merged_filter_config(filters: Optional[Mapping[str, Any]], name: str) -> Dict[str, Any]:
@@ -292,7 +284,7 @@ def classify_tool_result_text(
     whole.
     """
 
-    if not text or is_managed_replacement(text):
+    if not text:
         return None
     token_count = text_tokens if text_tokens is not None else estimate_tokens(text)
     normalized = text[:_CLASSIFY_SCAN_CHARS]
@@ -389,7 +381,7 @@ def _classify_json_semantic(
         return _UNMATCHED
     try:
         parsed = json.loads(stripped)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return _UNMATCHED
     if not _json_large_signal(parsed):
         return _UNMATCHED
@@ -528,6 +520,12 @@ def _classify_noise(
     return None
 
 
+def serialize_hygiene_replacement_payload(payload: Mapping[str, Any]) -> str:
+    """Serialize a hygiene replacement payload deterministically for budgeting and model output."""
+
+    return json.dumps(payload, indent=2, sort_keys=True)
+
+
 def build_hygiene_replacement_payload(
     *,
     filter_name: str,
@@ -544,6 +542,7 @@ def build_hygiene_replacement_payload(
     tool_name: Optional[str] = None,
     tool_use_id: Optional[str] = None,
     artifact_dir: Optional[str] = None,
+    max_payload_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build the compact JSON replacement object pointing to a stored artifact manifest."""
 
@@ -557,20 +556,12 @@ def build_hygiene_replacement_payload(
         preserve_tail_tokens=preserve_tail_tokens,
         artifact_only=artifact_only,
     )
-    head = (
-        truncate_to_token_budget(text, max_tokens=head_budget, estimate=estimate_tokens)
-        if head_budget > 0
-        else ""
-    )
-    tail = (
-        truncate_to_token_budget(
-            text,
-            max_tokens=tail_budget,
-            estimate=estimate_tokens,
-            from_tail=True,
-        )
-        if tail_budget > 0 and resolved_original_tokens > head_budget
-        else ""
+    head, tail, retained_tokens = _build_preview_fields(
+        text=text,
+        original_tokens=resolved_original_tokens,
+        head_budget=head_budget,
+        tail_budget=tail_budget,
+        estimate_tokens=estimate_tokens,
     )
     payload: Dict[str, Any] = {
         "filtered_tool_result": True,
@@ -580,7 +571,7 @@ def build_hygiene_replacement_payload(
         "artifact_manifest_path": str(artifact_path),
         "original_chars": resolved_original_chars,
         "original_tokens": resolved_original_tokens,
-        "retained_tokens": estimate_tokens(head) + estimate_tokens(tail),
+        "retained_tokens": retained_tokens,
         "artifact_only": artifact_only,
         "head": head,
         "tail": tail,
@@ -593,7 +584,131 @@ def build_hygiene_replacement_payload(
         payload["tool_use_id"] = tool_use_id
     if artifact_dir is not None:
         payload["artifact_dir"] = str(artifact_dir)
+    if not artifact_only and resolved_original_tokens >= 400:
+        outline_budget = min(2600, max(250, resolved_original_chars // 12))
+        outline_result = summarize_json_text(text, max_chars_budget=outline_budget)
+        if outline_result is not None:
+            outline, outline_truncated = outline_result
+            payload["json_outline"] = outline
+            payload["json_outline_truncated"] = outline_truncated
+    if (
+        max_payload_tokens is not None
+        and not artifact_only
+        and (head_budget + tail_budget) > 0
+    ):
+        initial_tokens = estimate_tokens(serialize_hygiene_replacement_payload(payload))
+        if initial_tokens > max_payload_tokens:
+            _fit_preview_to_max_payload_tokens(
+                payload,
+                text=text,
+                original_tokens=resolved_original_tokens,
+                head_budget=head_budget,
+                tail_budget=tail_budget,
+                max_payload_tokens=max_payload_tokens,
+                initial_tokens=initial_tokens,
+                estimate_tokens=estimate_tokens,
+            )
     return payload
+
+
+def _build_preview_fields(
+    *,
+    text: str,
+    original_tokens: int,
+    head_budget: int,
+    tail_budget: int,
+    estimate_tokens: Callable[[str], int],
+) -> tuple[str, str, int]:
+    head = (
+        truncate_to_token_budget(text, max_tokens=head_budget, estimate=estimate_tokens)
+        if head_budget > 0
+        else ""
+    )
+    tail = (
+        truncate_to_token_budget(
+            text,
+            max_tokens=tail_budget,
+            estimate=estimate_tokens,
+            from_tail=True,
+        )
+        if tail_budget > 0 and original_tokens > head_budget
+        else ""
+    )
+    return head, tail, estimate_tokens(head) + estimate_tokens(tail)
+
+
+def _scale_preview_budgets(
+    *,
+    head_tokens: int,
+    tail_tokens: int,
+    max_retained: int,
+) -> tuple[int, int]:
+    head = max(0, int(head_tokens))
+    tail = max(0, int(tail_tokens))
+    total = head + tail
+    if total == 0 or max_retained <= 0:
+        return 0, 0
+    if total <= max_retained:
+        return head, tail
+    scaled_head = max(1, (head * max_retained) // total) if head > 0 else 0
+    scaled_tail = max(0, max_retained - scaled_head) if tail > 0 else 0
+    return scaled_head, scaled_tail
+
+
+def _fit_preview_to_max_payload_tokens(
+    payload: Dict[str, Any],
+    *,
+    text: str,
+    original_tokens: int,
+    head_budget: int,
+    tail_budget: int,
+    max_payload_tokens: int,
+    initial_tokens: int,
+    estimate_tokens: Callable[[str], int],
+) -> None:
+    """Trim head/tail previews to fit ``max_payload_tokens`` when path/wrapper overhead exceeds the ratio cap.
+
+    Only trims when at least ``MIN_HYGIENE_PREVIEW_TOKENS`` (or the caller's configured preview
+    total, if smaller) remains after accounting for the fixed JSON envelope and artifact paths;
+    otherwise leaves ``payload`` unchanged so the caller's net-savings gate skips offloading
+    tiny payloads rather than emitting preview-less stubs.
+    """
+
+    empty_payload = {**payload, "head": "", "tail": "", "retained_tokens": 0}
+    overhead_tokens = estimate_tokens(serialize_hygiene_replacement_payload(empty_payload))
+    configured_preview = head_budget + tail_budget
+    min_preview = min(MIN_HYGIENE_PREVIEW_TOKENS, configured_preview)
+    target_preview = min(
+        max_payload_tokens - overhead_tokens,
+        configured_preview - max(1, initial_tokens - max_payload_tokens),
+    )
+    if target_preview < min_preview:
+        return
+
+    for _ in range(4):
+        scaled_head, scaled_tail = _scale_preview_budgets(
+            head_tokens=head_budget,
+            tail_tokens=tail_budget,
+            max_retained=target_preview,
+        )
+        head, tail, retained = _build_preview_fields(
+            text=text,
+            original_tokens=original_tokens,
+            head_budget=scaled_head,
+            tail_budget=scaled_tail,
+            estimate_tokens=estimate_tokens,
+        )
+        candidate = {**payload, "head": head, "tail": tail, "retained_tokens": retained}
+        candidate_tokens = estimate_tokens(serialize_hygiene_replacement_payload(candidate))
+        if candidate_tokens <= max_payload_tokens:
+            payload["head"] = head
+            payload["tail"] = tail
+            payload["retained_tokens"] = retained
+            return
+        next_target = target_preview - max(1, candidate_tokens - max_payload_tokens)
+        if next_target < min_preview:
+            return
+        target_preview = next_target
 
 
 def _bounded_preview_budgets(
@@ -605,20 +720,15 @@ def _bounded_preview_budgets(
 ) -> tuple[int, int]:
     if artifact_only:
         return 0, 0
-    head = max(0, int(preserve_head_tokens))
-    tail = max(0, int(preserve_tail_tokens))
-    total = head + tail
-    if total == 0:
-        return 0, 0
     # Never let the head+tail preview grow larger than a compact share of the
     # original text when an operator's preserve_* budgets exceed small noise
     # thresholds (for example, base64 at 500 tokens with 1,000-token defaults).
-    max_retained = max(32, original_tokens // 3)
-    if total <= max_retained:
-        return head, tail
-    scaled_head = max(1, (head * max_retained) // total) if head > 0 else 0
-    scaled_tail = max(0, max_retained - scaled_head) if tail > 0 else 0
-    return scaled_head, scaled_tail
+    max_retained = max(MIN_HYGIENE_PREVIEW_TOKENS, original_tokens // 3)
+    return _scale_preview_budgets(
+        head_tokens=preserve_head_tokens,
+        tail_tokens=preserve_tail_tokens,
+        max_retained=max_retained,
+    )
 
 
 def _match_html_document(
@@ -898,6 +1008,7 @@ __all__ = [
     "DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS",
     "EAGER_HYGIENE_EXEMPT_TOOLS",
     "HygieneDecision",
+    "MIN_HYGIENE_PREVIEW_TOKENS",
     "NOISE_FILTER_ORDER",
     "NOISE_HYGIENE_FILTERS",
     "SAVED_RESULT_MESSAGE",
@@ -905,9 +1016,9 @@ __all__ = [
     "SEMANTIC_HYGIENE_FILTERS",
     "build_hygiene_replacement_payload",
     "classify_tool_result_text",
-    "is_managed_replacement",
     "merged_filter_config",
     "parse_managed_replacement",
     "positive_int",
     "resolve_ingestion_trigger_tokens",
+    "serialize_hygiene_replacement_payload",
 ]

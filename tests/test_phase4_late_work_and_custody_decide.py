@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import uuid
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,6 +34,7 @@ from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_tools.providers.custody import decide_late_work, reassign_subtask_custody
 from custom_tools.runtime_context import set_agent_ref
 from custom_transport.protocol1.authority_tokens import command_token, root_task_token
+from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.live import build_frame
 from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -63,10 +63,6 @@ from tests.protocol1_custody_support import (
 )
 from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
-
-
-def new_message_id() -> str:
-    return str(uuid.uuid7())
 
 
 def _sign_team_work_copy(

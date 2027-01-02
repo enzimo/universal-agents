@@ -381,17 +381,28 @@ class BrokerMCPRuntime:
         else:
             source_config = resolve_record_source_config(self.config, record)
         if link is not None:
-            # The link owns these headers. Remove operator templates of the
-            # same name before expansion so a missing env var cannot block it.
+            # The link owns these headers and environment variables. Remove
+            # operator templates of the same name before expansion so a missing
+            # env var cannot block it.
             linked_headers = {
                 item.name.lower() for item in link.injections if item.placement is InjectionPlacement.HEADER
             }
-            source_config = dict(source_config)
-            source_config["headers"] = {
-                name: value
-                for name, value in dict(source_config.get("headers") or {}).items()
-                if name.lower() not in linked_headers
+            linked_env = {
+                item.name for item in link.injections if item.placement is InjectionPlacement.ENV
             }
+            source_config = dict(source_config)
+            if linked_headers:
+                source_config["headers"] = {
+                    name: value
+                    for name, value in dict(source_config.get("headers") or {}).items()
+                    if name.lower() not in linked_headers
+                }
+            if linked_env:
+                source_config["env"] = {
+                    name: value
+                    for name, value in dict(source_config.get("env") or {}).items()
+                    if name not in linked_env
+                }
         if record.descriptor.source in OPERATOR_CONFIGURED_MCP_SOURCES:
             # Static source configs are digest-verified immediately above.
             # Materialize their operator-owned references here, before
@@ -461,14 +472,13 @@ class BrokerMCPRuntime:
             raise PermissionError("Hosted MCP definition changed before dispatch.")
         if operation == "start":
             return await self.hosting.start(hosted_server_id)
-        for key, client in list(self._clients.items()):
+        for key in list(self._clients):
             record = self.store.get(key[0])
             if (
                 record is not None
                 and record.descriptor.source_locator == hosted_source_locator(hosted_server_id)
             ):
-                await client.close()
-                self._clients.pop(key, None)
+                await self._discard_client(key)
         return await self.hosting.stop(hosted_server_id)
 
     async def restore_hosted(self) -> None:

@@ -1,0 +1,62 @@
+name: Nightly Checks
+
+# Every night, run Test Profiles and Security Quality on main if its newest
+# commit has not passed them here yet. Nothing else tests main between release
+# candidates, so without this a broken test stays unnoticed until the next one.
+# It publishes nothing; nightly.yml makes the nightly pre-releases.
+#
+# The two workflows are called, not started as separate runs, so that a failure
+# belongs to this scheduled run and GitHub notifies a person about it. Runs
+# started with the workflow token belong to a bot and notify nobody.
+on:
+  schedule:
+    - cron: "0 1 * * *"
+      timezone: "America/Chicago"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-checks
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: rtk proxy bash --noprofile --norc -e -o pipefail {0}
+
+jobs:
+  needed:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
+    timeout-minutes: 10
+    permissions:
+      # Read the earlier runs of this workflow.
+      actions: read
+    outputs:
+      run: ${{ steps.passed.outputs.run }}
+    steps:
+      - name: Require managed local runner
+        run: node -e "if (process.env.UA_CI_HOOK_VERSION !== '1' || process.env.UA_CI_PUBLIC_JOB_POLICY_VERSION !== '1' || process.env.UA_CI_BUILD_CACHE_VERSION !== '1') throw new Error('Install the reviewed CI cleanup hooks before running jobs')"
+      - name: Skip a commit that already passed
+        id: passed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          passed="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-checks.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=1" --jq .total_count)"
+          if [ "$passed" = 0 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::main has not changed since commit $GITHUB_SHA passed, so nothing runs tonight."
+          fi
+
+  tests:
+    needs: needed
+    if: needs.needed.outputs.run == 'true'
+    uses: ./.github/workflows/tests.yml
+
+  security:
+    needs: needed
+    if: needs.needed.outputs.run == 'true'
+    uses: ./.github/workflows/security-quality.yml

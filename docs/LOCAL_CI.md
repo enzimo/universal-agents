@@ -25,17 +25,50 @@ and image publication do not require these stored artifacts.
 The fast job's matrix runs the normal and previous-minor upgrade profiles as
 separate jobs. Each allows 75 minutes for setup, one complete hermetic suite,
 and mandatory runner cleanup. Checks that do not depend on the database
-(access-policy validation, SkillSpector, the GitHub skill-installation canary
-and its evidence, runner tests) run only in the normal profile's job. A successful suite took 50 minutes on the shared
+(access-policy validation, SkillSpector smoke verification via
+`scripts/verify_skillspector_smoke.py` printing full findings on failure, the
+GitHub skill-installation canary and its evidence, runner tests) run only in
+the normal profile's job. Every CI job that builds `ua-cedar-authorizer`
+(`fast`, `nats-live`, `postgres-live`, and `security-quality`) sets
+`UA_REQUIRE_CEDAR=1` so Cedar-backed tests fail rather than silently skip if
+the binary is missing. A successful suite took 50 minutes on the shared
 runner; setup and cleanup brought the job to 63 minutes and exceeded the
 previous one-hour deadline. It stops at the first failure so its traceback is
 reported before a later deadline can hide it, and reports the slowest tests
 after completion.
 
+Both profiles share their test files between four pytest processes
+(`UA_TEST_PROCESSES`, pytest-xdist). In one process the suite used about one of
+the host's 12 threads and had outgrown the 75 minutes. Whole files stay in one
+process, so module fixtures and tests that depend on their file's order behave
+as before. Memory sets the number of processes: each needs about 1.5 GB. The
+live NATS and PostgreSQL profiles still use one process, because their tests
+share one server.
+
+The tests' temporary files are in memory (`.github/runner/with_memory_tmp.sh`, at
+most 2 GB), because the runners' disk is a hard drive. Measured on 2026-12-30 with
+four processes, the fast profile took 36 minutes with those files on the disk and
+under 12 in memory; six processes were hardly faster and left under 600 MB of memory
+free. The peak was 723 MB of files, on the upgrade profile. The PostgreSQL and NATS
+servers' data is in memory too: their tests went from 23 to 6 and from 35 to 10
+minutes. NATS needs a high size limit because it reserves space for its streams
+in advance; the tests' files stayed under 1 GB.
+
 The PostgreSQL job allows 45 minutes for setup, the complete database profile
 and mandatory cleanup. Shared-disk contention exhausted its former 30-minute
-budget while tests were still passing and progressing. It reports the slowest
-tests and stops at the first failure so a later job timeout cannot hide it.
+budget while tests were still passing and progressing. Once PostgreSQL is ready,
+the three PostgreSQL test steps (`ua-telemetry` Rust tests,
+`tests/live_postgres_storage_validation.py`, and `pytest -m postgres`) run
+independently so an earlier failure does not hide later results, and a final
+gate step prints all three outcomes and fails the job if any did not succeed.
+Within the pytest step itself, `-x` stops at the first failure and `--durations=20`
+reports the slowest tests so a later job timeout cannot hide a failure.
+
+Jobs that need the development environment install it with
+`scripts/install_ci_python.py`, which uses uv with the same lock files and
+required hashes as pip. uv's cache is deleted after each install: it contains
+links, which the runner's cache rules reject. Only the runtime-install jobs still
+use pip, to check that an ordinary pip install of the runtime lock works.
 
 Pytest gives each RTK subprocess an in-memory usage-statistics database through
 `RTK_DB_PATH=:memory:`. This keeps SQLite commits and unrelated usage-history
@@ -63,10 +96,28 @@ runner administration role while their base organization membership remains
 
 The test, security, dependency-audit and personal-details workflows run only when
 a release-candidate tag (`vX.Y.Z-rc.N`) is pushed, or when someone starts them by
-hand (`workflow_dispatch`). Pull requests, branch pushes, beta and stable tags
-start none of them, and nothing runs on a schedule except the nightly check of
-`main`. The runner is shared and the full set takes over an hour, so it is spent
+hand (`workflow_dispatch`). The test and security workflows also run at night, as
+described below. Pull requests, branch pushes, beta and stable tags
+start none of them. The runner is shared and the full set takes over an hour, so it is spent
 on candidates that are published.
+
+A manual **Test Profiles** run leaves out the two parts that mostly repeat others:
+the upgrade profile (the fast tests again, on the previous minor version's
+databases) and the image stages (26 minutes without a cache). Release candidates
+always run both. Tick **release_checks** when starting a run by hand to include
+them, for example after changing a store's tables or a Dockerfile.
+
+`nightly-checks.yml` runs **Test Profiles** (without those two parts) and
+**Security Quality** on `main` at 01:00 Chicago time, so that a broken test on
+`main` is noticed the next morning and not at the next release candidate. It skips
+a commit that has already passed; one that failed runs again the next night. It
+publishes nothing and is separate from the nightly pre-releases of `nightly.yml`.
+GitHub notifies the person who last changed the schedule when a night fails.
+
+The unused-code step of Security Quality is `scripts/check_unused_code.py`. It runs
+Vulture and leaves out the parameters of `Protocol` methods that have no body,
+which nothing can use; everything else in those files is still checked. Intentional
+exceptions belong in `vulture_whitelist.py`.
 
 The real-browser probes (`tests/test_*_browser.py`, such as
 `tests/test_broker_card_browser.py` for the broker cards in Web Chat, and
@@ -165,7 +216,7 @@ Do not create release tags or run publishing workflows to validate runners.
 
 Provision RTK 0.48.0, system Python 3.12+, Node.js 22+, Git, Rust 1.100.0,
 Docker, Buildx, QEMU/binfmt, and GitHub CLI 2.100.0. Sidecar jobs select Node.js 24.22.3. Runtime
-installation checks use Python 3.12 and 3.13; other Python CI selects 3.13.
+installation checks and other Python CI select Python 3.13.
 The isolated SkillSpector environment uses the provisioned system Python from
 `UA_CI_PYTHON`. Its restricted subprocess environment removes `LD_LIBRARY_PATH`,
 which GitHub's downloaded Python needs to find its shared library. CI checks
@@ -449,9 +500,11 @@ the existing 30 GiB reserve, including the WSL backing drive. These are retentio
 limits, not a filesystem quota during an active job. Each compiler cache also
 has a configurable sccache limit, 3 GiB by default. Expiry is enforced when the runner next handles work.
 
-Repositories and refs use separate hashed cache directories. Only main pushes
-and manual main builds share the main cache. Pull requests, feature branches,
-and release tags have separate scopes and never populate main's cache. There
+Repositories and refs use separate hashed cache directories. Main pushes,
+scheduled and manual main builds, and release-candidate tags (`vX.Y.Z-rc.N`)
+share the main cache. A release candidate is a signed tag on `main`; with a
+scope of its own, each one built from nothing. Pull requests, feature branches,
+and all other tags have separate scopes and never populate main's cache. There
 is one cache root per runner, with an ownership marker; unknown directories,
 unexpected files, symlinks and junctions are rejected before eviction. The
 metadata files a desktop's file browser leaves in a folder it opens
@@ -459,6 +512,10 @@ metadata files a desktop's file browser leaves in a folder it opens
 removed with a warning instead, since browsing the cache root on a runner used
 to stop the next job. Never share this directory between runner processes or
 remove its ownership marker.
+
+Each cache's size is stored in its `entry.json` after the job that used it, and only
+that cache is measured again. Do not change files in a retained cache by hand; to make
+the hooks measure it again, delete `bytes` from its `entry.json`.
 
 Each job starts a dedicated compiler-cache server and stops it before cleanup
 or eviction. Unix hosts use a socket inside job state. Windows reserves TCP

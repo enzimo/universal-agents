@@ -55,7 +55,7 @@ def rewrite_url_to_public_base(url: str, *, public_base_url: str) -> str:
 
 
 def reject_removed_public_url_env_vars(env: Optional[Mapping[str, str]] = None) -> None:
-    env_mapping = env or os.environ
+    env_mapping = os.environ if env is None else env
     present = sorted(key for key in REMOVED_PUBLIC_URL_ENV_VARS if key in env_mapping)
     if present:
         rendered = ", ".join(present)

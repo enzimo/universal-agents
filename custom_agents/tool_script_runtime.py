@@ -391,6 +391,7 @@ async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -
     request_read, request_write = os.pipe()
     reply_read, reply_write = os.pipe()
     process: asyncio.subprocess.Process | None = None
+    printed: asyncio.Task[str] | None = None
     child_ends = [request_write, reply_read]
     try:
         command = SANDBOX_WORKSPACE_IO_PORT.require().prepare_sandboxed_command(
@@ -423,11 +424,13 @@ async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -
         child_ends.clear()
         assert process.stdout is not None
         printed = asyncio.create_task(_bounded_output(process.stdout, session.limits.max_output_chars))
-        await _serve(session, request_read, reply_write, tool_stop)
-        request_read = reply_write = -1  # closed by _serve
+        req_read_fd, rep_write_fd = request_read, reply_write
+        request_read = reply_write = -1  # ownership transferred to _serve
+        await _serve(session, req_read_fd, rep_write_fd, tool_stop)
         _end_process(process)
         await process.wait()
         session.run.output = (await printed).strip()
+        printed = None
     finally:
         for fd in (request_read, reply_write, *child_ends):
             if fd >= 0:
@@ -438,6 +441,13 @@ async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -
         if process is not None and process.returncode is None:
             _end_process(process)
             await process.wait()
+        if printed is not None:
+            if not printed.done():
+                printed.cancel()
+            try:
+                await printed
+            except (asyncio.CancelledError, OSError):
+                pass
 
 
 def _stop_reason(session: _Session, tool_stop: Any, deadline: float) -> str | None:
@@ -469,7 +479,12 @@ async def _handle(session: _Session, line: bytes, reply_write: int) -> bool:
         return True
     reply = (json.dumps(await _answer(session, message), default=str) + "\n").encode("utf-8")
     # A reply can be larger than a pipe holds; the script reads it while this thread writes.
-    await asyncio.to_thread(_write_all, reply_write, reply)
+    try:
+        await asyncio.to_thread(_write_all, reply_write, reply)
+    except OSError:
+        if run.error is None and run.stopped is None:
+            run.error = "The script process closed its reply pipe before receiving the tool result."
+        return True
     return False
 
 
@@ -484,11 +499,16 @@ async def _serve(session: _Session, request_read: int, reply_write: int, tool_st
 
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader(limit=4 * session.limits.max_result_chars)
-    transport, _protocol = await loop.connect_read_pipe(
-        lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(request_read, "rb", buffering=0)
-    )
-    deadline = time.monotonic() + session.limits.wall_seconds
+    request_file = None
+    transport = None
     try:
+        request_file = os.fdopen(request_read, "rb", buffering=0)
+        request_read = -1  # owned by request_file now
+        transport, _protocol = await loop.connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), request_file
+        )
+        request_file = None  # owned by transport now
+        deadline = time.monotonic() + session.limits.wall_seconds
         while True:
             reason = _stop_reason(session, tool_stop, deadline)
             if reason:
@@ -498,10 +518,26 @@ async def _serve(session: _Session, request_read: int, reply_write: int, tool_st
                 line = await asyncio.wait_for(reader.readline(), timeout=0.2)
             except asyncio.TimeoutError:
                 continue
+            except ValueError:
+                session.run.error = (
+                    "The script sent or returned a message larger than the pipe size limit."
+                )
+                return
             if await _handle(session, line, reply_write):
                 return
     finally:
-        transport.close()
+        if transport is not None:
+            transport.close()
+        if request_file is not None:
+            try:
+                request_file.close()
+            except OSError:
+                pass
+        if request_read >= 0:
+            try:
+                os.close(request_read)
+            except OSError:
+                pass
         try:
             os.close(reply_write)
         except OSError:

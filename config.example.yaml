@@ -150,7 +150,7 @@ llm:
 
   context_window_tokens: 800000                 # Explicit context-window size used for prompt budgeting and compaction. If omitted, the runtime default is used.
 
-  max_output_tokens: 55296                      # Optional provider-supported cap. Native OpenAI/xAI use Responses max_output_tokens; Chat-compatible routes use the provider-appropriate completion-token field; not sent to openai-codex.
+  max_output_tokens: 55296                      # Optional provider-supported cap. Native OpenAI/xAI use Responses max_output_tokens; native Anthropic uses max_tokens (capped at the model's known output limit; null uses the model's known limit or this default when unknown); Chat-compatible routes use the provider-appropriate completion-token field; not sent to openai-codex.
 
   stream: null                                  # Optional LiteLLM streaming override. null keeps the adapter default; responses mode rejects false because Strands consumes streamed events.
   litellm_api_mode: chat_completions            # API used by provider=litellm. Keep chat_completions for OpenRouter/generic compatibility; select responses only when the endpoint implements POST /responses.
@@ -642,6 +642,8 @@ agent:
       auto_tag_threads: true                    # Allow maintenance plugins to tag threads from explicit topic signals.
       visible_notices: true                     # Allow user-visible topic/memory notices where delivery policy permits.
       max_recall_threads: 5                     # Maximum compact thread hints inserted by domain_topic_recall.
+    dream:
+      enabled: true                             # Enable personal longitudinal Dream consolidation, topic maps, cue learning, and recall.
   knowledge:                                    # The shared knowledge base: team pages, each person's own pages, revisions, notes and reviewed team contributions.
     enabled: true                               # Open the knowledge base and give agents its tools.
     limits:                                     # Checked by the store on every agent write; people's edits are not rate limited.
@@ -720,7 +722,7 @@ storage:
 
   # SQLite backend settings.
   sqlite:
-    path: "dbs/task_history.db"                 # Manager/task-history/schedule SQLite DB. Relative paths resolve under agent.instance_root; connections use WAL, synchronous=FULL (an agent's own records flush before it sends), busy_timeout=2500ms.
+    path: "dbs/task_history.db"                 # Manager/task-history/schedule SQLite DB. Relative paths resolve under agent.instance_root; connections use WAL, synchronous=FULL (an agent's own records flush before it sends), busy_timeout=30000ms.
 
   # Postgres backend settings. Keep DSN in POSTGRES_DSN / POSTGRES_DSN_FILE.
   postgres: {}                                  # Manager/task-history/schedule Postgres settings. DSNs are env-owned and not persisted into instance_config.yaml.

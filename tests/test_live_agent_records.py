@@ -31,7 +31,11 @@ from team_services.process import serve_team
 from team_services.profile import team_services_profile
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -49,7 +53,17 @@ async def _until(condition, timeout: float = 20.0) -> None:
 
 
 def _agent(agent_id: str, name: str, agent_type: str = "Researcher") -> SimpleNamespace:
-    return SimpleNamespace(id=agent_id, name=name, named_agent_type=agent_type, turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()))
+    return SimpleNamespace(
+        id=agent_id,
+        name=name,
+        named_agent_type=agent_type,
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
+        protocol1=AgentProtocol1Collaborators(),
+        known_agents=SimpleNamespace(agent_map={}),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        should_exit=asyncio.Event(),
+        task_manager=None,
+    )
 
 
 @pytest.mark.asyncio

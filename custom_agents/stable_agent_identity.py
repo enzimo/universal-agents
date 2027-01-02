@@ -551,7 +551,7 @@ async def resolve_stable_agent_id(
     store = _runtime_state_store(agent)
     if store is None:
         return None
-    should_exit_raw = agent.should_exit
+    should_exit_raw = getattr(agent, "should_exit", None)
     should_exit = should_exit_raw if isinstance(should_exit_raw, asyncio.Event) else None
     if _agent_exiting(should_exit):
         return None

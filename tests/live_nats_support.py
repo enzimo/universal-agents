@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import shutil
 import threading
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
@@ -28,6 +30,32 @@ if TYPE_CHECKING:
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 
 logger = logging.getLogger(__name__)
+
+
+def find_nats_server_binary() -> str | None:
+    """Resolve ``nats-server`` from ``LIVE_TEST_NATS_SERVER`` or ``PATH``.
+
+    Fails immediately when ``LIVE_TEST_NATS_SERVER`` is set to a missing or
+    non-executable path so CI never silently skips misconfigured live tests.
+    """
+
+    configured = os.environ.get("LIVE_TEST_NATS_SERVER")
+    if configured:
+        if not (os.path.isfile(configured) and os.access(configured, os.X_OK)):
+            pytest.fail(f"LIVE_TEST_NATS_SERVER={configured!r} is not an executable file")
+        return configured
+    return shutil.which("nats-server")
+
+
+def require_nats_server_binary(*, skip_reason: str | None = None) -> str:
+    """Resolve ``nats-server`` via ``find_nats_server_binary()``, skipping or failing when absent."""
+
+    binary = find_nats_server_binary()
+    if binary is None:
+        if skip_reason is not None:
+            pytest.skip(skip_reason)
+        pytest.fail("Live NATS tests require 'nats-server' on PATH or LIVE_TEST_NATS_SERVER.")
+    return binary
 
 
 async def flush_fully(nc: Client) -> None:
@@ -147,8 +175,6 @@ def shared_stream_names(config: NatsTransportConfig) -> frozenset[str]:
       installation on it (``custom_messages.wire.buckets``).
     - The Website's attachment object store under its default name: every gateway on the server
       that keeps the default shares it.
-    - With a subject prefix, the prefix's work and dead-letter streams, which every team using
-      that prefix shares (``NatsStreamTopology``).
 
     A contract name without ``{team}`` counts as shared even if only one run used it: the worst a
     wrong entry here does is leave a stream behind, never delete one another run uses.

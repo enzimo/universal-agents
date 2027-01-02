@@ -138,3 +138,78 @@ def test_import_writes_checked_units_and_refuses_what_this_version_refuses(tmp_p
     generated = control / "agent_bundles" / "team_lead_generated"
     assert (generated / "Approved" / "provisioning.json").is_file()
     assert not (generated / "Tampered").exists()
+
+
+def test_control_unit_rejects_traversal_owned_elsewhere_and_mismatched_files(tmp_path: Path) -> None:
+    """ControlUnitV1, ControlFileV1, and _write refuse path traversal, sections owned elsewhere, and mismatched files."""
+    import hashlib
+    import pytest
+    from pydantic import ValidationError
+
+    from team_transfer.control import ControlFileV1, ControlKind, ControlUnitV1, _write
+    from ua_kernel.transfer.container import TransferFileError
+
+    digest = hashlib.sha256(b"x").hexdigest()
+
+    # Path traversal in unit or file path is refused at model validation.
+    with pytest.raises(ValidationError):
+        ControlUnitV1(
+            unit="/etc/hosts",
+            kind=ControlKind.SOUL,
+            files=(ControlFileV1(path="SOUL.md", size=1, sha256=digest),),
+        )
+    with pytest.raises(ValidationError):
+        ControlUnitV1(
+            unit="../escape.md",
+            kind=ControlKind.OTHER,
+            files=(ControlFileV1(path="../escape.md", size=1, sha256=digest),),
+        )
+
+    # Files targeting skills/ or access/ (owned by SkillsSection / TeamToolsSection) are refused.
+    for smuggled in ("skills/evil/SKILL.md", "access/evil.yaml"):
+        with pytest.raises(ValidationError, match="owned by another transfer section"):
+            ControlUnitV1(
+                unit=smuggled,
+                kind=ControlKind.OTHER,
+                files=(ControlFileV1(path=smuggled, size=1, sha256=digest),),
+            )
+
+    # Single-file units cannot smuggle unrelated or extra files.
+    with pytest.raises(ValidationError, match="does not match single-file unit"):
+        ControlUnitV1(
+            unit="SOUL.md",
+            kind=ControlKind.SOUL,
+            files=(ControlFileV1(path="notes.txt", size=1, sha256=digest),),
+        )
+    with pytest.raises(ValidationError, match="must carry exactly one file"):
+        ControlUnitV1(
+            unit="SOUL.md",
+            kind=ControlKind.SOUL,
+            files=(
+                ControlFileV1(path="SOUL.md", size=1, sha256=digest),
+                ControlFileV1(path="notes.txt", size=1, sha256=digest),
+            ),
+        )
+
+    # Bundle units cannot carry files outside their bundle folder or duplicate paths.
+    with pytest.raises(ValidationError, match="lies outside its bundle unit"):
+        ControlUnitV1(
+            unit="agent_bundles/travel",
+            kind=ControlKind.AGENT_BUNDLE,
+            files=(ControlFileV1(path="SOUL.md", size=1, sha256=digest),),
+        )
+    with pytest.raises(ValidationError, match="duplicate file path"):
+        ControlUnitV1(
+            unit="agent_bundles/travel",
+            kind=ControlKind.AGENT_BUNDLE,
+            files=(
+                ControlFileV1(path="agent_bundles/travel/prompt.md", size=1, sha256=digest),
+                ControlFileV1(path="agent_bundles/travel/prompt.md", size=1, sha256=digest),
+            ),
+        )
+
+    # Direct _write calls also refuse escaping paths.
+    with pytest.raises(TransferFileError):
+        _write(tmp_path / "control", "../outside.txt", b"nope")
+    with pytest.raises(TransferFileError):
+        _write(tmp_path / "control", "/etc/outside.txt", b"nope")

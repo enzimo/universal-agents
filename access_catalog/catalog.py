@@ -42,6 +42,7 @@ from access_catalog.cli_tables import (
 from access_catalog.http_routes import METHOD_DEFAULT_LEVELS, classify_http_request
 from default_values import WEB_SERVICES_DEFAULTS
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.yaml_loading import load_yaml
 from runtime_settings.services import CRAWL4AI_URL_SETTING
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -112,15 +113,20 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 def web_origin(url: str) -> str | None:
     """``scheme://host:port`` of an absolute http(s) URL, the port always written; None otherwise."""
 
-    parts: SplitResult = urlsplit(str(url or ""))
+    try:
+        parts: SplitResult = urlsplit(str(url or ""))
+        port = parts.port
+    except ValueError:
+        return None
     host = (parts.hostname or "").lower()
     if parts.scheme not in _DEFAULT_PORTS or not host:
         return None
-    try:
-        port = parts.port or _DEFAULT_PORTS[parts.scheme]
-    except ValueError:
+    if port is None:
+        port = _DEFAULT_PORTS[parts.scheme]
+    elif port <= 0:
         return None
-    return f"{parts.scheme}://{host}:{port}"
+    shown_host = f"[{host}]" if ":" in host else host
+    return f"{parts.scheme}://{shown_host}:{port}"
 
 
 class CatalogError(ValueError):
@@ -511,7 +517,7 @@ class ToolCatalog:
 
     def load_file(self, path: Path, *, instance: bool = False) -> None:
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            data = load_yaml(path.read_text(encoding="utf-8")) or {}
         except yaml.YAMLError as exc:
             raise CatalogError(f"{path} is not valid YAML: {exc}") from exc
         if not isinstance(data, Mapping):
@@ -638,7 +644,7 @@ class ToolCatalog:
     def load_procedures(self, handlers_file: Path) -> None:
         """Trusted installed-procedure handlers, each needing its reviewed level."""
 
-        data = yaml.safe_load(handlers_file.read_text(encoding="utf-8")) or {}
+        data = load_yaml(handlers_file.read_text(encoding="utf-8")) or {}
         for handler_id, raw in (data.get("handlers") or {}).items():
             self.add_tool(
                 ToolDefinitionV1(
@@ -824,8 +830,18 @@ class ToolCatalog:
     def resolve_http(self, method: str, url: str) -> OperationResolutionV1:
         """The web API operation a request needs, found by its host."""
 
-        host = (urlsplit(url).hostname or "").lower()
-        tool_id = self.http_origins.get(web_origin(url) or "") or self.http_hosts.get(host)
+        raw_url = str(url or "")
+        try:
+            host = (urlsplit(raw_url).hostname or "").lower()
+        except ValueError:
+            return OperationResolutionV1(
+                tool_id=UNLISTED_WEB_TOOL,
+                operation=f"{str(method or '').strip().lower() or 'request'}:unrecognized_url",
+                level=AccessLevel.FULL,
+                source=ClassificationSource.UNREVIEWED,
+                detail="The request URL is not valid.",
+            )
+        tool_id = self.http_origins.get(web_origin(raw_url) or "") or self.http_hosts.get(host)
         if tool_id is None:
             return OperationResolutionV1(
                 tool_id=UNLISTED_WEB_TOOL,

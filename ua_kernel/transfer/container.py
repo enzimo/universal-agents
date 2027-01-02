@@ -26,6 +26,7 @@ import logging
 import os
 import stat
 import zipfile
+import zlib
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Iterator
@@ -385,6 +386,10 @@ def _checked_entries(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
             raise TransferFileError(
                 f"The entry {info.filename!r} is not a regular file."
             )
+        if info.flag_bits & 0x1:
+            raise TransferFileError(
+                f"The entry {info.filename!r} uses unsupported ZIP-level encryption."
+            )
         if info.compress_type not in _ALLOWED_COMPRESSION:
             raise TransferFileError(
                 f"The entry {info.filename!r} uses an unsupported compression method."
@@ -430,14 +435,19 @@ def _read_bounded(archive: zipfile.ZipFile, name: str, expected: int) -> bytes:
 
     chunks: list[bytes] = []
     total = 0
-    with archive.open(name) as stream:
-        for chunk in iter(lambda: stream.read(_CHUNK), b""):
-            total += len(chunk)
-            if total > expected:
-                raise TransferFileError(
-                    f"The member {name!r} unpacks to more than its stated size."
-                )
-            chunks.append(chunk)
+    try:
+        with archive.open(name) as stream:
+            for chunk in iter(lambda: stream.read(_CHUNK), b""):
+                total += len(chunk)
+                if total > expected:
+                    raise TransferFileError(
+                        f"The member {name!r} unpacks to more than its stated size."
+                    )
+                chunks.append(chunk)
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError) as exc:
+        raise TransferFileError(
+            f"The member {name!r} could not be read from the transfer archive."
+        ) from exc
     return b"".join(chunks)
 
 

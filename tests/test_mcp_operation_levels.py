@@ -140,3 +140,15 @@ def test_only_an_active_administrator_confirms_levels(installed, people, by, ref
     with pytest.raises(SystemExit, match=refusal):
         _mcp_operation_levels(arguments)
     assert load_operation_levels(store.paths, active.connection_id).operations["ask"].confirmed_level is None
+
+
+@pytest.mark.parametrize("bad_id", ["../records/escape", "sub/id", "..", ".", "a\\b", "a\x00b"])
+def test_operation_levels_reject_path_traversal_connection_ids(installed, bad_id: str) -> None:
+    _root, _path, store, active = installed
+
+    with pytest.raises(ValueError, match="Invalid MCP connection id"):
+        load_operation_levels(store.paths, bad_id)
+    with pytest.raises(ValueError, match="Invalid MCP connection id"):
+        record_discovered_hints(store.paths, bad_id, active.operations, {})
+    with pytest.raises(ValueError, match="Invalid MCP connection id"):
+        confirm_operation_levels(store.paths, bad_id, {"ask": READ}, confirmed_by="admin")

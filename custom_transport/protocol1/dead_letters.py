@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import calendar
+import contextlib
 import hashlib
 import hmac
 import json
@@ -1815,6 +1816,16 @@ class DeliveryAdvisoryWatch:
     async def run(self, stop: asyncio.Event) -> None:
         """Continuously watch ``UA1_DLQ_ADVISORY_<team>`` until ``stop`` fires."""
 
+        try:
+            await self._watch(stop)
+        finally:
+            await self._end_subscription()
+
+    async def _end_subscription(self) -> None:
+        subscription, self._pull_sub = self._pull_sub, None
+        await end_pull_subscription(subscription)
+
+    async def _watch(self, stop: asyncio.Event) -> None:
         while not stop.is_set():
             try:
                 live = self._live_fn()
@@ -1838,7 +1849,7 @@ class DeliveryAdvisoryWatch:
                     self._stream,
                     self._consumer,
                 )
-                self._pull_sub = None
+                await self._end_subscription()
                 if await _sleep_or_stop(min(5.0, self._max_retry_seconds), stop):
                     return
 
@@ -2125,6 +2136,20 @@ async def bind_pull_consumer(nc: Any, *, stream: str, consumer: str) -> Any:
 
     js = nc.jetstream()
     return await js.pull_subscribe_bind(consumer, stream=stream)
+
+
+async def end_pull_subscription(subscription: Any) -> None:
+    """Give up a subscription from ``bind_pull_consumer`` when its watch ends.
+
+    nats-py takes fetched messages off the subscription's queue without marking them done.
+    Closing the connection drains every subscription it still has, so one left behind makes
+    the close wait for that queue until nats-py's 30 second limit, longer than the launcher
+    lets a process take to stop.
+    """
+
+    if subscription is not None:
+        with contextlib.suppress(Exception):
+            await subscription.unsubscribe()
 
 
 async def bind_dlq_notice_consumer(nc: Any, *, stream: str, consumer: str) -> Any:

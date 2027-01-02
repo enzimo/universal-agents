@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import unquote, urlsplit
 
-import yaml
 
 from access_catalog.cli_commands import (
     CliCommandTable,
@@ -35,6 +34,7 @@ from access_catalog.cli_commands import (
     split_flag,
 )
 from custom_messages.contracts.access_v2 import AccessLevel
+from ua_kernel.yaml_loading import load_yaml
 
 
 CLI_TABLE_DIR = Path(__file__).resolve().parents[1] / "ua_definitions" / "access" / "cli"
@@ -134,7 +134,7 @@ class CliPolicy:
 
 def _load_yaml(name: str) -> dict[str, Any]:
     path = CLI_TABLE_DIR / f"{name}.yaml"
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data = load_yaml(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("cli") != name:
         raise ValueError(f"{path} is not a command table for {name!r}.")
     return data

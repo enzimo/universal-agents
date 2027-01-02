@@ -588,8 +588,10 @@ async def _stream_subjects_once(js: Any, subject_filter: str) -> Optional[dict[s
         if last is not None and last not in page:
             return None
         found.update(page)
-        if not page or offset + len(page) >= total:
+        if offset + len(page) >= total:
             return found
+        if not page:
+            return None
         last = max(page)
         offset += max(len(page) - 1, 1)
 

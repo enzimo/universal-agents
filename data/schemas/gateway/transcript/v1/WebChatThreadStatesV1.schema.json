@@ -1,5 +1,42 @@
 {
   "$defs": {
+    "WebChatSavedAskSessionV1": {
+      "additionalProperties": false,
+      "description": "Compact reference to a locked saved Ask thread reported on live event polls (C12).",
+      "properties": {
+        "saved_knowledge_page": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Saved Knowledge Page",
+          "type": "string"
+        },
+        "saved_knowledge_url": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Saved Knowledge Url",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "session_key": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Session Key",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_key",
+        "saved_knowledge_page",
+        "saved_knowledge_url"
+      ],
+      "title": "WebChatSavedAskSessionV1",
+      "type": "object"
+    },
     "WebChatThreadCoordinationV1": {
       "additionalProperties": false,
       "description": "Live coordination status (waiting for another request, live claims) for one listed thread (§7.8).",
@@ -253,6 +290,14 @@
         "type": "string"
       },
       "title": "Open Request Session Keys",
+      "type": "array"
+    },
+    "saved_ask_sessions": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/WebChatSavedAskSessionV1"
+      },
+      "title": "Saved Ask Sessions",
       "type": "array"
     },
     "schema_version": {

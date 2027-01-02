@@ -53,6 +53,26 @@ class CacheTests(unittest.TestCase):
         os.environ["GITHUB_REF"] = "refs/heads/main"
         self.assertNotEqual(build_cache.scope(), "main")
 
+    def test_only_main_and_release_candidate_tags_use_mains_cache(self):
+        cases = {
+            ("push", "refs/heads/main"): True,
+            ("schedule", "refs/heads/main"): True,
+            ("workflow_dispatch", "refs/heads/main"): True,
+            ("push", "refs/tags/v0.12.0-rc.1"): True,
+            ("push", "refs/tags/v0.12.0"): False,
+            ("push", "refs/tags/v0.12.0-beta.1"): False,
+            ("push", "refs/tags/v0.12.0-rc.1-extra"): False,
+            ("push", "refs/heads/v0.12.0-rc.1"): False,
+            ("push", "refs/heads/feature"): False,
+            ("workflow_dispatch", "refs/tags/v0.12.0-rc.1"): False,
+            ("pull_request", "refs/heads/main"): False,
+            ("pull_request", "refs/pull/1/merge"): False,
+        }
+        for (event, ref), shared in cases.items():
+            os.environ["GITHUB_EVENT_NAME"], os.environ["GITHUB_REF"] = event, ref
+            with self.subTest(event=event, ref=ref):
+                self.assertEqual(build_cache.scope() == "main", shared)
+
     def test_total_budget_evicts_oldest_scope_and_keeps_neighbor(self):
         _, old = self.prepare()
         metadata = old / "entry.json"
@@ -69,6 +89,25 @@ class CacheTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue(new.exists())
         self.assertEqual(neighbor.read_text(), "keep")
+
+    def test_only_a_cache_used_since_the_last_measurement_is_measured_again(self):
+        _, old = self.prepare()
+        os.environ["GITHUB_REF"] = "refs/heads/feature"
+        _, new = self.prepare()
+        (new / "pip" / "data").write_bytes(b"x" * 3000)
+        with patch.object(build_cache, "size", wraps=build_cache.size) as size:
+            build_cache.prune(self.config, ci_hook.remove)
+            self.assertEqual({call.args[0] for call in size.call_args_list}, {old, new})
+            size.reset_mock()
+            build_cache.prune(self.config, ci_hook.remove)
+            size.assert_not_called()
+            # The next job on this cache fills it past the budget.
+            self.prepare()
+            (new / "pip" / "more").write_bytes(b"x" * 8000)
+            build_cache.prune(self.config, ci_hook.remove)
+            size.assert_called_once_with(new)
+        self.assertFalse(old.exists())
+        self.assertFalse(new.exists())
 
     def test_expiry_and_oversized_single_entry(self):
         _, path = self.prepare()

@@ -29,6 +29,7 @@ from custom_agents.structured_llm_messages import (
     StructuredTaskPayload,
     TaskResponseAction,
 )
+from custom_agents.task_steering_runtime import saved_proactive_guidance
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader
@@ -102,16 +103,23 @@ class _ScriptedLead:
         self.messages: list[object] = []
         self.unexpected: list[str] = []
 
-    async def invoke_async(self, prompt: str, **_: object) -> object:
+    async def invoke_async(self, prompt: object, **_: object) -> object:
+        prompt_text = (
+            prompt
+            if isinstance(prompt, str)
+            else "\n".join(str(block.get("text", "")) for block in prompt if isinstance(block, dict))
+            if isinstance(prompt, list)
+            else str(prompt)
+        )
         turn = next(
-            (item for item in self.turns if item.prompt is None and item.marker in prompt),
+            (item for item in self.turns if item.prompt is None and item.marker in prompt_text),
             None,
         )
         if turn is None:
-            self.unexpected.append(prompt)
+            self.unexpected.append(prompt_text)
             decision = _answer("Unexpected turn.")
         else:
-            turn.prompt = prompt
+            turn.prompt = prompt_text
             turn.started.set()
             if turn.release is not None:
                 await turn.release.wait()
@@ -427,8 +435,18 @@ async def test_guidance_for_a_queued_thread_is_accepted_before_it_starts(
         _Turn("BRAVO-REQUEST", _answer("Bravo finished with guidance."), release=hold_bravo),
     )
     async with _team(tmp_path, *turns) as team:
-        session = team.gateway.application.start_new_session().session_key
-        other = team.gateway.application.start_new_session().session_key
+        session_rec = team.gateway.application.start_new_session()
+        other_rec = team.gateway.application.start_new_session()
+        session = session_rec.session_key
+        other = other_rec.session_key
+        # New sessions default to Run concurrently on (parallel lanes); turn it off so both
+        # threads share the lead's main lane and BRAVO genuinely queues behind XRAY.
+        team.gateway.state_store.session_repository.set_session_parallel(
+            session, conversation_id=session_rec.conversation_id, parallel_thread=False
+        )
+        team.gateway.state_store.session_repository.set_session_parallel(
+            other, conversation_id=other_rec.conversation_id, parallel_thread=False
+        )
         await asyncio.wait_for(team.send("ALPHA-REQUEST", session_key=session), WAIT_SECONDS)
         xray = team.send("XRAY-REQUEST", session_key=other)
         await asyncio.wait_for(turns[1].started.wait(), WAIT_SECONDS)
@@ -462,6 +480,12 @@ async def test_guidance_for_a_queued_thread_is_accepted_before_it_starts(
             ]
         assert statuses() == [TaskSteeringStatus.ACCEPTED]
         assert not turns[2].started.is_set()
+        # Wait for the lead's control~ pull receiver to record the durable task.steer on task_b
+        # before releasing XRAY so BRAVO consumes it in its first turn rather than mid-turn.
+        await _wait_until(
+            lambda: bool(team.lead.turn_execution.pending_proactive_task_steering.get(task_b))
+            or bool(saved_proactive_guidance(team.lead.task_manager.get_task_info(task_b))[0])
+        )
         hold_other.set()
         await asyncio.wait_for(turns[2].started.wait(), WAIT_SECONDS)
         await _wait_until(

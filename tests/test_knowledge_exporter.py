@@ -732,8 +732,18 @@ def test_offline_cli_and_script_use_config_and_leave_sqlite_untouched(tmp_path: 
 
 
 def test_offline_exporter_refuses_older_config_and_older_database_schema(tmp_path: Path) -> None:
+    from runtime_settings.upgrade_policy import MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION
+
+    # Pre-0.10 instance_config -> upgrade-order refusal (never advises migrate-config).
+    pre_010_root = tmp_path / "pre_010_config_instance"
+    pre_010_cfg = _write_instance_config(pre_010_root, schema_version=12)
+    with pytest.raises(KnowledgeExportError, match="Run upgrades in order") as pre_exc:
+        load_knowledge_export_source(pre_010_cfg)
+    assert "v0.10.0" in str(pre_exc.value)
+
+    # Supported older 0.10.x instance_config -> advises starting once or running migrate-config.
     old_root = tmp_path / "old_config_instance"
-    old_cfg = _write_instance_config(old_root, schema_version=1)
+    old_cfg = _write_instance_config(old_root, schema_version=MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION)
     with pytest.raises(KnowledgeExportError, match="older schema version"):
         load_knowledge_export_source(old_cfg)
 

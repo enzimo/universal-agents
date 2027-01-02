@@ -244,6 +244,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
             "query_agent_state",
             "read_memory_facts",
             "reassign_subtask_custody",
+            "recall_topic_history",
             "recommend_federation_link",
             "recommend_host_join",
             "record_plan_action",

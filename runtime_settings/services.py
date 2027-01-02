@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from default_values import WEB_SERVICES_DEFAULTS
+from runtime_settings.values import _normalize_positive_float
 
 
 def _normalize_internal_service_base_url(
@@ -149,10 +150,9 @@ class Crawl4AIServiceSettings(BaseModel):
     @field_validator("timeout_seconds", mode="before")
     @classmethod
     def _normalize_positive_seconds(cls, value: Any) -> float:
-        parsed = float(value)
-        if parsed <= 0:
-            raise ValueError("web_services.crawl4ai.timeout_seconds must be > 0.")
-        return parsed
+        return _normalize_positive_float(
+            value, field_name="web_services.crawl4ai.timeout_seconds"
+        )
 
 
 def crawl4ai_base_url(configured: Any, env: Mapping[str, str] | None = None) -> str:
@@ -200,10 +200,9 @@ class SearXNGServiceSettings(BaseModel):
     @field_validator("timeout_seconds", mode="before")
     @classmethod
     def _normalize_timeout_seconds(cls, value: Any) -> float:
-        parsed = float(value)
-        if parsed <= 0:
-            raise ValueError("web_services.searxng.timeout_seconds must be > 0.")
-        return parsed
+        return _normalize_positive_float(
+            value, field_name="web_services.searxng.timeout_seconds"
+        )
 
     @field_validator("default_num_results", mode="before")
     @classmethod

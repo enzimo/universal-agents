@@ -27,6 +27,10 @@ def load_knowledge_export_source(config_path: str | Path, team_id: str | None = 
     """Read ``instance_config.yaml`` and return the manager storage settings and the team to export."""
 
     from runtime_settings.instance_config import GatewayInstanceConfig, inspect_instance_config_version
+    from runtime_settings.upgrade_policy import (
+        MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION,
+        UnsupportedUpgradeVersionError,
+    )
 
     resolved = Path(config_path).expanduser()
     if not resolved.is_file():
@@ -35,6 +39,15 @@ def load_knowledge_export_source(config_path: str | Path, team_id: str | None = 
         version_status = inspect_instance_config_version(resolved)
     except ValueError as exc:
         raise KnowledgeExportError(f"Cannot read instance configuration {resolved}: {exc}") from exc
+    if version_status.requires_intermediate_upgrade:
+        upgrade_error = UnsupportedUpgradeVersionError(
+            config_kind="instance_config.yaml",
+            detected_version=version_status.detected_version,
+            min_supported_version=MIN_UPGRADEABLE_INSTANCE_CONFIG_SCHEMA_VERSION,
+            latest_version=version_status.latest_version,
+            path=version_status.path,
+        )
+        raise KnowledgeExportError(str(upgrade_error))
     if version_status.needs_migration:
         raise KnowledgeExportError(
             f"Instance configuration {resolved} uses older schema version {version_status.detected_version} "

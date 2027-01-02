@@ -24,7 +24,6 @@ import inspect
 import logging
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
-import yaml
 
 from custom_agents.nested_delegation import (
     PEER_TOPOLOGIES,
@@ -48,6 +47,7 @@ from storage.thread_record_sql import ThreadRoutingContext
 from pydantic import MISSING
 
 from ua_kernel.shared_work_text import is_top_level_scheduled_or_system_work
+from ua_kernel.yaml_loading import load_yaml
 from custom_messages.wire.frame import VerifiedFrame, wire_dump, wire_optional
 from custom_messages.wire.kinds import KINDS, REQUESTER_KINDS, TOPOLOGIES
 from custom_messages.wire.models import RecipientAdministrators, RecipientPerson, TaskRequestBody, WireModel
@@ -123,7 +123,7 @@ class RoutingDecision:
 def load_topology_contact_texts() -> dict[str, dict[str, str]]:
     """Load ``contact_text`` paragraphs for every topology and role from ``team-topologies.yaml``."""
 
-    raw = yaml.safe_load(_TEAM_TOPOLOGIES_YAML.read_text(encoding="utf-8"))
+    raw = load_yaml(_TEAM_TOPOLOGIES_YAML.read_text(encoding="utf-8"))
     if not isinstance(raw, Mapping):
         raise ValueError(f"Invalid team-topologies.yaml at {_TEAM_TOPOLOGIES_YAML}")
     raw_topologies = raw.get("topologies")

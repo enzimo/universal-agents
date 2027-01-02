@@ -1379,6 +1379,8 @@ def test_cp5_extend_checks_live_access_and_release_handles_expired_claim(tmp_pat
         cedar.close()
 
 
+@pytest.mark.live
+@pytest.mark.postgres
 def test_cp4_cp5_handlers_on_postgres() -> None:
     import os
 
@@ -2051,6 +2053,8 @@ async def test_cp6_wait_rules_fifo_holdback_sibling_grant_c02_and_reconciliation
     assert timeout_msgs[0]["body"]["ended"] == {"why": "limit_reached", "still": "waiting_for_person"}
 
 
+@pytest.mark.live
+@pytest.mark.postgres
 def test_cp6_postgres_close_request_and_concurrency_races_c10_c19_c27_c29() -> None:
     """Real PostgreSQL 19: C27 close_request lifecycle + C29 20-iter claim race + C10/C19 20-iter delete vs claim/wait races."""
 
@@ -3064,6 +3068,8 @@ def test_cp7_covered_team_services_record_busy_replies(tmp_path: Path) -> None:
     body_model("knowledge.write.reply")[0].validate_python(kb_reply)
 
 
+@pytest.mark.live
+@pytest.mark.postgres
 def test_c33_postgres_first_claim_serializes_with_empty_team_id_delete() -> None:
     """C33: SharedWorkOperations.__init__ pre-seeds the team lock row so even a team's very first claim serializes with empty-team_id deletes."""
 

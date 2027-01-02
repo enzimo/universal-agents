@@ -13,10 +13,10 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from custom_messages.records.objectives import ObjectiveWorkBudget, ObjectiveWorkProfile
+from ua_kernel.yaml_loading import load_yaml
 
 
 LONG_HORIZON_PLAN_EXECUTION_SKILL = "long-horizon-plan-execution"
@@ -341,7 +341,7 @@ def load_objective_work_execution_config(
                 config_path,
             )
             continue
-        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        raw = load_yaml(config_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError(
                 f"Objective execution config {config_path} must contain a YAML mapping"

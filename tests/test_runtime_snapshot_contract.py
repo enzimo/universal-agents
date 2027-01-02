@@ -518,7 +518,7 @@ def test_single_task_save_call_sites_match_audited_allow_list():
     from collections import Counter
 
     repo_root = Path(__file__).resolve().parents[1]
-    excluded_top_dirs = {"tests", "scripts", "target", ".venv", ".git", "rust", "docs"}
+    excluded_top_dirs = {"tests", "scripts", "target", "rust", "docs"}
     direct_true_sites: set[tuple[str, str]] = set()
     non_literal_sites: set[tuple[str, str]] = set()
     term_record_single_task_calls: Counter[tuple[str, str]] = Counter()
@@ -528,10 +528,15 @@ def test_single_task_save_call_sites_match_audited_allow_list():
 
     for path in sorted(repo_root.rglob("*.py")):
         rel_parts = path.relative_to(repo_root).parts
-        if rel_parts[0] in excluded_top_dirs:
+        # Dot folders are never project code: CI keeps a scanner's packages in .ci-skillspector.
+        if rel_parts[0].startswith(".") or rel_parts[0] in excluded_top_dirs:
             continue
         rel = path.relative_to(repo_root).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        source = path.read_text(encoding="utf-8")
+        # Every recorded site names one of these, and parsing all files took over two minutes in CI.
+        if "single_task" not in source and "_persist_terminalization_record" not in source:
+            continue
+        tree = ast.parse(source, filename=rel)
 
         class _Visitor(ast.NodeVisitor):
             def __init__(self) -> None:

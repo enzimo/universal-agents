@@ -271,3 +271,255 @@ def test_inspect_tool_result_artifact_respects_artifact_repository_soft_deleted_
     assert purged_err["status"] == "failed"
     assert purged_err["failure_reason"] == "deleted_by_retention"
     assert purged_err["retryable"] is False
+
+
+def _write_text_artifact(
+    tmp_path: Path,
+    text: str,
+    *,
+    name: str = "artifact-json",
+    tool_name: str = "crawl4ai_crawl",
+    extra_manifest: dict | None = None,
+) -> Path:
+    artifact_dir = _tool_results_dir(tmp_path) / "task-1" / name
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    block_path = artifact_dir / "block_0.txt"
+    block_path.write_text(text, encoding="utf-8")
+    manifest = {
+        "manifest_version": 1,
+        "created_at": "2026-05-06T00:00:00+00:00",
+        "reason": "json_large",
+        "task_id": "task-1",
+        "agent_id": "agent-1",
+        "team_id": "team-1",
+        "conversation_id": "conversation-1",
+        "tool_name": tool_name,
+        "tool_use_id": "tool_crawl_1",
+        "original_tokens": max(1, len(text) // 4),
+        "original_chars": len(text),
+        "blocks": [
+            {
+                "index": 0,
+                "content_type": "text/plain",
+                "path": str(block_path),
+                "bytes": block_path.stat().st_size,
+                "chars": len(text),
+            }
+        ],
+    }
+    if extra_manifest:
+        manifest.update(extra_manifest)
+    manifest_path = artifact_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest_path
+
+
+def _crawl4ai_like_payload(markdown_body: str, *, html_chars: int = 150_000) -> dict:
+    return {
+        "success": True,
+        "results": [
+            {
+                "url": "https://example.com/status/123456",
+                "html": "<html>" + ("x" * html_chars) + "</html>",
+                "fit_html": None,
+                "success": True,
+                "cleaned_html": "<div>" + ("y" * 20_000) + "</div>",
+                "media": {"images": [], "videos": [], "audios": []},
+                "links": {"internal": [{"href": "/a"}], "external": [{"href": "https://example.net/repo"}]},
+                "downloaded_files": None,
+                "js_execution_result": None,
+                "screenshot": None,
+                "pdf": None,
+                "mhtml": None,
+                "markdown": {
+                    "raw_markdown": markdown_body,
+                    "markdown_with_citations": markdown_body,
+                    "fit_markdown": "",
+                },
+                "extracted_content": None,
+                "metadata": {"title": "Example Post", "content.type": "text/html", "author note": "public"},
+                "error_message": "",
+                "status_code": 200,
+                "tables": [],
+            }
+        ],
+    }
+
+
+def test_single_line_large_json_head_tail_read_chars_grep_outline_and_read_json(tmp_path):
+    from custom_tools.tool_result_artifact_tools import HARD_MAX_CHARS, inspect_tool_result_artifact
+
+    md_lines = [f"Repo {i}: https://example.com/org/project-{i} NEEDLE_{i}" for i in range(1, 21)]
+    markdown_body = "# Example Thread\n" + "\n".join(md_lines)
+    raw = json.dumps(_crawl4ai_like_payload(markdown_body))
+    assert "\n" not in raw
+    manifest = _write_text_artifact(
+        tmp_path,
+        raw,
+        extra_manifest={
+            "external_content_tainted": True,
+            "taint_sources": ["mcp:crawl4ai"],
+        },
+    )
+
+    # 1. head reports truncation and exact next_char on a single very long line.
+    head = _payload(inspect_tool_result_artifact(str(manifest), action="head", max_chars=HARD_MAX_CHARS))
+    assert head["status"] == "success"
+    assert head["truncated"] is True
+    assert head["next_char"] == HARD_MAX_CHARS
+    assert head["total_chars"] == len(raw)
+    assert head["lines"][0]["truncated"] is True
+
+    # 2. tail returns the actual end of the single-line file, not the beginning.
+    tail = _payload(inspect_tool_result_artifact(str(manifest), action="tail", max_chars=HARD_MAX_CHARS))
+    assert tail["truncated"] is True
+    assert tail["start_char"] == len(raw) - HARD_MAX_CHARS
+    assert "NEEDLE_20" in tail["lines"][0]["text"]
+
+    # 3. read_chars and read_range(start_char=...) continue from any character offset.
+    md_offset = raw.index("NEEDLE_20")
+    slice_page = _payload(
+        inspect_tool_result_artifact(str(manifest), action="read_chars", start_char=md_offset - 50, max_chars=500)
+    )
+    assert slice_page["status"] == "success"
+    assert "NEEDLE_20" in slice_page["text"]
+    assert slice_page["next_char"] == (md_offset - 50) + 500
+    assert slice_page["truncated"] is True
+    assert slice_page["external_content_tainted"] is True
+    assert slice_page["tool_name"] == "crawl4ai_crawl"
+
+    range_char_page = _payload(
+        inspect_tool_result_artifact(str(manifest), action="read_range", start_char=len(raw) - 300, max_chars=500)
+    )
+    assert range_char_page["status"] == "success"
+    assert range_char_page["truncated"] is False
+    assert range_char_page["next_char"] is None
+    assert range_char_page["text"] == raw[len(raw) - 300 :]
+
+    conflict = _payload(inspect_tool_result_artifact(str(manifest), action="read_range", start_line=2, start_char=100))
+    assert conflict["status"] == "failed"
+    assert conflict["failure_reason"] == "conflicting_offsets"
+
+    # 4. grep finds needles deep inside line 1 and returns centered snippets containing the match.
+    grep_tail = _payload(inspect_tool_result_artifact(str(manifest), action="grep", query="NEEDLE_20", max_chars=HARD_MAX_CHARS))
+    assert grep_tail["status"] == "success"
+    assert grep_tail["match_line_count"] == 1
+    assert grep_tail["truncated"] is True
+    assert any("NEEDLE_20" in item["text"] for item in grep_tail["matches"])
+    assert grep_tail["matches"][0]["char_offset"] > 100_000
+
+    grep_multi = _payload(inspect_tool_result_artifact(str(manifest), action="grep", query="NEEDLE_", max_chars=HARD_MAX_CHARS))
+    assert grep_multi["match_count"] >= 2
+    assert any("NEEDLE_1" in item["text"] for item in grep_multi["matches"])
+
+    # 5. stat and json_outline work on existing saved artifacts and list markdown.raw_markdown.
+    stat = _payload(inspect_tool_result_artifact(str(manifest), action="stat"))
+    assert stat["is_json"] is True
+    assert stat["char_count"] == len(raw)
+    assert stat["json_outline"]["results[0].markdown.raw_markdown"] == f"string ({len(markdown_body)} chars)"
+
+    outline = _payload(inspect_tool_result_artifact(str(manifest), action="json_outline", json_path="results[0].markdown"))
+    assert outline["status"] == "success"
+    assert outline["json_outline"]["raw_markdown"] == f"string ({len(markdown_body)} chars)"
+    assert outline["external_content_tainted"] is True
+
+    # 6. read_json decodes string fields verbatim (real newlines) and supports $-prefix, negative indices, and quoted keys.
+    md_read = _payload(
+        inspect_tool_result_artifact(
+            str(manifest),
+            action="read_json",
+            json_path="results[0].markdown.raw_markdown",
+            max_chars=HARD_MAX_CHARS,
+        )
+    )
+    assert md_read["status"] == "success"
+    assert md_read["value_type"] == "string"
+    assert md_read["text"] == markdown_body
+    assert md_read["truncated"] is False
+    assert md_read["next_char"] is None
+    assert md_read["external_content_tainted"] is True
+
+    dotted = _payload(
+        inspect_tool_result_artifact(str(manifest), action="read_json", json_path='$.results[-1].metadata["content.type"]')
+    )
+    assert dotted["text"] == "text/html"
+    spaced = _payload(
+        inspect_tool_result_artifact(str(manifest), action="read_json", json_path="results[0].metadata['author note']")
+    )
+    assert spaced["text"] == "public"
+
+    # 7. Error cases report clear reasons and available keys.
+    missing = _payload(inspect_tool_result_artifact(str(manifest), action="read_json", json_path="results[0].no_such_key"))
+    assert missing["failure_reason"] == "json_path_not_found"
+    assert "markdown" in missing["message"]
+
+    oob = _payload(inspect_tool_result_artifact(str(manifest), action="read_json", json_path="results[9]"))
+    assert oob["failure_reason"] == "json_path_not_found"
+    assert "out of range" in oob["message"]
+
+    bad_path = _payload(inspect_tool_result_artifact(str(manifest), action="read_json", json_path="results[0"))
+    assert bad_path["failure_reason"] == "invalid_json_path"
+
+
+def test_multimegabyte_json_and_non_english_utf8_pagination(tmp_path):
+    from custom_tools.tool_result_artifact_tools import HARD_MAX_CHARS, inspect_tool_result_artifact
+
+    # ~4.5 MB single-line JSON with a 30,000-char multilingual Markdown field.
+    multilingual_chunk = "日本語の要約 — ملخص عربي — Résumé café 🚀\n"
+    long_markdown = "".join(f"Section {i}: {multilingual_chunk}" for i in range(600))
+    assert len(long_markdown) > HARD_MAX_CHARS * 2
+    big_raw = json.dumps(_crawl4ai_like_payload(long_markdown, html_chars=4_200_000), ensure_ascii=False)
+    manifest = _write_text_artifact(tmp_path, big_raw, name="artifact-big-utf8")
+
+    # Paginate read_json across the entire 30k-char multilingual Markdown field.
+    collected: list[str] = []
+    offset = 0
+    pages = 0
+    while True:
+        page = _payload(
+            inspect_tool_result_artifact(
+                str(manifest),
+                action="read_json",
+                json_path="results[0].markdown.raw_markdown",
+                start_char=offset,
+                max_chars=HARD_MAX_CHARS,
+            )
+        )
+        assert page["status"] == "success"
+        collected.append(page["text"])
+        pages += 1
+        if not page["truncated"]:
+            assert page["next_char"] is None
+            break
+        assert page["next_char"] == offset + len(page["text"])
+        offset = page["next_char"]
+        assert pages <= 10
+    assert pages >= 3
+    assert "".join(collected) == long_markdown
+
+    # grep locates non-English text inside the multi-megabyte single line.
+    grep_utf8 = _payload(inspect_tool_result_artifact(str(manifest), action="grep", query="ملخص عربي", max_chars=2000))
+    assert grep_utf8["status"] == "success"
+    assert grep_utf8["match_count"] >= 1
+    assert "ملخص عربي" in grep_utf8["matches"][0]["text"]
+
+
+def test_non_json_block_and_owner_isolation_on_new_actions(tmp_path):
+    from custom_tools.tool_result_artifact_tools import inspect_tool_result_artifact
+
+    plain_manifest = _write_text_artifact(tmp_path, "plain text without json\nsecond line\n", name="artifact-plain")
+    assert _payload(inspect_tool_result_artifact(str(plain_manifest), action="stat"))["is_json"] is False
+    assert _payload(inspect_tool_result_artifact(str(plain_manifest), action="json_outline"))["failure_reason"] == "not_json"
+    assert _payload(inspect_tool_result_artifact(str(plain_manifest), action="read_json"))["failure_reason"] == "not_json"
+
+    # Ownership check still blocks other agents/teams on every new action.
+    other_manifest = _write_text_artifact(
+        tmp_path,
+        json.dumps({"secret": "value"}),
+        name="artifact-other",
+        extra_manifest={"agent_id": "other-agent"},
+    )
+    for action in ("read_chars", "json_outline", "read_json"):
+        err = _payload(inspect_tool_result_artifact(str(other_manifest), action=action, json_path="secret"))
+        assert err["status"] == "failed"
+        assert err["failure_reason"] == "artifact_owner_required"

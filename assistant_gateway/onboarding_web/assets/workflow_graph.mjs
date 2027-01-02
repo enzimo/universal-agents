@@ -64,7 +64,11 @@ export function requestLineModel(request) {
 function isSameOriginPath(value) {
   const candidate = text(value);
   if (!candidate) return false;
-  if (candidate.startsWith("/") && !candidate.startsWith("//")) return true;
+  for (let i = 0; i < candidate.length; i += 1) {
+    const code = candidate.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  if (candidate.startsWith("/") && !candidate.startsWith("//") && !candidate.startsWith("/\\")) return true;
   try {
     const origin = globalThis.location ? globalThis.location.origin : "";
     return Boolean(origin) && new URL(candidate).origin === origin;
@@ -88,14 +92,23 @@ function element(tag, value, className = "") {
 
 // Layout follows dependency depth, so additional branches need no provider-specific UI.
 export function graphColumns(steps) {
-  const index = new Map(steps.map((step) => [step.step_id, step]));
+  const list = Array.isArray(steps) ? steps : [];
+  const index = new Map(list.map((step) => [step.step_id, step]));
   const depth = new Map();
+  const visiting = new Set();
   const visit = (id) => {
-    if (!depth.has(id)) depth.set(id, Math.max(-1, ...index.get(id).depends_on.map(visit)) + 1);
-    return depth.get(id);
+    if (depth.has(id)) return depth.get(id);
+    const step = index.get(id);
+    if (!step || visiting.has(id)) return -1;
+    visiting.add(id);
+    const deps = Array.isArray(step.depends_on) ? step.depends_on : [];
+    const level = Math.max(-1, ...deps.map(visit)) + 1;
+    visiting.delete(id);
+    depth.set(id, level);
+    return level;
   };
   const columns = [];
-  steps.forEach((step) => { const level = visit(step.step_id); (columns[level] ||= []).push(step); });
+  list.forEach((step) => { const level = visit(step.step_id); (columns[level] ||= []).push(step); });
   return columns;
 }
 
@@ -109,10 +122,18 @@ export function drawConnections(map) {
   svg.setAttribute("height", String(map.scrollHeight));
   svg.setAttribute("aria-hidden", "true");
   const rect = map.getBoundingClientRect();
+  const nodesByStepId = new Map();
+  map.querySelectorAll(".workflow-node").forEach((node) => {
+    if (node.dataset && node.dataset.stepId) nodesByStepId.set(node.dataset.stepId, node);
+  });
   record.steps.forEach((step) => {
-    const to = map.querySelector(`[data-step-id="${step.step_id}"]`).getBoundingClientRect();
-    step.depends_on.forEach((id) => {
-      const from = map.querySelector(`[data-step-id="${id}"]`).getBoundingClientRect();
+    const toNode = nodesByStepId.get(step.step_id);
+    if (!toNode) return;
+    const to = toNode.getBoundingClientRect();
+    (Array.isArray(step.depends_on) ? step.depends_on : []).forEach((id) => {
+      const fromNode = nodesByStepId.get(id);
+      if (!fromNode) return;
+      const from = fromNode.getBoundingClientRect();
       const x1 = from.right - rect.left + map.scrollLeft, y1 = from.top + from.height / 2 - rect.top;
       const x2 = to.left - rect.left + map.scrollLeft, y2 = to.top + to.height / 2 - rect.top;
       const mid = (x1 + x2) / 2;
@@ -207,7 +228,13 @@ export function renderWorkflowGraph(map, record, info, actions = {}) {
       if (step.recovery) node.append(element("p", `Next: ${step.recovery}`));
       if (Array.isArray(step.requests) && step.requests.length) node.append(renderRequestList(step.requests));
       if (Array.isArray(step.setups) && step.setups.length) node.append(renderSetupList(step.setups, actions));
-      if (step.depends_on.length) node.append(element("p", `Needs: ${step.depends_on.map((id) => record.steps.find((item) => item.step_id === id).title).join(", ")}`, "workflow-prerequisites"));
+      if (Array.isArray(step.depends_on) && step.depends_on.length) {
+        const names = step.depends_on.map((id) => {
+          const match = record.steps.find((item) => item.step_id === id);
+          return match ? match.title : id;
+        });
+        node.append(element("p", `Needs: ${names.join(", ")}`, "workflow-prerequisites"));
+      }
       if (step.optional) node.append(element("p", "Optional"));
       column.append(node);
     });

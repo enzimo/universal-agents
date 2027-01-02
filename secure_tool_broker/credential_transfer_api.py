@@ -145,6 +145,11 @@ def add_transfer_routes(app: web.Application, *, team_id: str, access_gate: Any 
     async def import_handler(request: web.Request) -> web.Response:
         try:
             payload = CredentialImportRequestV1.model_validate(await _payload(request))
+        except Exception as exc:  # malformed request; no value is in the message
+            raise web.HTTPBadRequest(text=f"Invalid credential import request ({type(exc).__name__}).") from exc
+        if payload.team_id != team_id:
+            raise web.HTTPForbidden(text="The credential import request names another team.")
+        try:
             records = decrypt_records(payload)
             index = credential_index(records)
             selected = set(payload.selected_keys) if payload.selected_keys is not None else {entry["key"] for entry in index}
@@ -154,10 +159,8 @@ def add_transfer_routes(app: web.Application, *, team_id: str, access_gate: Any 
             if any(raw["owner"]["kind"] == "person" and payload.person_ids is not None
                    and raw["owner"]["owner_id"] not in payload.person_ids for raw in records):
                 raise ValueError("a selected credential belongs to a person absent from the new team")
-        except Exception as exc:  # malformed request, wrong key or wrong version; no value is in the message
+        except Exception as exc:  # wrong key, wrong version, or invalid selection; no value is in the message
             raise web.HTTPBadRequest(text=f"Invalid credential import request ({type(exc).__name__}).") from exc
-        if payload.team_id != team_id:
-            raise web.HTTPForbidden(text="The credential import request names another team.")
         if payload.dry_run:
             outcomes = [CredentialOutcomeV1(key=entry["key"], owner=entry["owner"], imported=False,
                                            reason="review only; nothing stored")

@@ -21,6 +21,7 @@ from config_loader import (
     validate_llm_override_payload,
 )
 from custom_agents.strands_model_factory import uses_openai_reasoning_summary_transport
+from ua_kernel.yaml_loading import load_yaml
 
 try:  # pragma: no cover - supported deployments are Unix based.
     import fcntl
@@ -229,7 +230,7 @@ def disable_unsupported_reasoning_summary(
 
     with _exclusive_lock(override_path):
         previous_bytes = override_path.read_bytes() if override_path.exists() else b""
-        raw = yaml.safe_load(previous_bytes.decode("utf-8")) if previous_bytes else {}
+        raw = load_yaml(previous_bytes.decode("utf-8")) if previous_bytes else {}
         payload = _validated_payload(raw, source=override_path)
         model_capabilities = payload.setdefault("model_capabilities", {})
         if not isinstance(model_capabilities, dict):  # defensive after validation
@@ -279,7 +280,7 @@ def disable_unsupported_reasoning_summary(
             os.chmod(backup_path, stat.S_IMODE(override_path.stat().st_mode))
         _atomic_write(override_path, payload)
         persisted = _validated_payload(
-            yaml.safe_load(override_path.read_text(encoding="utf-8")),
+            load_yaml(override_path.read_text(encoding="utf-8")),
             source=override_path,
         )
         persisted_constraints = lookup_configured_model_request_constraints(

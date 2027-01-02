@@ -231,6 +231,7 @@ class GatewayApplication(Protocol):
         knowledge_view: KnowledgeView | None = None,
         referenced_conversations: Sequence[ConversationReferenceV1] | None = None,
         attachments: list[UserTaskAttachment] | None = None,
+        commit_terminal_response: Callable[[GatewayApplicationResponse, Callable[[], None]], None] | None = None,
     ) -> GatewayApplicationResponse:
         """Answer the named question waiting in a chat, with the files the person sent with the answer."""
 

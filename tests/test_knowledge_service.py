@@ -421,3 +421,40 @@ def test_publish_revert_and_merge_preserve_topics_across_upgrade_sequences(svc):
         base_revision=published_merge.revision,
     ).page
     assert cleared is not None and cleared.topic_path == ""
+
+
+def test_cross_team_actor_cannot_read_publish_reject_or_withdraw_another_teams_contribution(svc):
+    from dataclasses import replace
+
+    team_b_system = replace(agent("sys"), team_id="team_other")
+    team_b_alice = replace(agent("w1", person="alice"), team_id="team_other")
+    team_b_person = replace(person("alice"), team_id="team_other")
+    team_a_person = person("alice")
+    team_a_curator = agent("curator", person="alice", agent_type="KnowledgeCuratorAgent")
+
+    existing_b = svc.write(team_b_system, "team/ci", draft("Team B CI.")).page
+    create_contrib = svc.write(team_b_alice, "team/secret-plan", draft("Team B private plan.")).contribution
+    edit_contrib = svc.write(
+        team_b_alice, "team/ci", draft("Team B updated CI."), base_revision=existing_b.revision
+    ).contribution
+    assert create_contrib is not None and edit_contrib is not None
+
+    for actor in (team_a_person, team_a_curator):
+        for contrib_id in (create_contrib.contribution_id, edit_contrib.contribution_id):
+            for attempt in (
+                lambda a=actor, cid=contrib_id: svc.get_contribution(a, cid),
+                lambda a=actor, cid=contrib_id: svc.publish_contribution(a, cid),
+                lambda a=actor, cid=contrib_id: svc.reject_contribution(a, cid, reason="wrong team"),
+                lambda a=actor, cid=contrib_id: svc.withdraw_contribution(a, cid),
+            ):
+                with pytest.raises(KnowledgeError) as refused:
+                    attempt()
+                assert refused.value.code == CODE_NOT_FOUND
+
+    # Neither team's pages nor Team B's pending contributions were altered.
+    with pytest.raises(KnowledgeError) as missing_in_a:
+        svc.read(team_a_person, "team/secret-plan")
+    assert missing_in_a.value.code == CODE_NOT_FOUND
+    assert svc.read(team_b_system, "team/ci").page.body == "Team B CI."
+    assert svc.get_contribution(team_b_person, create_contrib.contribution_id).status is ContributionStatus.PENDING
+    assert svc.get_contribution(team_b_person, edit_contrib.contribution_id).status is ContributionStatus.PENDING

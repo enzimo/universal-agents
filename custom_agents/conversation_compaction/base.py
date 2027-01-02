@@ -54,6 +54,10 @@ class ConversationCompactionConfig:
     pre_compaction_review_hook: Optional[
         Callable[[ConversationStore, Mapping[str, Any], Sequence[Mapping[str, Any]]], Any]
     ] = None
+    # Called after a context epoch commits so newly compacted turns are consolidated into the Dream topic graph.
+    post_compaction_dream_hook: Optional[
+        Callable[[ConversationStore, Mapping[str, Any], Sequence[Mapping[str, Any]], Mapping[str, Any]], Any]
+    ] = None
 
 
 class ConversationCompactor(ABC):

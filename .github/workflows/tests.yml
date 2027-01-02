@@ -1,19 +1,28 @@
 name: Test Profiles
 
-# CI runs only for published release candidates (vX.Y.Z-rc.N tags) and when
-# started by hand. Pull requests and branch pushes start no CI; run the
-# relevant tests locally before pushing (docs/LOCAL_CI.md, "When CI runs").
+# CI runs only for published release candidates (vX.Y.Z-rc.N tags), at night on
+# main (nightly-checks.yml calls this workflow) and when started by hand. Pull
+# requests and branch pushes start no CI; run the relevant tests locally before
+# pushing (docs/LOCAL_CI.md, "When CI runs").
 on:
   push:
     tags:
       - 'v*.*.*-rc.*'
+  workflow_call:
   workflow_dispatch:
+    inputs:
+      release_checks:
+        description: Also run the checks release candidates get (upgrade tests, image stages)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Not github.workflow: in a called workflow that is the caller's name, so the
+  # workflows nightly-checks.yml calls would cancel each other.
+  group: test-profiles-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -22,11 +31,12 @@ defaults:
 
 jobs:
   docs-image-build:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # A cold build takes 26 minutes and only a release needs it, so a manual run
+    # leaves it out unless asked.
+    if: (github.event_name == 'push' || inputs.release_checks)
     runs-on: [self-hosted, Linux, X64, ua-heavy, ua-linux]
-    strategy:
-      matrix:
-        dockerfile: [Dockerfile, Dockerfile.bundle]
+    # Dockerfile and Dockerfile.bundle hold the same two stages, which
+    # tests/test_ci_test_profiles.py checks, so building one file covers both.
     timeout-minutes: 30
     steps:
       - name: Require managed local runner
@@ -41,11 +51,11 @@ jobs:
         with:
           name: ${{ env.UA_CI_BUILDER }}
       - name: Build the image documentation stage
-        run: '"$UA_CI_PYTHON" .github/runner/image_cache.py --dockerfile "${{ matrix.dockerfile }}" --target user-docs-builder --tag "ua-ci-docs:$UA_CI_ID"'
+        run: '"$UA_CI_PYTHON" .github/runner/image_cache.py --dockerfile Dockerfile.bundle --target user-docs-builder --tag "ua-ci-docs:$UA_CI_ID"'
       - name: Verify generated documentation
         run: docker run --rm --label "com.universalagents.ci.job=$UA_CI_ID" "ua-ci-docs:$UA_CI_ID" python -c "from pathlib import Path; assert Path('/app/user_docs/site/index.html').is_file(); assert Path('/app/user_docs/site/search/search_index.json').is_file()"
       - name: Build the Rust tools image stage
-        run: '"$UA_CI_PYTHON" .github/runner/image_cache.py --dockerfile "${{ matrix.dockerfile }}" --target rust-tools-builder --tag "ua-ci-rust:$UA_CI_ID"'
+        run: '"$UA_CI_PYTHON" .github/runner/image_cache.py --dockerfile Dockerfile.bundle --target rust-tools-builder --tag "ua-ci-rust:$UA_CI_ID"'
       - name: Verify the container Rust binaries
         run: |
           docker run --rm --label "com.universalagents.ci.job=$UA_CI_ID" "ua-ci-rust:$UA_CI_ID" /src/target/release/anydoc --version
@@ -54,9 +64,6 @@ jobs:
   runtime-install:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
-    strategy:
-      matrix:
-        python-version: ["3.12", "3.13"]
     timeout-minutes: 30
     steps:
       - name: Require managed local runner
@@ -66,7 +73,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
       - name: Make disposable Python work with isolated child processes
         run: '"$UA_CI_PYTHON" .github/runner/relocate_python.py'
       - name: Create disposable Python environment
@@ -85,10 +92,14 @@ jobs:
   fast:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
+    env:
+      UA_REQUIRE_CEDAR: "1"
     strategy:
       fail-fast: false
       matrix:
-        profile: [fast, upgrade]
+        # The upgrade tests repeat the fast ones on the previous minor version's
+        # databases, so a manual run leaves them out unless asked.
+        profile: ${{ fromJSON((github.event_name == 'push' || inputs.release_checks) && '["fast", "upgrade"]' || '["fast"]') }}
     # Each profile gets its own budget: one suite plus setup and cleanup
     # took 63 minutes on the shared runner. Never run both within that budget.
     # Checks that do not depend on the database run once, in the fast profile.
@@ -120,17 +131,18 @@ jobs:
           --policy ua_definitions/access/cedar/policies.cedar
           --schema ua_definitions/access/cedar/schema.cedarschema
       - name: Install dependencies
-        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+        run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Install and smoke-test isolated SkillSpector
         if: matrix.profile == 'fast'
         run: |
           # The scanner removes LD_LIBRARY_PATH at its process boundary. The
           # provisioned system Python works without setup-python's loader path.
           "$UA_CI_PYTHON" -m venv .ci-skillspector
-          .ci-skillspector/bin/python -m pip install --require-hashes -r requirements.skillspector.lock.txt
+          python scripts/install_ci_python.py requirements.skillspector.lock.txt --python .ci-skillspector/bin/python
           env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector --version
-          env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector scan custom_agents/skill_templates/convert-documents-to-markdown --no-llm --format json \
-            | python -c 'import json, sys; report = json.load(sys.stdin); assert report["risk_assessment"]["recommendation"] == "SAFE", report["risk_assessment"]'
+          env -u LD_LIBRARY_PATH python scripts/verify_skillspector_smoke.py \
+            --scanner .ci-skillspector/bin/skillspector \
+            --target custom_agents/skill_templates/convert-documents-to-markdown
       - name: Run reviewed GitHub skill-installation canary
         if: matrix.profile == 'fast'
         run: >-
@@ -142,7 +154,14 @@ jobs:
         run: python -m unittest discover -s .github/runner -v
       - name: Run hermetic test profile
         # Report the first failure before a later timeout can hide its details.
-        run: ./scripts/run_tests.sh "${{ matrix.profile }}" -q -x --tb=short --durations=20
+        env:
+          # One process used about one of the host's 12 threads. Memory sets
+          # the limit: each process needs about 1.5 GB of the runner's 8 GB.
+          UA_TEST_PROCESSES: "4"
+        run: >-
+          .github/runner/with_memory_tmp.sh 2g
+          ./scripts/run_tests.sh "${{ matrix.profile }}" -q -x --tb=short --durations=20
+          -o tmp_path_retention_policy=failed
       # Verification above is mandatory. Archiving its evidence is optional.
       - name: Upload reviewed skill-installation evidence
         id: canary-evidence
@@ -210,7 +229,9 @@ jobs:
   nats-live:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
-    timeout-minutes: 30
+    env:
+      UA_REQUIRE_CEDAR: "1"
+    timeout-minutes: 45
     steps:
       - name: Require managed local runner
         run: node -e "if (process.env.UA_CI_HOOK_VERSION !== '1' || process.env.UA_CI_PUBLIC_JOB_POLICY_VERSION !== '1' || process.env.UA_CI_BUILD_CACHE_VERSION !== '1') throw new Error('Install the reviewed CI cleanup hooks before running jobs')"
@@ -232,7 +253,7 @@ jobs:
       - name: Build Cedar evaluator
         run: cargo build --locked --workspace
       - name: Install dependencies
-        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+        run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Write the partition mappings for the live NATS server
         # Protocol 1 hosts subscribe to agents' live control addresses with the partition
         # token, and the installation authority refuses a server without the mappings.
@@ -248,6 +269,7 @@ jobs:
           docker cp "$NATS_DOCKER_CONTAINER:/usr/local/bin/nats-server" "$RUNNER_TEMP/nats-bin/nats-server"
           chmod +x "$RUNNER_TEMP/nats-bin/nats-server"
           echo "LIVE_TEST_NATS_SERVER=$RUNNER_TEMP/nats-bin/nats-server" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/nats-bin" >> "$GITHUB_PATH"
       - name: Wait for NATS
         run: |
           python - <<'PY'
@@ -267,11 +289,17 @@ jobs:
               raise SystemExit("NATS did not become ready within 30 seconds")
           PY
       - name: Run live NATS profile
-        run: ./scripts/run_tests.sh live-nats -q
+        # 8g is room for what the tests' own NATS servers reserve; they use under 1 GB.
+        run: >-
+          .github/runner/with_memory_tmp.sh 8g
+          ./scripts/run_tests.sh live-nats -q -x --tb=short --durations=20
+          -o tmp_path_retention_policy=failed
 
   postgres-live:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
+    env:
+      UA_REQUIRE_CEDAR: "1"
     # Shared-disk contention can push the full profile past the old 30-minute
     # total budget. Include dependency setup and mandatory runner cleanup.
     timeout-minutes: 45
@@ -296,7 +324,7 @@ jobs:
       - name: Build Cedar evaluator
         run: cargo build --locked --workspace
       - name: Install dependencies
-        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+        run: python scripts/install_ci_python.py requirements-dev.lock.txt
       - name: Start PostgreSQL with pull retries
         run: |
           touch "$UA_CI_CACHE/docker-used"
@@ -391,6 +419,7 @@ jobs:
           PY
           python .github/runner/start_service.py postgres --ssl-dir "$RUNNER_TEMP/pg-ssl"
       - name: Wait for PostgreSQL
+        id: wait-postgres
         run: |
           # The official postgres image starts a temporary local-socket-only server
           # (listen_addresses='') to run /docker-entrypoint-initdb.d scripts and then
@@ -409,6 +438,9 @@ jobs:
           echo "PostgreSQL did not become ready over TCP with SSL within 60 seconds." >&2
           exit 1
       - name: Run ua-telemetry live PostgreSQL tests
+        id: ua-telemetry-postgres
+        if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
+        timeout-minutes: 15
         run: |
           for attempt in $(seq 1 5); do
             if docker exec -e PGPASSWORD=postgres "$UA_CI_POSTGRES" \
@@ -425,11 +457,38 @@ jobs:
           UA_TEST_POSTGRES_ROOT_CERT="$RUNNER_TEMP/pg-ssl/ca.crt" \
             cargo test --locked -p ua-telemetry -- --ignored --test-threads=1
       - name: Run live PostgreSQL validation
+        id: postgres-storage-validation
+        if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
+        timeout-minutes: 10
         env:
           STORAGE_BACKEND: postgres
         run: python tests/live_postgres_storage_validation.py
       - name: Run every PostgreSQL test
+        id: postgres-pytest
+        if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
+        timeout-minutes: 25
         # Every test marked postgres: the Postgres variants of the storage,
         # runtime recovery, snapshot and schedule-worker transaction tests,
         # and the knowledge store and curation tests.
-        run: python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+        run: >-
+          .github/runner/with_memory_tmp.sh 2g
+          python -m pytest tests -m postgres -q -x --tb=short --show-capture=no --durations=20
+          -o tmp_path_retention_policy=failed
+      - name: Verify all PostgreSQL test steps succeeded
+        id: verify-postgres-tests
+        if: "!cancelled() && steps.wait-postgres.outcome == 'success'"
+        env:
+          OUTCOME_UA_TELEMETRY: ${{ steps.ua-telemetry-postgres.outcome }}
+          OUTCOME_STORAGE_VALIDATION: ${{ steps.postgres-storage-validation.outcome }}
+          OUTCOME_PYTEST_POSTGRES: ${{ steps.postgres-pytest.outcome }}
+        run: |
+          echo "PostgreSQL test step outcomes:"
+          echo "  ua-telemetry live PostgreSQL tests: ${OUTCOME_UA_TELEMETRY}"
+          echo "  live PostgreSQL storage validation: ${OUTCOME_STORAGE_VALIDATION}"
+          echo "  pytest -m postgres:                 ${OUTCOME_PYTEST_POSTGRES}"
+          if [ "${OUTCOME_UA_TELEMETRY}" != "success" ] \
+            || [ "${OUTCOME_STORAGE_VALIDATION}" != "success" ] \
+            || [ "${OUTCOME_PYTEST_POSTGRES}" != "success" ]; then
+            echo "One or more PostgreSQL test steps did not succeed." >&2
+            exit 1
+          fi

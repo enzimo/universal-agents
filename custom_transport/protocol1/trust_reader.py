@@ -24,7 +24,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import Awaitable, Callable
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from datetime import datetime, timedelta
 from typing import Any, Iterator, Optional
 
@@ -37,6 +37,7 @@ from custom_transport.nats_adapter import (
     nats_transport_config_from_settings,
 )
 from custom_transport.protocol1.bootstrap import read_bundle
+from custom_transport.protocol1.bucket_reads import reraise_if_cancelling
 from custom_transport.protocol1.host_runtime import FORGET_INTERVAL, TRUST_REFRESH_INTERVAL
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import utc_now
@@ -484,14 +485,21 @@ class TrustReader:
                 connection_lost.set()
                 return
             try:
-                async for key, raw in self.records.watch(record, pattern):
-                    if stop.is_set() or connection_lost.is_set():
-                        return
-                    if raw is not None:
-                        await self._take_watch_bytes(key, raw)
+                async with aclosing(self.records.watch(record, pattern)) as changes:
+                    async for key, raw in changes:
+                        if stop.is_set() or connection_lost.is_set():
+                            return
+                        if raw is not None:
+                            await self._take_watch_bytes(key, raw)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - retry watch on transient NATS errors
+                reraise_if_cancelling(
+                    error,
+                    logger=self.logger,
+                    event="trust_reader_watch_cancelled_with_error",
+                    context=f"reader={self.reader_id} pattern={pattern}",
+                )
                 if self._looks_closed_error(error):
                     self.logger.warning(
                         "Trust reader NATS connection closed during watch; scheduling reconnect. "

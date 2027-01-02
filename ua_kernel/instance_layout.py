@@ -55,6 +55,9 @@ agent can reach:
     state (``mcp-hosting/``), installed permission definitions
     (``installed-permissions/``) and reviewed skill installs
     (``skill-installation/``).
+``services/``
+    What the servers the launcher starts itself keep: the message server's stored
+    messages, accounts, configuration and logs (``nats/``).
 ``trust/``
     The keys and trust records of the instance's message hosts
     (``custom_transport.protocol1``): the installation authority's key
@@ -134,6 +137,8 @@ TEAM_ENV_FILENAME = "team.env"
 # The operator's instance configuration; every settings change writes this file.
 INSTANCE_CONFIG_FILENAME = "instance_config.yaml"
 RUNTIME_DIRNAME = "runtime"
+SERVICES_DIRNAME = "services"
+NATS_SERVICE_DIRNAME = "nats"
 SKILL_INSTALLATION_DIRNAME = "skill-installation"
 ENVIRONMENT_OVERRIDES_FILENAME = "environment_overrides.json"
 # Locked by the supervisor and every agent process of one runtime run
@@ -482,6 +487,12 @@ class InstanceLayout:
         return self.root / RUNTIME_DIRNAME
 
     # Message hosts' keys and trust records (see module docstring)
+    @property
+    def nats_service_dir(self) -> Path:
+        """Folder of the message server the launcher starts itself (``docker.nats_service``)."""
+
+        return self.root / SERVICES_DIRNAME / NATS_SERVICE_DIRNAME
+
     @property
     def trust_dir(self) -> Path:
         return self.root / TRUST_DIRNAME

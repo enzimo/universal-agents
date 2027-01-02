@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-import shutil
+from tests.live_nats_support import find_nats_server_binary, require_nats_server_binary
 import signal
 import subprocess
 import time
@@ -40,7 +40,7 @@ pytestmark = [
     pytest.mark.integration,
     pytest.mark.nats,
     pytest.mark.asyncio,
-    pytest.mark.skipif(shutil.which("nats-server") is None, reason="nats-server binary is not installed"),
+    pytest.mark.skipif(find_nats_server_binary() is None, reason="nats-server binary is not installed"),
 ]
 
 _LISTENING = re.compile(r"Listening for client connections on 127\.0\.0\.1:(\d+)")
@@ -51,9 +51,7 @@ class _RestartableNatsServer:
     """Own nats-server process that can be stopped, reconfigured, reloaded, and restarted on the same port."""
 
     def __init__(self, folder: Path, *, operator_mode: bool = False) -> None:
-        executable = shutil.which("nats-server")
-        assert executable is not None
-        self.executable = executable
+        self.executable = require_nats_server_binary()
         self.folder = folder
         self.store_dir = folder / "store"
         self.config_path = folder / "nats.conf"

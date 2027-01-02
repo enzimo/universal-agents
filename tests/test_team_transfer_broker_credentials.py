@@ -1283,3 +1283,20 @@ def test_import_warns_for_legacy_env_catalog_entries_and_imports_unchanged(
     )
     assert isinstance(mixed_legacy, ToolResult)
     assert mixed_legacy.content["error_code"] == "credential_env_source_removed"
+
+
+@pytest.mark.asyncio
+async def test_import_route_refuses_other_team_before_decrypting() -> None:
+    operator = {"Authorization": f"Bearer {caller_token(CALLER_OPERATOR)}"}
+    service = SecureToolBrokerService(token=BROKER_ROOT, access_gate=open_gate())
+    async with TestClient(TestServer(service.build_app())) as client:
+        response = await client.post(
+            CREDENTIAL_TRANSFER_IMPORT_ROUTE,
+            json={
+                "team_id": "other-team",
+                "encryption_key_b64": "not-even-valid-base64!!!",
+                "ciphertext_b64": "not-valid-ciphertext!!!",
+            },
+            headers=operator,
+        )
+        assert response.status == 403

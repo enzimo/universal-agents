@@ -105,7 +105,7 @@ def test_a_seeding_failure_fails_the_run_even_when_product_code_catches_it(tmp_p
         schemas.connect(str(tmp_path / "store.db"))
     except Exception:
         pass
-    session = SimpleNamespace(exitstatus=pytest.ExitCode.OK)
+    session = SimpleNamespace(exitstatus=pytest.ExitCode.OK, config=SimpleNamespace())
     schemas.pytest_sessionfinish(session=session, exitstatus=0)
 
     assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
@@ -115,6 +115,34 @@ def test_a_seeding_failure_fails_the_run_even_when_product_code_catches_it(tmp_p
         "--upgrade-from failed 1 time(s); the first: tests/test_status.py::catches_everything: "
         f"--upgrade-from could not create its tables in {str(tmp_path / 'store.db')!r}: incomplete input"
     ]
+
+
+def test_a_seeding_failure_in_one_of_several_processes_fails_the_whole_run():
+    """With UA_TEST_PROCESSES, stores open in pytest-xdist's processes, but only the first process sets the result."""
+
+    process = _Schemas(seed=("CREATE TABLE older (value TEXT)",), capture=None)
+    process._seed_errors.append("tests/test_status.py::catches_everything: could not create its tables")
+    output: dict[str, object] = {}
+    process.pytest_sessionfinish(
+        session=SimpleNamespace(exitstatus=pytest.ExitCode.OK, config=SimpleNamespace(workeroutput=output)), exitstatus=0,
+    )
+
+    first = _Schemas(seed=("CREATE TABLE older (value TEXT)",), capture=None)
+    first.pytest_testnodedown(node=SimpleNamespace(workeroutput=output), error=None)
+    first.pytest_testnodedown(node=SimpleNamespace(), error="crashed before it reported")
+    session = SimpleNamespace(exitstatus=pytest.ExitCode.OK, config=SimpleNamespace())
+    first.pytest_sessionfinish(session=session, exitstatus=0)
+
+    assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
+
+
+def test_a_schema_capture_refuses_several_processes(tmp_path):
+    config = SimpleNamespace(
+        option=SimpleNamespace(numprocesses=4),
+        getoption=lambda name: str(tmp_path / "capture.sql") if name == "--capture-schema" else None,
+    )
+    with pytest.raises(pytest.UsageError, match="needs one process"):
+        upgrade_schemas.pytest_configure(config)
 
 
 def _tables(conn: sqlite3.Connection) -> set[str]:
@@ -178,7 +206,7 @@ def test_capture_from_a_run_that_did_not_pass_is_not_saved(tmp_path, reports, ex
     schemas._captured["CREATE TABLE IF NOT EXISTS kept (value TEXT)"] = None
     for nodeid, outcome in reports:
         schemas.pytest_runtest_logreport(_report(nodeid, outcome))
-    schemas.pytest_sessionfinish(session=SimpleNamespace(exitstatus=exitstatus), exitstatus=exitstatus)
+    schemas.pytest_sessionfinish(session=SimpleNamespace(exitstatus=exitstatus, config=SimpleNamespace()), exitstatus=exitstatus)
 
     assert not capture.exists()
     lines: list[tuple[str, dict]] = []
@@ -198,7 +226,7 @@ def test_capture_lists_the_tests_its_run_skipped(tmp_path):
     expected_failure = _report("tests/a.py::xfail", "skipped")
     expected_failure.wasxfail = "known"  # It ran.
     schemas.pytest_runtest_logreport(expected_failure)
-    schemas.pytest_sessionfinish(session=SimpleNamespace(exitstatus=0), exitstatus=0)
+    schemas.pytest_sessionfinish(session=SimpleNamespace(exitstatus=0, config=SimpleNamespace()), exitstatus=0)
 
     assert skipped_tests(capture) == ["tests/test_module_skip.py", "tests/a.py::needs_cedar"]
     assert read_schema_statements(capture) == ("CREATE TABLE IF NOT EXISTS kept (value TEXT)",)
@@ -601,6 +629,7 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
         "storage.db_locks",  # docstring example only
         "storage.deferred_messages_sql",  # called by runtime_state_repository
         "storage.runtime_snapshot_maintenance",  # offline repair helper (capture-only)
+        "storage.schedule_execution_records",  # called by schedule_repository and schedule_worker_repository
         "storage.schedule_occurrences",  # called by schedule_repository
         "storage.sqlite_connection",  # docstring/SQLite helper
         "storage.table_columns",  # docstring example only

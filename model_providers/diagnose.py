@@ -32,6 +32,7 @@ from pathlib import Path
 from model_providers.connection_test import (
     CONNECTION_TEST_PROMPT,
     ConnectionTestRequest,
+    _address_forms_in_order,
     _bearer,
     chat_completions_url,
     check_endpoint_address,
@@ -67,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout_seconds=args.timeout,
     )
     failed = False
-    for v1 in (base_url.rstrip("/") + "/v1", base_url):
+    for v1 in _address_forms_in_order(base_url):
         url = chat_completions_url(v1)
         plain = run_provider_call(
             lambda url=url: post_json(

@@ -503,8 +503,12 @@ class GatewayTranscriptService:
         response: GatewayResponse | GatewayApplicationResponse,
         reply_to: GatewayTranscriptMessage,
         source_kind: str = TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
+        finalize_request: Callable[[], None] | None = None,
+        lock_request_correlation_id: str | None = None,
     ) -> GatewayTranscriptMessage | None:
         if not self.is_web_chat_route(session, route):
+            if finalize_request is not None:
+                finalize_request()
             return None
         owner = self._required_owner(session, route.canonical_user_id)
         existing_reply = self._repository.get_transcript_reply(
@@ -513,6 +517,8 @@ class GatewayTranscriptService:
             reply_to_message_id=reply_to.message_id,
         )
         if existing_reply is not None:
+            if finalize_request is not None:
+                finalize_request()
             return existing_reply
         message_type = str(response.message_type or "assistant_message")
         safe_content = self.history_text(
@@ -524,14 +530,20 @@ class GatewayTranscriptService:
         target_session = session
         target_conversation_id = response.conversation_id
         target_reply_to_id: str | None = reply_to.message_id
+        request_lock_id = str(lock_request_correlation_id or response.correlation_id or "").strip()
         for attempt in range(2):
+            prepared_attachments = self._prepare_notification_attachments(
+                session=target_session,
+                correlation_id=response.correlation_id,
+                attachments=tuple(response.attachments),
+            )
             try:
                 with self._unit_of_work_factory.transcript_unit_of_work() as unit_of_work:
-                    prepared_attachments = self._prepare_notification_attachments(
-                        session=target_session,
-                        correlation_id=response.correlation_id,
-                        attachments=tuple(response.attachments),
-                    )
+                    if finalize_request is not None and request_lock_id:
+                        # Lock gateway_requests BEFORE append_transcript_message locks
+                        # gateway_sessions on PostgreSQL so this atomic reply+finish
+                        # preserves record_request_agent's requests -> sessions lock order.
+                        unit_of_work.request.lock_request_for_update(request_lock_id)
                     message_id = self._ids.new_transcript_message_id()
                     message = unit_of_work.transcript.append_transcript_message(
                         TranscriptAppendRequest(
@@ -569,6 +581,8 @@ class GatewayTranscriptService:
                             correlation_id=response.correlation_id,
                             attachments=prepared_attachments,
                         )
+                    if finalize_request is not None:
+                        finalize_request()
                     unit_of_work.commit()
                 return message
             except SavedAskSessionLockedError:

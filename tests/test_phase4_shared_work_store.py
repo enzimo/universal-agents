@@ -604,6 +604,8 @@ def _pg_collect_node_types(node: dict[str, Any]) -> list[str]:
     return types
 
 
+@pytest.mark.live
+@pytest.mark.postgres
 def test_postgres_upgrade_scale_index_lookup_and_lock_order() -> None:
     dsn = (os.environ.get("LIVE_TEST_POSTGRES_DSN") or "").strip()
     if not dsn:
@@ -1838,6 +1840,8 @@ def test_cp3_retention_pruning_sqlite(tmp_path: Path) -> None:
     _seed_retention_and_verify(_sqlite_settings(tmp_path, "cp3_retention.db"), SQLITE)
 
 
+@pytest.mark.live
+@pytest.mark.postgres
 def test_cp3_person_departure_and_retention_postgres() -> None:
     dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
     if not dsn:

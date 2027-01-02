@@ -516,3 +516,38 @@ def test_after_authority_ready_failure_stops_authority_and_returns_exit_code_2(
         "stop:nats",
     ]
     assert "Authority-token first-start conversion exited with status 1" in caplog.text
+
+
+def test_message_host_stop_does_not_mask_startup_error_when_sigkill_wait_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cleanup after a failed start must log rather than raise TimeoutExpired after SIGKILL so the startup error survives."""
+    layout = InstanceLayout.at(tmp_path)
+    events: list[str] = []
+
+    class _UnkillableProc:
+        pid = 88888
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            events.append("terminate")
+
+        def kill(self) -> None:
+            events.append("kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            events.append(f"wait:{timeout}")
+            raise subprocess.TimeoutExpired(cmd="stuck", timeout=timeout or 0)
+
+    monkeypatch.setattr(message_hosts.subprocess, "Popen", lambda *_a, **_kw: _UnkillableProc())
+    monkeypatch.setattr(message_hosts, "serving_process", lambda _layout: (_ for _ in ()).throw(RuntimeError("read failed")))
+
+    with caplog.at_level(logging.ERROR, logger="docker.message_hosts"):
+        with pytest.raises(RuntimeError, match="read failed"):
+            message_hosts.start_team_services(layout, ["team-services"], {}, cwd=tmp_path, timeout_seconds=1.0)
+
+    assert events == ["terminate", "wait:10.0", "kill", "wait:5.0"]
+    assert "event=message_service_kill_failed" in caplog.text
+    assert "pid=88888" in caplog.text

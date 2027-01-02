@@ -1219,15 +1219,33 @@ def test_postgres_dialect_sql_uses_percent_s_and_standard_conflict_clauses() -> 
     assert issubclass(PostgresRuntimeStateRepository, _RelationalRuntimeStateRepository)
 
 
+@pytest.mark.live
+@pytest.mark.postgres
 def test_postgres_real_server_thread_record_lifecycle() -> None:
-    """C15: live PostgreSQL verification when UA_TEST_POSTGRES_DSN or POSTGRES_TEST_DSN is configured."""
+    """C15: live PostgreSQL verification when LIVE_TEST_POSTGRES_DSN (or UA_TEST_POSTGRES_DSN/POSTGRES_TEST_DSN) is configured."""
 
-    dsn = os.environ.get("UA_TEST_POSTGRES_DSN") or os.environ.get("POSTGRES_TEST_DSN")
-    if not dsn:
-        pytest.skip("Set UA_TEST_POSTGRES_DSN or POSTGRES_TEST_DSN to run real PostgreSQL thread-record tests.")
+    from uuid import uuid4
+    from psycopg.conninfo import make_conninfo
+    from storage.postgres_connection import connect_postgres
 
+    base_dsn = (
+        os.environ.get("LIVE_TEST_POSTGRES_DSN")
+        or os.environ.get("UA_TEST_POSTGRES_DSN")
+        or os.environ.get("POSTGRES_TEST_DSN")
+        or ""
+    ).strip()
+    if not base_dsn:
+        pytest.skip(
+            "Set LIVE_TEST_POSTGRES_DSN (or UA_TEST_POSTGRES_DSN/POSTGRES_TEST_DSN) "
+            "to run real PostgreSQL thread-record tests."
+        )
+
+    schema = f"ua_thread_rec_{uuid4().hex[:12]}"
+    with connect_postgres(base_dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+    scoped_dsn = make_conninfo(base_dsn, options=f"-csearch_path={schema}")
     settings = resolve_storage_settings(
-        {"backend": STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_POSTGRES: {"dsn": dsn}}
+        {"backend": STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_POSTGRES: {"dsn": scoped_dsn}}
     )
     store = RuntimeStateStore(storage_settings=settings)
     team_id = f"pg-team-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')}"
@@ -1317,6 +1335,8 @@ def test_postgres_real_server_thread_record_lifecycle() -> None:
     finally:
         store.clear_task_runtime(owner_old)
         store.clear_task_runtime(owner_new)
+        with connect_postgres(base_dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
 
 
 def test_allowed_topologies_config_validation_projection_and_operator_only(tmp_path: Path) -> None:

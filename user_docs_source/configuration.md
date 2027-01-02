@@ -773,12 +773,15 @@ goes away, sends nothing.
 
 ### Upgrading from the single workspace folder
 
-Earlier versions kept everything in `<instance_root>/workspace`. Upgrading the
-configuration (`assistant_cli.py migrate-config --config <instance_config.yaml>`,
-or the prompt on start) drops location settings that still hold their old defaults and stops
-with an explanation if one was customized. The MCP folder settings
-(`mcp.registry_dir`, `mcp.hosting.definitions_dir`, `mcp.hosting.state_dir`)
-are dropped the same way by the upgrade to instance configuration version 12
+Earlier 0.9 releases kept everything in `<instance_root>/workspace`. Moving a
+0.9 instance onto 0.11 requires upgrading through `v0.10.0` first (or using
+[team transfer](team-transfer.md)); see [Upgrading](upgrading.md). On `v0.10.0`,
+upgrading the configuration (`assistant_cli.py migrate-config --config
+<instance_config.yaml>`, or the prompt on start) drops location settings that
+still hold their old defaults and stops with an explanation if one was
+customized. The MCP folder settings (`mcp.registry_dir`,
+`mcp.hosting.definitions_dir`, `mcp.hosting.state_dir`) are dropped the same
+way by the `v0.10.0` upgrade to instance configuration version 12
 (`config.yaml` version 10); if you had moved those folders, move their
 contents to `runtime/mcp-connections`, `runtime/mcp-hosting/definitions` and
 `runtime/mcp-hosting/state` under the instance root, remove the settings, and
@@ -791,35 +794,35 @@ instance, run the printed commands, and start again.
 
 ### Upgrading from 0.9: the presence and concurrency settings
 
-The upgrade to instance configuration version 13 (`config.yaml` version 11)
-removes `transport.presence_max_age_seconds`. It set how long the presence
-stream kept agents' status messages; nothing uses that stream any more,
-because agents now announce themselves through the team's signed agent records. The
-upgrade to instance configuration version 14 (`config.yaml` version 12) then
-removes `agent.max_concurrent_top_level_tasks`, which files first written by
-0.9.4 or earlier still hold; later 0.9 releases ignored it, because worker
-pools decide how many tasks run at once. The upgrade to instance configuration
-version 16 (`config.yaml` version 14) removes the obsolete `ua_attachments`
-object-store settings (`nats_object_bucket`, `nats_object_ttl_seconds`,
-`nats_object_max_bytes`, and `remote_copy_enabled`); attachments and long request or answer text now
-travel through the bounded `UA1_BLOBS` store sized by
-`transport.queues.max_bytes.blobs` and kept for `agent.blob_retention_days`
-after a request ends (or deleted immediately when the person departs). A 0.9
-file goes through these upgrades in one run. The
-container and the desktop app upgrade `instance_config.yaml` at their first
-start and keep the old file as `instance_config.yaml.bak.v12`. Services you
-start yourself (`assistant_cli.py run-gateway` and the other `run-*`
-commands) ask to upgrade the file when run in a terminal; without one they
-stop and name `assistant_cli.py migrate-config --config <instance_config.yaml>`,
-which upgrades it and keeps the same backup. Neither checks that the team id,
-the agent types and the agent ids fit 0.10's message addresses, so when you
-come from 0.9, start the instance with the launcher first
-([Upgrading](upgrading.md)). A
-`config.yaml` you run with `strands_main.py --config` is upgraded when you
-confirm the prompt, or, without a terminal, when you run
-`strands_main.py --config <config.yaml> --migrate-config --yes`. A file of
-the current version that still names either setting is refused with a message
-that names it; remove the line.
+The `v0.10.0` upgrades to instance configuration versions 13, 14, and 16
+(`config.yaml` versions 11, 12, and 14) removed three retired 0.9 setting
+groups:
+
+- `transport.presence_max_age_seconds` (version 13 / `config.yaml` version 11):
+  nothing uses the old presence stream any more, because agents announce
+  themselves through the team's signed agent records.
+- `agent.max_concurrent_top_level_tasks` (version 14 / `config.yaml` version
+  12): worker pools decide how many tasks run at once.
+- The obsolete `ua_attachments` object-store settings (`nats_object_bucket`,
+  `nats_object_ttl_seconds`, `nats_object_max_bytes`, and `remote_copy_enabled`,
+  version 16 / `config.yaml` version 14): attachments and long request or answer
+  text now travel through the bounded `UA1_BLOBS` store sized by
+  `transport.queues.max_bytes.blobs` and kept for `agent.blob_retention_days`
+  after a request ends (or deleted immediately when the person departs).
+
+Universal Agents 0.11 only upgrades in place from 0.10.x (`instance_config.yaml`
+schema version 17 or newer, `config.yaml` schema version 15 or newer). Starting
+0.11 directly on a 0.9.x or earlier file stops without modifying settings or
+databases and tells you to run `v0.10.0` first (or move the team with
+[team transfer](team-transfer.md)); see [Upgrading](upgrading.md). For 0.10.x
+files, the container and desktop app upgrade `instance_config.yaml`
+automatically at first start and keep a `.bak.v<version>` backup; services you
+start yourself (`assistant_cli.py run-gateway` and the other `run-*` commands)
+prompt in a terminal or name `assistant_cli.py migrate-config --config
+<instance_config.yaml>`, and `strands_main.py --config <config.yaml>
+--migrate-config --yes` migrates a generic `config.yaml` non-interactively. A
+file of the current version that still names any retired setting is refused
+with a message that names it; remove the line.
 
 ## Data Folders
 
@@ -1250,14 +1253,13 @@ JetStream-backed delivery where configured. Verify:
 - Shared username/password NATS login (`NATS_USER`, `NATS_PASSWORD`, their
   `*_FILE` forms, `NATS_CREDENTIALS_FILE`, and
   `transport.nats_user`/`transport.nats_password`/`transport.credentials_file`)
-  was removed in 0.10. Bundled-NATS upgrades remove retired entries from
-  `team.env` and the saved `instance_config.yaml` automatically and strip legacy
-  container variables with a warning so you can remove them from your Compose
-  file or Docker secrets; external NATS setups and direct non-bundled starts
-  refuse startup before modifying disk state if any retired variable or field
-  is still set. Every process now authenticates in **NATS operator mode** with its
-  own short-lived, least-privilege NATS user JWT issued by the installation
-  authority.
+  was removed in 0.10. Startup (both bundled and external NATS) refuses to run
+  before modifying disk state if any retired variable or field is still set;
+  remove them from `team.env`, your Compose file or Docker secrets, and
+  `instance_config.yaml` (instances upgrading from 0.9.x must upgrade through
+  `v0.10.0` first so its automatic 0.9-to-0.10 cleanup completes). Every
+  process now authenticates in **NATS operator mode** with its own short-lived,
+  least-privilege NATS user JWT issued by the installation authority.
 - The bundled local NATS server runs strictly in operator mode. On first start,
   the launcher creates and stores the operator, account, account-signing, and
   system-account NKeys under `trust/authority/` (mode `0600`, directory `0700`)
@@ -1432,13 +1434,14 @@ TeamArchitect reports the failure to administrators. Administrators get an
 Inbox notice of each change and of problems that keep coming back. Only an operator changes the
 ceilings. The full list of settings, with comments, is in `config.example.yaml`.
 
-Upgrading moves `agent.schedule_workers.max_total_workers_per_team` and
+When upgrading from 0.9.x through `v0.10.0`, the configuration upgrade step
+(instance configuration version 11, `config.yaml` version 9) moves
+`agent.schedule_workers.max_total_workers_per_team` and
 `max_launches_per_type_per_hour` to `agent.worker_pools` when they were changed
 from their defaults, and drops `max_auto_workers_per_type`,
-`max_auto_workers_per_team` and `agent.delegation_assurance`; the configuration
-upgrade step does this automatically (instance configuration version 11,
-`config.yaml` version 9). Finish in-flight delegated work before upgrading: the
-earlier release's pickup checks are not carried over.
+`max_auto_workers_per_team` and `agent.delegation_assurance`. Finish in-flight
+delegated work before upgrading: the earlier release's pickup checks are not
+carried over.
 
 ## Deterministic execution
 

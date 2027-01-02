@@ -5,6 +5,7 @@ import ipaddress
 from typing import Any
 from pydantic import BaseModel, Field, field_validator, model_validator
 from default_values import EXECUTION_CONTROL_DEFAULTS
+from runtime_settings.values import _normalize_positive_float
 from custom_messages.contracts.execution_v1 import (
     ExecutionProfileV1,
     validate_ssh_host_syntax,
@@ -32,11 +33,10 @@ class ExecutionControlRunnerSettings(BaseModel):
         "tick_interval_seconds", "service_reconcile_interval_seconds", mode="before"
     )
     @classmethod
-    def _normalize_positive_float(cls, value: Any) -> float:
-        parsed = float(value)
-        if parsed <= 0:
-            raise ValueError("execution_control.runner interval settings must be > 0.")
-        return parsed
+    def _normalize_positive_float(cls, value: Any, info: Any) -> float:
+        return _normalize_positive_float(
+            value, field_name=f"execution_control.runner.{info.field_name}"
+        )
 
     @field_validator("max_concurrent_jobs", "lease_ttl_seconds", mode="before")
     @classmethod

@@ -52,5 +52,15 @@ async def start_aiohttp_site(
     runner = web_module.AppRunner(app, **runner_kwargs)
     await runner.setup()
     site = web_module.TCPSite(runner, host=host, port=port)
-    await site.start()
-    return AiohttpSite(runner=runner, site=site, host=host, port=int(port))
+    try:
+        await site.start()
+    except BaseException:
+        await runner.cleanup()
+        raise
+    actual_port = int(port)
+    if actual_port == 0:
+        server = getattr(site, "_server", None)
+        sockets = getattr(server, "sockets", None) or ()
+        if sockets:
+            actual_port = int(sockets[0].getsockname()[1])
+    return AiohttpSite(runner=runner, site=site, host=host, port=actual_port)

@@ -1729,3 +1729,321 @@ def test_c45_redirect_fallback_uses_id_generator_and_display_name_alias(
         f"Ask · Knowledge · Alice · {knowledge_ask_thread_code('usr_alice_canonical_999', attempt=2)}"
     )
     assert "usr_alice_canonical_999" not in (created2.session_alias or "")
+
+
+def test_atomic_reply_completion_serializes_with_lock_saved_ask_session_and_agent_trail(
+    settings: StorageSettings,
+) -> None:
+    """#373 + C02: atomic reply+finish serializes cleanly with lock_saved_ask_session and record_request_agent."""
+
+    import threading
+    from assistant_gateway.application.gateway_application import GatewayApplicationResponse
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.transcript_service import TranscriptRequestRecord
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.373_c02"))
+    web_sessions, _, transcript_service = _build_services(repo)
+    requests_svc = GatewayRequestService(repository=repo, unit_of_work_factory=repo)
+
+    # 1. ISS-9: Deterministic forced ordering calling lock_saved_ask_session while
+    # append_gateway_response is inside finalize_request (after transition_with_session_lineage
+    # ran, before transcript_unit_of_work commits). With an atomic transaction,
+    # lock_saved_ask_session blocks until commit and deterministically sees SEQUENCE_ADVANCED
+    # (never LOCKED). If finish-before-reply were split into separate transactions,
+    # lock_saved_ask_session would immediately see run_state='finished' with the stale
+    # sequence and deterministically return LOCKED.
+    import time
+
+    owner_atomic = "alice_atomic_forced"
+    ask_atomic = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id=owner_atomic,
+        display_name="Alice",
+    ).session
+    route_atomic = GatewayRequestRoute(
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id=owner_atomic,
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id=owner_atomic,
+        original_message_id="cid-atomic-forced",
+    )
+    corr_atomic = "corr_atomic_forced"
+    task_atomic = "task_atomic_forced"
+    accepted_atomic = transcript_service.accept_user_message(
+        session=ask_atomic,
+        route=route_atomic,
+        conversation_id=ask_atomic.conversation_id,
+        text="Question forced",
+        attachments=(),
+        request_record=TranscriptRequestRecord(
+            correlation_id=corr_atomic,
+            request_kind="interactive",
+            request_text="Question forced",
+            followup_to_task_id=None,
+            active_task_id=task_atomic,
+            run_state=RUN_STATE_RUNNING,
+            original_message_id="cid-atomic-forced",
+        ),
+    )
+    assert accepted_atomic is not None
+
+    after_transition = threading.Event()
+    forced_errors: list[BaseException] = []
+    forced_lock_outcomes: list[LockSavedAskSessionOutcome] = []
+
+    def _finalize_atomic_with_forced_lock_race() -> None:
+        requests_svc.transition_with_session_lineage(
+            correlation_id=corr_atomic,
+            status="completed",
+            session_key=ask_atomic.session_key,
+            conversation_id=ask_atomic.conversation_id,
+            last_task_id=task_atomic,
+            manager_agent_id="lead_1",
+            finished_task_id=task_atomic,
+        )
+        # Signal Thread 2 while still inside the uncommitted transaction, then pause so
+        # Thread 2 enters lock_saved_ask_session before commit.
+        after_transition.set()
+        time.sleep(0.3)
+
+    def _run_atomic_reply() -> None:
+        try:
+            transcript_service.append_gateway_response(
+                session=ask_atomic,
+                route=route_atomic,
+                response=GatewayApplicationResponse(
+                    text="Answer forced",
+                    conversation_id=ask_atomic.conversation_id,
+                    correlation_id=corr_atomic,
+                    message_type="task",
+                ),
+                reply_to=accepted_atomic,
+                finalize_request=_finalize_atomic_with_forced_lock_race,
+                lock_request_correlation_id=corr_atomic,
+            )
+        except BaseException as exc:
+            forced_errors.append(exc)
+
+    def _run_forced_lock() -> None:
+        try:
+            assert after_transition.wait(timeout=5.0)
+            res = repo.lock_saved_ask_session(
+                ask_atomic.session_key,
+                saved_knowledge_page="personal/ask-20261225-0000-forced",
+                expected_last_session_sequence=accepted_atomic.session_sequence,
+            )
+            forced_lock_outcomes.append(res.outcome)
+        except BaseException as exc:
+            forced_errors.append(exc)
+
+    tf1 = threading.Thread(target=_run_atomic_reply)
+    tf2 = threading.Thread(target=_run_forced_lock)
+    tf1.start()
+    tf2.start()
+    tf1.join(timeout=10.0)
+    tf2.join(timeout=10.0)
+    assert not forced_errors, forced_errors
+    assert forced_lock_outcomes == [LockSavedAskSessionOutcome.SEQUENCE_ADVANCED], (
+        f"Expected SEQUENCE_ADVANCED from atomic commit, got {forced_lock_outcomes}"
+    )
+    msgs_atomic = repo.list_transcript_messages(
+        owner_canonical_user_id=owner_atomic,
+        session_key=ask_atomic.session_key,
+        before_session_sequence=None,
+        limit=20,
+    )
+    assert [m.content for m in msgs_atomic] == ["Question forced", "Answer forced"]
+
+    # 1b. Concurrent barrier races between append_gateway_response and lock_saved_ask_session
+    # (covering both REQUEST_OPEN before reply acquires the lock and SEQUENCE_ADVANCED after).
+    for iteration in range(3):
+        ask = web_sessions.find_or_create_knowledge_ask_session(
+            owner_canonical_user_id=f"alice_race_{iteration}",
+            display_name="Alice",
+        ).session
+        owner = f"alice_race_{iteration}"
+        route = GatewayRequestRoute(
+            channel_name=DELIVERY_CHANNEL_WEBSITE,
+            user_id=owner,
+            chat_id=WEB_CHAT_CHAT_ID,
+            canonical_user_id=owner,
+            original_message_id=f"cid-race-{iteration}",
+        )
+        corr_id = f"corr_atomic_race_{iteration}"
+        task_id = f"task_atomic_race_{iteration}"
+        accepted = transcript_service.accept_user_message(
+            session=ask,
+            route=route,
+            conversation_id=ask.conversation_id,
+            text=f"Question {iteration}",
+            attachments=(),
+            request_record=TranscriptRequestRecord(
+                correlation_id=corr_id,
+                request_kind="interactive",
+                request_text=f"Question {iteration}",
+                followup_to_task_id=None,
+                active_task_id=task_id,
+                run_state=RUN_STATE_RUNNING,
+                original_message_id=f"cid-race-{iteration}",
+            ),
+        )
+        assert accepted is not None
+
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+        lock_outcomes: list[LockSavedAskSessionOutcome] = []
+
+        def _finish_reply() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                transcript_service.append_gateway_response(
+                    session=ask,
+                    route=route,
+                    response=GatewayApplicationResponse(
+                        text=f"Answer {iteration}",
+                        conversation_id=ask.conversation_id,
+                        correlation_id=corr_id,
+                        message_type="task",
+                    ),
+                    reply_to=accepted,
+                    finalize_request=lambda: requests_svc.transition_with_session_lineage(
+                        correlation_id=corr_id,
+                        status="completed",
+                        session_key=ask.session_key,
+                        conversation_id=ask.conversation_id,
+                        last_task_id=task_id,
+                        manager_agent_id="lead_1",
+                        finished_task_id=task_id,
+                    ),
+                    lock_request_correlation_id=corr_id,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        def _lock_stale_seq() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                res = repo.lock_saved_ask_session(
+                    ask.session_key,
+                    saved_knowledge_page=f"personal/ask-20261225-000{iteration}-race{iteration}",
+                    expected_last_session_sequence=accepted.session_sequence,
+                )
+                lock_outcomes.append(res.outcome)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_finish_reply)
+        t2 = threading.Thread(target=_lock_stale_seq)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not errors, errors
+        assert lock_outcomes in (
+            [LockSavedAskSessionOutcome.REQUEST_OPEN],
+            [LockSavedAskSessionOutcome.SEQUENCE_ADVANCED],
+        ), f"Unexpected lock outcome: {lock_outcomes}"
+        msgs = repo.list_transcript_messages(
+            owner_canonical_user_id=owner,
+            session_key=ask.session_key,
+            before_session_sequence=None,
+            limit=20,
+        )
+        assert [m.content for m in msgs] == [f"Question {iteration}", f"Answer {iteration}"]
+
+    # 2. C02 + C15: Deterministic forced interleaving between atomic reply+finish
+    # and record_request_agent for the SAME request. Pausing after append_transcript_message
+    # (which holds gateway_sessions) and before transition_with_session_lineage (which
+    # updates gateway_requests) reliably triggers DeadlockDetected on PostgreSQL if
+    # lock_request_for_update is removed, and succeeds cleanly when it is held.
+
+    owner = "alice_trail_forced"
+    ask = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id=owner,
+        display_name="Alice",
+    ).session
+    route = GatewayRequestRoute(
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id=owner,
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id=owner,
+        original_message_id="cid-trail-forced",
+    )
+    corr_id = "corr_trail_race_forced"
+    task_id = "task_trail_race_forced"
+    accepted = transcript_service.accept_user_message(
+        session=ask,
+        route=route,
+        conversation_id=ask.conversation_id,
+        text="Trail question forced",
+        attachments=(),
+        request_record=TranscriptRequestRecord(
+            correlation_id=corr_id,
+            request_kind="interactive",
+            request_text="Trail question forced",
+            followup_to_task_id=None,
+            active_task_id=task_id,
+            run_state=RUN_STATE_RUNNING,
+            original_message_id="cid-trail-forced",
+        ),
+    )
+    assert accepted is not None
+
+    after_append = threading.Event()
+    errors_trail: list[BaseException] = []
+    recorded_sessions: list[str | None] = []
+
+    def _finalize_with_pause() -> None:
+        after_append.set()
+        time.sleep(0.5)
+        requests_svc.transition_with_session_lineage(
+            correlation_id=corr_id,
+            status="completed",
+            session_key=ask.session_key,
+            conversation_id=ask.conversation_id,
+            last_task_id=task_id,
+            manager_agent_id="lead_1",
+            finished_task_id=task_id,
+        )
+
+    def _finish_reply_trail() -> None:
+        try:
+            transcript_service.append_gateway_response(
+                session=ask,
+                route=route,
+                response=GatewayApplicationResponse(
+                    text="Trail answer forced",
+                    conversation_id=ask.conversation_id,
+                    correlation_id=corr_id,
+                    message_type="task",
+                ),
+                reply_to=accepted,
+                finalize_request=_finalize_with_pause,
+                lock_request_correlation_id=corr_id,
+            )
+        except BaseException as exc:
+            errors_trail.append(exc)
+
+    def _record_trail() -> None:
+        try:
+            assert after_append.wait(timeout=5.0)
+            recorded_sessions.append(
+                repo.record_request_agent(
+                    active_task_id=task_id,
+                    agent_type="ResearchAgent",
+                    lead=False,
+                )
+            )
+        except BaseException as exc:
+            errors_trail.append(exc)
+
+    t1 = threading.Thread(target=_finish_reply_trail)
+    t2 = threading.Thread(target=_record_trail)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+    assert not errors_trail, errors_trail
+    req_after = repo.get_request(corr_id)
+    assert req_after is not None and req_after.run_state == "finished"
+    assert recorded_sessions == [ask.session_key]

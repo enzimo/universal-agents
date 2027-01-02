@@ -88,3 +88,91 @@ def test_administrators_add_blocked_patterns():
     scan = rules.scan("Project Bluebird ships in May.")
     assert [finding.kind for finding in scan.blocked] == ["custom:project codename"]
     assert "Bluebird" not in scan.blocked_message()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ask_c36487679880218d",
+        "ask_a8a4142817261585",
+        "commit 4f2a4111111111111111c5b4a3f0123456789abc",
+        "uuid 37828224-6310-005a-b2c3-d4e5f6070809",
+    ],
+    ids=["ask_thread_id_diners", "ask_thread_id_visa", "commit_hash_with_card_run", "uuid_with_card_run"],
+)
+def test_generated_hex_ids_and_uuids_are_not_blocked_or_redacted(text):
+    scan = RULES.scan(text)
+    assert not scan.is_blocked, [finding.describe() for finding in scan.blocked]
+    redacted, changed = RULES.redact(text)
+    assert redacted == text
+    assert changed is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "visa4111111111111111",
+        "SSN123-45-6789",
+        "4111 1111 1111 1111exp 12/27",
+        "4111111111111111CVV123",
+        "_4111111111111111_",
+        "_123-45-6789_",
+        "card_4111111111111111",
+        "ask_4111111111111111",
+        "cc30569309025904",
+        "cc36148900647913",
+        "card%3d30569309025904",
+        "378282246310005a",
+        "4222222222222abc",
+        "task_c36487679880218d",
+    ],
+    ids=[
+        "prefixed_visa",
+        "prefixed_ssn",
+        "card_with_exp_suffix",
+        "card_with_cvv_suffix",
+        "italic_card",
+        "italic_ssn",
+        "underscore_card",
+        "all_digit_id_outside_validated_front_matter",
+        "cc_prefixed_14_digit_diners_305",
+        "cc_prefixed_14_digit_diners_36",
+        "url_encoded_equals_14_digit_diners",
+        "15_digit_amex_with_hex_suffix",
+        "13_digit_visa_with_hex_suffix",
+        "non_ask_16_char_hex_prefix",
+    ],
+)
+def test_real_cards_and_ssns_with_adjacent_letters_or_formatting_remain_blocked(text):
+    scan = RULES.scan(text)
+    assert scan.is_blocked, text
+    redacted, changed = RULES.redact(text)
+    assert changed is True
+    assert "[REDACTED]" in redacted
+
+
+def test_telemetry_preview_redacts_card_and_ssn_after_escaped_newlines():
+    from custom_agents.telemetry_capture import redact_and_cap_preview
+
+    preview, changed, _raw_bytes = redact_and_cap_preview(
+        {"text": "my card\n4111 1111 1111 1111\nand ssn\n123-45-6789 ok"}
+    )
+    assert changed is True
+    assert preview is not None
+    assert "4111" not in preview
+    assert "123-45-6789" not in preview
+    assert preview.count("[REDACTED]") == 2
+
+
+def test_long_unbroken_card_like_run_is_blocked_in_linear_time():
+    import time
+
+    payload = "4111111111111111a" * 4000  # 68 KB unbroken run with a card match every 17 chars
+    started = time.perf_counter()
+    scan = RULES.scan(payload)
+    redacted, changed = RULES.redact(payload)
+    elapsed = time.perf_counter() - started
+    assert scan.is_blocked
+    assert changed is True
+    assert "4111111111111111" not in redacted
+    assert elapsed < 2.0, f"Bounded hex/UUID check took too long ({elapsed:.2f}s)"

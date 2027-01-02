@@ -14,6 +14,7 @@ from ua_kernel.storage_backends import (
 from default_values import ACTIVITY_COLLECTOR_DEFAULTS, OTEL_DEFAULTS, RETENTION_DEFAULTS, STORAGE_DEFAULTS
 from env_secrets import get_env_with_file_fallback
 from runtime_settings.common import _normalized_optional_string
+from runtime_settings.values import _normalize_positive_float
 
 if TYPE_CHECKING:
     from storage.config import StorageSettings
@@ -150,17 +151,9 @@ class ActivityCollectorSettings(BaseModel):
     )
     @classmethod
     def _normalize_float_settings(_cls, value: Any, info: Any) -> float:
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"activity_collector.{info.field_name} must be a number."
-            ) from exc
-        if parsed <= 0:
-            raise ValueError(
-                f"activity_collector.{info.field_name} must be greater than 0."
-            )
-        return parsed
+        return _normalize_positive_float(
+            value, field_name=f"activity_collector.{info.field_name}"
+        )
 
     @field_validator(
         "batch_max_events",

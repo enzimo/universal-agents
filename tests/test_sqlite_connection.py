@@ -128,7 +128,7 @@ def _exclusive_holder(path: str) -> sqlite3.Connection:
 def test_closing_a_connection_keeps_the_wal_instead_of_checkpointing_it(tmp_path):
     path = _wal_database(tmp_path / "kept.db")
     with connect_sqlite(path) as conn:
-        assert conn.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE) is True
+        assert conn._raw.getconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE) is True
         conn.execute("INSERT INTO work VALUES ('committed')")
     # The last connection closed: without the setting SQLite would have
     # checkpointed and deleted the WAL under an exclusive lock.
@@ -166,6 +166,36 @@ def test_open_waits_for_an_exclusive_lock_released_within_the_busy_timeout(tmp_p
         with connect_sqlite(path, busy_timeout_ms=3000) as conn:
             assert conn.execute("SELECT value FROM work").fetchall() == [("held",)]
         assert 0.2 <= time.monotonic() - started < 2.0
+    finally:
+        timer.join()
+
+
+def test_begin_write_default_busy_timeout_survives_multi_second_write_contention(tmp_path):
+    """Default busy_timeout must absorb multi-second writer queues on slow disks instead of failing at 2.5s."""
+
+    path = _wal_database(tmp_path / "contended_write.db")
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    holder.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+    holder.execute("PRAGMA synchronous=OFF")
+    holder.execute("BEGIN IMMEDIATE")
+    holder.execute("INSERT INTO work VALUES ('holder')")
+
+    def release_holder() -> None:
+        holder.execute("COMMIT")
+        holder.close()
+
+    timer = threading.Timer(3.0, release_holder)
+    timer.start()
+    try:
+        started = time.monotonic()
+        with connect_sqlite(path) as conn:
+            conn.begin_write()
+            conn.execute("INSERT INTO work VALUES ('waiter')")
+            conn.commit()
+        elapsed = time.monotonic() - started
+        assert elapsed >= 2.8
+        with connect_sqlite(path) as check:
+            assert check.execute("SELECT value FROM work ORDER BY rowid").fetchall() == [("holder",), ("waiter",)]
     finally:
         timer.join()
 
@@ -361,7 +391,7 @@ def test_schema_setup_commits_without_a_flush_and_data_still_with_one(tmp_path, 
     monkeypatch.setattr(sqlite_connection, "SQLITE_SYNCHRONOUS", "FULL")
     statements: list[str] = []
     with connect_sqlite(str(tmp_path / "store.db")) as conn:
-        conn.set_trace_callback(statements.append)
+        conn._raw.set_trace_callback(statements.append)
         conn.execute("CREATE TABLE IF NOT EXISTS work (value TEXT)")
         conn.execute("ALTER TABLE work ADD COLUMN detail TEXT")
         conn.execute("INSERT INTO work (value) VALUES ('kept')")
@@ -1024,3 +1054,34 @@ def test_f8_storage_compact_fails_closed_when_process_run_lock_is_unproven(tmp_p
     assert "process_run.lock" in output
     with connect_sqlite(str(manager_db)) as conn:
         assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+
+
+def test_read_only_connect_closes_connection_when_pragma_setup_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from storage.read_only import read_only_repositories
+
+    db_path = tmp_path / "ro.db"
+    with connect_sqlite(str(db_path)) as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        conn.commit()
+
+    closed_flag = {"closed": False}
+
+    class _FailingReadOnlyConn:
+        def __init__(self) -> None:
+            self.row_factory = None
+
+        def execute(self, sql: str, *_args, **_kwargs):
+            if sql == "PRAGMA query_only=ON":
+                raise sqlite3.OperationalError("database is locked")
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+        def close(self) -> None:
+            closed_flag["closed"] = True
+
+    monkeypatch.setattr(sqlite_connection.sqlite3, "connect", lambda *_a, **_kw: _FailingReadOnlyConn())
+
+    with read_only_repositories():
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            connect_sqlite(str(db_path))
+
+    assert closed_flag["closed"] is True

@@ -818,11 +818,12 @@ def test_onboard_rerun_refuses_a_configuration_changed_after_reconciliation_read
 
 def test_onboard_base_config_refuses_custom_removed_locations(monkeypatch, tmp_path):
     """Custom control-file locations must be moved by hand before onboarding."""
+    from config_loader import CONFIG_SCHEMA_VERSION
 
     _clear_onboarding_runtime_env(monkeypatch)
     base_config = tmp_path / "config.yaml"
     base_config.write_text(
-        "schema_version: 1\n"
+        f"schema_version: {CONFIG_SCHEMA_VERSION}\n"
         "workspace:\n"
         "  skills_dir: custom-skills\n"
         "  llm_override_path: CUSTOM_OVERRIDES.yaml\n",
@@ -840,11 +841,11 @@ def test_onboard_base_config_refuses_custom_removed_locations(monkeypatch, tmp_p
     )
     monkeypatch.chdir(tmp_path)
 
-    with pytest.raises(ValueError, match="no longer configurable") as raised:
+    with pytest.raises(ValueError, match="has been removed") as raised:
         _onboard(args)
 
-    assert "workspace.skills_dir=custom-skills" in str(raised.value)
-    assert "workspace.llm_override_path=CUSTOM_OVERRIDES.yaml" in str(raised.value)
+    assert "workspace.skills_dir" in str(raised.value)
+    assert "workspace.llm_override_path" in str(raised.value)
     assert not (tmp_path / "instances" / "mybot" / "instance_config.yaml").exists()
 
 

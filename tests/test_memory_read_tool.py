@@ -64,7 +64,8 @@ def _seed_repository(db_path: Path) -> tuple[SqlitePinnedMemoryRepository, dict[
         tags=["release", "policy"],
         metadata={"ticket": "OPS-101"},
         valid_from_utc="2026-11-01T12:00:00+00:00",
-        invalid_after_utc="2026-12-31T23:59:59+00:00",
+        # Far away: expired facts are left out by the computer's clock.
+        invalid_after_utc="2999-12-31T23:59:59+00:00",
         capacity=20,
     ).fact
     repo.summarize_coremem(
@@ -341,7 +342,7 @@ def test_read_memory_facts_returns_full_details_and_unknown_ids_per_id(
         assert team_res["facts"][0]["tags"] == ["release", "policy"]
         assert team_res["facts"][0]["metadata"] == {"ticket": "OPS-101"}
         assert team_res["facts"][0]["valid_from_utc"] == "2026-11-01T12:00:00+00:00"
-        assert team_res["facts"][0]["invalid_after_utc"] == "2026-12-31T23:59:59+00:00"
+        assert team_res["facts"][0]["invalid_after_utc"] == "2999-12-31T23:59:59+00:00"
         assert team_res["facts"][0]["record_digest"] == pinned_memory_record_digest(seeded["team_1"])
         assert team_res["facts"][1]["summary_text"] is None
         assert team_res["not_found"] == [

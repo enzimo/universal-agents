@@ -22,7 +22,12 @@ from custom_agents.agent_instantiation_service import (
 )
 from custom_agents.schedule_definition_identity import refresh_definition_record
 from runtime_settings.schedule_definition_rules import definition_changes, definition_is_current, launch_definition_digest
-from access_control.schedule_execution_identity import execution_digest
+from access_control.schedule_execution_identity import (
+    backfill_execution_record,
+    convert_pr411_empty_referenced_conversations_pass,
+    execution_changes,
+    execution_digest,
+)
 from runtime_settings.schedule_repair_guidance import (
     AGENT_DEFINITION_CHANGED,
     EXISTING_WORKER_NOT_CLAIMING,
@@ -117,9 +122,31 @@ def _date(value: str | None) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
 
 
+def _execution_change_summary(
+    worker_records: Any, binding: Any, schedule: Any
+) -> str:
+    """Short list of changed execution field names for the block warning (never raw task text)."""
+    try:
+        record = worker_records.get_execution_record(binding.schedule_id, binding.team_id)
+        changes = execution_changes(binding, record, schedule)
+    except Exception:
+        logger.exception(
+            "Could not compare the scheduled worker execution identity. "
+            "event=schedule_worker_execution_compare_failed schedule_id=%s",
+            binding.schedule_id,
+        )
+        return "unavailable"
+    if changes.owner_changed:
+        return ",".join(changes.changed_fields) or "owner"
+    if not changes.saved_record_available:
+        return "no saved copy of the earlier execution identity"
+    return ",".join(changes.changed_fields) or "none recorded"
+
+
 def schedule_ready_for_admission(agent: Any, schedule: Any) -> bool:
     """Existing workers obey the same current policy/readiness checks as starts."""
-    binding = agent.stores.schedule_store.worker_records.get_binding(
+    worker_records = agent.stores.schedule_store.worker_records
+    binding = worker_records.get_binding(
         schedule.schedule_id, team_id=agent.team_id, active=True
     )
     try:
@@ -156,15 +183,35 @@ def schedule_ready_for_admission(agent: Any, schedule: Any) -> bool:
             raise ValueError(KNOWN_CAPABILITY_BLOCKER)
         return True
     except (ValueError, PermissionError) as exc:
-        agent.stores.schedule_store.worker_records.mark_blocked(
+        reason = block_reason(
+            exc,
+            schedule_id=schedule.schedule_id,
+            current=binding.blocked_reason if binding is not None else None,
+        )
+        worker_records.mark_blocked(
             schedule.schedule_id,
             agent.team_id,
-            block_reason(
-                exc,
-                schedule_id=schedule.schedule_id,
-                current=binding.blocked_reason if binding is not None else None,
-            ),
+            reason,
         )
+        if (
+            binding is not None
+            and reason == SCHEDULE_EXECUTION_CHANGED
+            and reason != binding.blocked_reason
+        ):
+            changed = _execution_change_summary(worker_records, binding, schedule)
+            logger.warning(
+                "Scheduled worker needs review. event=schedule_execution_changed_blocked "
+                "schedule_id=%s policy_revision=%s reason=%s execution_changes=%s",
+                schedule.schedule_id,
+                binding.revision,
+                reason,
+                changed,
+                extra={
+                    "schedule_id": schedule.schedule_id,
+                    "policy_revision": binding.revision,
+                    "reason": reason,
+                },
+            )
         return False
 
 
@@ -203,6 +250,12 @@ class ScheduleWorkerController:
             limits if limits is not None else current_worker_limits(self.agent)
         )
         if int(effective_limits.retention_days) <= 0:
+            await self.runtime.run(
+                partial(
+                    self.store.worker_records.prune_orphaned_execution_records,
+                    self.agent.team_id,
+                )
+            )
             self._record_prune_state(effective_now, has_more=False)
             return ScheduleOccurrencePruneResult(has_more=False)
         cutoff = effective_now - timedelta(days=effective_limits.retention_days)
@@ -261,7 +314,10 @@ class ScheduleWorkerController:
                     binding.schedule_id,
                     team_id=self.agent.team_id,
                 )
+                if binding is None:
+                    continue
                 await self._refresh_definition_record(binding)
+                await self._refresh_execution_record(binding)
                 row = by_id.get(binding.schedule_id)
                 if (
                     row is not None
@@ -674,6 +730,35 @@ class ScheduleWorkerController:
                 extra={"schedule_id": binding.schedule_id, "team_id": self.agent.team_id},
             )
 
+    async def _refresh_execution_record(self, binding: Any) -> None:
+        """Backfill a missing execution record when the schedule matches the binding."""
+        try:
+            stored = await self.runtime.run(
+                self.store.worker_records.get_execution_record,
+                binding.schedule_id,
+                binding.team_id,
+            )
+            if stored is not None and stored.execution_digest == binding.execution_digest:
+                return
+            schedule = await self.runtime.run(
+                self.store.get_scheduled_message, binding.schedule_id
+            )
+            if schedule is None:
+                return
+            await self.runtime.run(
+                backfill_execution_record,
+                self.store.worker_records,
+                binding,
+                schedule,
+            )
+        except Exception:
+            self.agent.logger.exception(
+                "Could not record the scheduled worker execution identity. "
+                "event=schedule_worker_execution_record_failed schedule_id=%s",
+                binding.schedule_id,
+                extra={"schedule_id": binding.schedule_id, "team_id": self.agent.team_id},
+            )
+
     async def _definition_change_summary(self, binding: Any) -> str:
         """Short description of a team definition change for the block warning."""
         try:
@@ -769,8 +854,34 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
     from custom_agents.worker_pool_controller import reconcile_worker_pools
 
     review_cleanup = ReviewCleanupController(agent)
+    pr411_conversion_done = False
+    pr411_retry_schedule_ids: set[str] | None = None
+    pr411_logged_failures: set[str] = set()
     while not agent.get_exit_event().is_set():
         try:
+            if not pr411_conversion_done and agent.team_id:
+                try:
+                    conversion = await agent.task_manager.operations_runtime.run(
+                        partial(
+                            convert_pr411_empty_referenced_conversations_pass,
+                            agent.stores.schedule_store,
+                            agent.team_id,
+                            schedule_ids=pr411_retry_schedule_ids,
+                            logged_failures=pr411_logged_failures,
+                        )
+                    )
+                    pr411_conversion_done = conversion.complete
+                    pr411_retry_schedule_ids = (
+                        set(conversion.retry_schedule_ids)
+                        if not conversion.complete
+                        else None
+                    )
+                except Exception:
+                    agent.logger.exception(
+                        "Could not run one-time PR #411 schedule execution digest conversion. "
+                        "event=local_schedule_pr411_conversion_failed team_id=%s",
+                        agent.team_id,
+                    )
             rows = await agent.task_manager.operations_runtime.run(agent.stores.schedule_store.get_all)
             for row in rows:
                 try:

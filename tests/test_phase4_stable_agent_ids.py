@@ -1736,3 +1736,27 @@ def test_f5_is_unique_violation_distinguishes_unique_and_pk_from_other_integrity
     assert _is_unique_violation(SimpleNamespace(sqlstate="23502")) is False  # type: ignore[arg-type]
 
 
+@pytest.mark.asyncio
+async def test_resolve_stable_agent_id_tolerates_agent_without_should_exit_attribute(tmp_path: Path) -> None:
+    """resolve_stable_agent_id reads should_exit defensively like other optional agent attributes."""
+
+    store = RuntimeStateStore(str(tmp_path / "stable_id_no_exit.db"))
+    agent = SimpleNamespace(
+        id="agent-init",
+        team_id="team_alpha",
+        named_agent_type="Researcher",
+        is_team_lead=False,
+        protocol1=AgentProtocol1Collaborators(),
+        task_manager=SimpleNamespace(runtime_state_store=store),
+    )
+    host = SimpleNamespace(
+        team="team_alpha",
+        profile=SimpleNamespace(runtime="agent-Researcher#1"),
+        partitions=None,
+    )
+    resolved = await resolve_stable_agent_id(agent, host)
+    assert resolved is not None
+    assert resolved.agent_id == "agent-init"
+    assert resolved.action == "assigned"
+
+

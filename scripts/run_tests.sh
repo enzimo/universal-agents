@@ -20,6 +20,9 @@ Profiles:
   external   Opt-in tests that call external providers or mutate auth state.
   full       Every collected pytest test; opt-in tests retain their own skip guards.
   collect    Collect every pytest test without executing it.
+
+UA_TEST_PROCESSES=N shares the fast or upgrade profile's test files between N
+pytest processes (pytest-xdist). Each needs about 1.5 GB of memory.
 EOF
 }
 
@@ -57,14 +60,14 @@ run_port_types=false
 case "${profile}" in
     fast)
         run_port_types=true
-        profile_args=(-m "not live and not external")
+        profile_args=(-m "not live and not external and not postgres and not nats")
         ;;
     port-types)
         cd "${ROOT_DIR}"
         exec "${python_command[@]}" scripts/check_port_types.py "$@"
         ;;
     upgrade)
-        profile_args=(-m "not live and not external" --upgrade-from "${UPGRADE_FROM}")
+        profile_args=(-m "not live and not external and not postgres and not nats" --upgrade-from "${UPGRADE_FROM}")
         ;;
     upgrade-postgres)
         profile_args=(-m "live and postgres and not external" tests/test_upgrade_schemas.py)
@@ -97,6 +100,11 @@ esac
 cd "${ROOT_DIR}"
 if [[ "${run_port_types}" == true ]]; then
     "${python_command[@]}" scripts/check_port_types.py
+fi
+if [[ "${UA_TEST_PROCESSES:-1}" != 1 && ( "${profile}" == fast || "${profile}" == upgrade ) ]]; then
+    # Whole files, never single tests: module fixtures and tests that depend on
+    # their file's order behave as they do in one process.
+    profile_args+=(-n "${UA_TEST_PROCESSES}" --dist loadfile)
 fi
 if [[ ${#profile_args[@]} -gt 0 ]]; then
     exec "${pytest_command[@]}" "${profile_args[@]}" "$@"

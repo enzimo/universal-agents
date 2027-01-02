@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import mimetypes
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urljoin, urlsplit
 
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from runtime_settings.interactive_apps import WhatsAppAppSettings
@@ -55,6 +57,11 @@ logger = logging.getLogger(__name__)
 TWILIO_ACCOUNT_SID_ENV_VAR = "TWILIO_ACCOUNT_SID"
 TWILIO_AUTH_TOKEN_ENV_VAR = "TWILIO_AUTH_TOKEN"
 TWILIO_WHATSAPP_FROM_ENV_VAR = "TWILIO_WHATSAPP_FROM"
+MAX_WHATSAPP_MEDIA_ITEMS = 10
+_MEDIA_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_MEDIA_ERROR_BODY_PREVIEW_BYTES = 1000
+_MAX_MEDIA_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 WHATSAPP_HELP_TEXT = build_interactive_session_help(
     include_reply=False,
     trailer="Other messages go to the manager. Reminder phrases like `remind me every 2 hours to ...` also work.",
@@ -66,6 +73,89 @@ class _WhatsAppInboundMedia:
     url: str
     filename: str
     content_type: str
+
+
+def _is_twilio_host(hostname: str) -> bool:
+    host = hostname.strip().lower().rstrip(".")
+    return host == "twilio.com" or host.endswith(".twilio.com")
+
+
+def _check_redirect_host(hostname: str) -> None:
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        raise AttachmentValidationError(
+            "WhatsApp media redirect target is not allowed."
+        )
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        return
+    if not addr.is_global:
+        raise AttachmentValidationError(
+            "WhatsApp media redirect target must be a public address."
+        )
+
+
+def _validate_media_url(url: str, *, require_twilio_host: bool) -> str:
+    parsed = urlsplit(str(url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise AttachmentValidationError(
+            "WhatsApp media URL must use HTTPS with a valid host."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise AttachmentValidationError(
+            "WhatsApp media URL must not embed credentials."
+        )
+    hostname = parsed.hostname.strip().lower().rstrip(".")
+    if require_twilio_host:
+        if not _is_twilio_host(hostname):
+            raise AttachmentValidationError(
+                "WhatsApp media URL must point to a Twilio host."
+            )
+    else:
+        _check_redirect_host(hostname)
+    return parsed.geturl()
+
+
+async def _read_bounded_media_response(
+    response,
+    *,
+    filename: str,
+    fallback_content_type: str,
+    max_bytes: int,
+) -> tuple[bytes, str]:
+    if response.status >= 400:
+        preview = await response.content.read(_MEDIA_ERROR_BODY_PREVIEW_BYTES)
+        response.close()
+        body = preview.decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"Twilio media download failed with HTTP {response.status}: {body[:500]}"
+        )
+    content_length = _parse_content_length(response.headers.get("Content-Length"))
+    if content_length is not None and content_length > max_bytes:
+        response.close()
+        raise AttachmentValidationError(
+            f"{filename} exceeds the configured upload limit."
+        )
+    chunk_size = min(_MEDIA_DOWNLOAD_CHUNK_BYTES, max_bytes + 1)
+    buffer = bytearray()
+    async for chunk in response.content.iter_chunked(chunk_size):
+        if not chunk:
+            continue
+        if len(buffer) + len(chunk) > max_bytes:
+            response.close()
+            raise AttachmentValidationError(
+                f"{filename} exceeds the configured upload limit."
+            )
+        buffer.extend(chunk)
+    content_type = fallback_content_type or response.headers.get("Content-Type", "")
+    return bytes(buffer), content_type
+
+
+def _parse_content_length(header_value: str | None) -> int | None:
+    text = str(header_value or "").strip()
+    if text.isascii() and text.isdigit():
+        return int(text)
+    return None
 
 
 def _configure_twilio_library_logging() -> None:
@@ -394,12 +484,15 @@ class WhatsAppInteractiveApp(BaseInteractiveApp):
     def _extract_media_items(
         self, payload: dict[str, str]
     ) -> list[_WhatsAppInboundMedia]:
-        try:
-            count = int(str(payload.get("NumMedia") or "0").strip() or "0")
-        except ValueError:
-            count = 0
+        raw_count = str(payload.get("NumMedia") or "0").strip() or "0"
+        count = (
+            int(raw_count)
+            if raw_count.isascii() and raw_count.isdigit()
+            else 0
+        )
+        capped_count = min(count, MAX_WHATSAPP_MEDIA_ITEMS)
         items: list[_WhatsAppInboundMedia] = []
-        for index in range(max(0, count)):
+        for index in range(capped_count):
             url = str(payload.get(f"MediaUrl{index}") or "").strip()
             if not url:
                 continue
@@ -441,21 +534,39 @@ class WhatsAppInteractiveApp(BaseInteractiveApp):
             )
         if not self._account_sid or not self._auth_token:
             raise RuntimeError("WhatsApp app is not running.")
+        max_bytes = max(1, int(self.attachments.max_file_bytes))
+        current_url = _validate_media_url(media.url, require_twilio_host=True)
         timeout = aiohttp.ClientTimeout(
             total=max(5.0, float(self.request_timeout_seconds))
         )
-        auth = aiohttp.BasicAuth(self._account_sid, self._auth_token)
-        async with aiohttp.ClientSession(timeout=timeout, auth=auth) as session:
-            async with session.get(media.url) as response:
-                if response.status >= 400:
-                    body = await response.text()
-                    raise RuntimeError(
-                        f"Twilio media download failed with HTTP {response.status}: {body[:500]}"
+        twilio_auth = aiohttp.BasicAuth(self._account_sid, self._auth_token)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for _hop in range(_MAX_MEDIA_REDIRECTS + 1):
+                parsed_host = (urlsplit(current_url).hostname or "").strip().lower()
+                request_auth = twilio_auth if _is_twilio_host(parsed_host) else None
+                async with session.get(
+                    current_url,
+                    auth=request_auth,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        location = str(response.headers.get("Location") or "").strip()
+                        if not location:
+                            raise RuntimeError(
+                                f"Twilio media download returned HTTP {response.status} without a Location header."
+                            )
+                        current_url = _validate_media_url(
+                            urljoin(current_url, location),
+                            require_twilio_host=False,
+                        )
+                        continue
+                    return await _read_bounded_media_response(
+                        response,
+                        filename=media.filename,
+                        fallback_content_type=media.content_type,
+                        max_bytes=max_bytes,
                     )
-                content_type = media.content_type or response.headers.get(
-                    "Content-Type", ""
-                )
-                return await response.read(), content_type
+        raise RuntimeError("Twilio media download exceeded redirect limit.")
 
     async def _store_media_items(
         self,
@@ -465,20 +576,30 @@ class WhatsAppInteractiveApp(BaseInteractiveApp):
         conversation_id: Optional[str],
         caption: Optional[str],
     ):
-        attachments = []
-        for media in media_items:
-            data, content_type = await self._download_twilio_media(media)
-            stored = self.attachments.store_bytes(
-                data=data,
-                filename=media.filename,
-                content_type=content_type or media.content_type,
+        staged = []
+        try:
+            for media in media_items:
+                data, content_type = await self._download_twilio_media(media)
+                stored = self.attachments.stage_bytes(
+                    data=data,
+                    filename=media.filename,
+                    content_type=content_type or media.content_type,
+                    session_key=session_key,
+                    origin="whatsapp",
+                    caption=caption,
+                )
+                staged.append(stored)
+        except BaseException:
+            for stored in staged:
+                self.attachments.discard_staged(stored)
+            raise
+        for stored in staged:
+            self.attachments.register_staged(
+                stored,
                 session_key=session_key,
                 conversation_id=conversation_id,
-                origin="whatsapp",
-                caption=caption,
             )
-            attachments.append(stored.attachment)
-        return attachments
+        return [stored.attachment for stored in staged]
 
     async def _handle_gateway_command(
         self,

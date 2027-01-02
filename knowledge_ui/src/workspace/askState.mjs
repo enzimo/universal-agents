@@ -29,13 +29,16 @@ const ASK_SEND_SHORTCUT_OTHER = Object.freeze({
   ariaKeyshortcuts: "Control+Enter",
 });
 
-export const SECTION_CHIP_TOOLTIP_FOLLOWING =
-  "The agent gets the section you're reading. Click to lock it to this section.";
-export const SECTION_CHIP_TOOLTIP_LOCKED =
-  "Locked to this section while you scroll. Click to follow your scrolling again.";
-export const SECTION_CHIP_TOOLTIP_SELECTION =
-  "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.";
-export const SECTION_CHIP_TOOLTIP_SHARING_OFF = "View sharing is off";
+export const SECTION_CHIP_EXPLANATION_FOLLOWING =
+  "The agent gets the section you're reading. Activate the section chip to lock it to this section while you scroll.";
+export const SECTION_CHIP_EXPLANATION_LOCKED =
+  "Locked to this section while you scroll. Activate the section chip again to follow your scrolling.";
+export const SECTION_CHIP_EXPLANATION_SELECTION =
+  "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again, or activate the section chip to lock it.";
+export const SECTION_CHIP_EXPLANATION_SHARING_OFF =
+  "View sharing is off, so no section is sent with your question. Turn on Share my view to send the active section or lock it.";
+export const SECTION_CHIP_INFO_SUMMARY =
+  "By default, Ask follows the section in view. Selecting text holds that section until cleared, and activating the section chip locks it until unlocked.";
 
 /**
  * Resolves the platform-appropriate send shortcut for the Ask composer,
@@ -69,8 +72,8 @@ export function shouldSendAskOnKeyDown(event, platform) {
 }
 
 /**
- * Returns the label parts, lock-icon flag, and one-line tooltip for the
- * Ask window's section chip.
+ * Returns the label parts, lock-icon flag, and non-hover explanation copy
+ * for the Ask window's section chip and information popup (#382).
  */
 export function getSectionChipPresentation({
   title = "",
@@ -88,19 +91,20 @@ export function getSectionChipPresentation({
     : isFromSelection
       ? "From your selection"
       : "Follows scrolling";
-  const tooltip = !isSharing
-    ? SECTION_CHIP_TOOLTIP_SHARING_OFF
+  const explanation = !isSharing
+    ? SECTION_CHIP_EXPLANATION_SHARING_OFF
     : isLocked
-      ? SECTION_CHIP_TOOLTIP_LOCKED
+      ? SECTION_CHIP_EXPLANATION_LOCKED
       : isFromSelection
-        ? SECTION_CHIP_TOOLTIP_SELECTION
-        : SECTION_CHIP_TOOLTIP_FOLLOWING;
+        ? SECTION_CHIP_EXPLANATION_SELECTION
+        : SECTION_CHIP_EXPLANATION_FOLLOWING;
   return {
     titleText,
     statusLabel,
     fullLabel: `${titleText} · ${statusLabel}`,
     showLockIcon: isLocked,
-    tooltip,
+    explanation,
+    summary: SECTION_CHIP_INFO_SUMMARY,
   };
 }
 

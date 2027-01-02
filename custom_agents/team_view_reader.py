@@ -743,26 +743,29 @@ class VerifiedTeamViewCache:
             self.ready.set()
 
         async def _consume() -> None:
-            async for key, raw in records.watch(
-                TEAM_VIEW_RECORD,
-                ">",
-                team=self.team,
-                caught_up=caught_up,
-            ):
-                if stop.is_set():
-                    return
-                if not reconciled and caught_up.is_set():
-                    _reconcile_caught_up()
-                if not key.startswith(team_prefix):
-                    continue
-                if not reconciled:
-                    seen_on_init.add(key)
-                if raw is None:
-                    self._delete_cached_key(key)
-                else:
-                    await self._verify_and_cache_raw(key, raw)
-                if reconciled:
-                    self._last_watch_alive_at = self._now()
+            async with contextlib.aclosing(
+                records.watch(
+                    TEAM_VIEW_RECORD,
+                    ">",
+                    team=self.team,
+                    caught_up=caught_up,
+                )
+            ) as changes:
+                async for key, raw in changes:
+                    if stop.is_set():
+                        return
+                    if not reconciled and caught_up.is_set():
+                        _reconcile_caught_up()
+                    if not key.startswith(team_prefix):
+                        continue
+                    if not reconciled:
+                        seen_on_init.add(key)
+                    if raw is None:
+                        self._delete_cached_key(key)
+                    else:
+                        await self._verify_and_cache_raw(key, raw)
+                    if reconciled:
+                        self._last_watch_alive_at = self._now()
 
         async def _mark_caught_up() -> None:
             await caught_up.wait()

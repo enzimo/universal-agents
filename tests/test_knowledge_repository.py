@@ -699,3 +699,30 @@ def test_list_catalog_entries_partitions_by_topic_so_uncategorized_pages_never_s
     assert sum(1 for entry in entries if entry.topic_path == "") <= 5
     # Output remains deterministically ordered by topic_path ascending.
     assert [entry.topic_path for entry in entries] == sorted(entry.topic_path for entry in entries)
+
+
+def test_decide_contribution_and_set_frozen_until_enforce_team_scope(store) -> None:
+    from dataclasses import replace
+
+    clock = Clock()
+    svc = service(store, clock=clock)
+    alice_agent = agent("w", person="alice")
+    page = svc.write(person("alice"), "team/shared", draft("Initial.", title="Shared")).page
+    assert page is not None
+    proposal = svc.write(alice_agent, "team/shared", draft("Updated."), base_revision=page.revision).contribution
+    assert proposal is not None
+
+    other_team_actor = replace(person("alice"), team_id="team_other")
+    with pytest.raises(KnowledgeError) as wrong_team:
+        store.decide_contribution(
+            proposal.contribution_id,
+            status=ContributionStatus.REJECTED,
+            actor=other_team_actor,
+            reason="cross-team attempt",
+            now=clock(),
+        )
+    assert wrong_team.value.code == CODE_NOT_PENDING
+    assert store.get_contribution(proposal.contribution_id).status is ContributionStatus.PENDING
+
+    store.set_frozen_until(page.page_id, "2099-01-01T00:00:00.000000Z", actor=other_team_actor, now=clock())
+    assert store.get_page_by_id(page.page_id).frozen_until_utc is None

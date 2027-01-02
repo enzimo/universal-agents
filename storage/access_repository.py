@@ -2748,21 +2748,26 @@ class AccessRepository:
             return {}
         p = self.dialect.bind
         found: dict[tuple[str, int, str], str] = {}
-        # Row-value VALUES subquery uses the full 4-column primary key in both SQLite and PostgreSQL;
+        # One term per key, so every SQLite version finds each row by the full 4-column primary key.
+        # SQLite 3.45 (Ubuntu 24.04) searched "(columns) IN (VALUES ...)" by team_id and
+        # original_stream only, and read every reported row of the stream.
         # 100 rows * 4 parameters = 400 bind parameters per query, well within SQLite's 999 limit.
         chunk_size = 100
-        row_tuple = f"({p},{p},{p},{p})"
+        key_term = (
+            f"(team_id = {p} AND original_stream = {p} "
+            f"AND original_stream_sequence = {p} AND raw_sha256 = {p})"
+        )
         with self._connect() as conn:
             for offset in range(0, len(unique_keys), chunk_size):
                 chunk = unique_keys[offset : offset + chunk_size]
-                values_sql = ",".join(row_tuple for _ in chunk)
+                where_sql = " OR ".join(key_term for _ in chunk)
                 params: list[Any] = []
                 for stream, seq, sha in chunk:
                     params.extend((team_id, stream, seq, sha))
                 rows = conn.execute(
                     f"SELECT original_stream, original_stream_sequence, raw_sha256, notice_id "
                     f"FROM protocol1_dlq_reported_originals "
-                    f"WHERE (team_id, original_stream, original_stream_sequence, raw_sha256) IN (VALUES {values_sql})",
+                    f"WHERE {where_sql}",
                     tuple(params),
                 ).fetchall()
                 for row in rows:

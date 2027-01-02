@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Dict, Final, Optional
 
 from default_values import CONVERSATION_COMPACTION_DEFAULTS, INTERACTIVE_APP_DEFAULTS
@@ -336,6 +337,8 @@ def _require_non_bool_float(
     if not isinstance(parsed, (int, float)):
         raise ValueError(f"{setting} must be a number (got {value!r}).")
     fval = float(parsed)
+    if not math.isfinite(fval):
+        raise ValueError(f"{setting} must be a finite number (got {value!r}).")
     if clamp_max is not None and fval > clamp_max:
         _LOGGER.warning(
             "Clamping legacy compaction ratio above %.2f to %.2f. event=compactor_ratio_clamped setting=%s original=%s",

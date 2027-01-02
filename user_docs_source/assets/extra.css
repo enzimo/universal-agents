@@ -4,6 +4,8 @@
   --md-default-fg-color: #10201c;
   --md-default-fg-color--light: #334942;
   --md-default-bg-color: transparent;
+  --ua-doc-link: #075985;
+  --ua-doc-link-hover: #054466;
   --ua-doc-ink: #10201c;
   --ua-doc-muted: #334942;
   --ua-doc-panel: rgba(247, 255, 252, 0.62);
@@ -13,7 +15,6 @@
   --ua-doc-active: rgba(8, 145, 178, 0.22);
   --ua-doc-active-border: rgba(8, 145, 178, 0.34);
   --ua-doc-shadow: 0 34px 120px rgba(3, 28, 42, 0.26);
-  --ua-doc-link: #075985;
   --ua-doc-layout-width: 112rem;
 }
 
@@ -21,9 +22,12 @@
   color-scheme: dark;
   --md-primary-fg-color: #284b50;
   --md-accent-fg-color: #8bc8d7;
+  --md-accent-bg-color: #10201c;
   --md-default-fg-color: #edf3f0;
   --md-default-fg-color--light: #a9b8b3;
   --md-default-bg-color: transparent;
+  --ua-doc-link: #8fc7e8;
+  --ua-doc-link-hover: #bce8f0;
   --ua-doc-ink: #edf3f0;
   --ua-doc-muted: #a9b8b3;
   --ua-doc-panel: rgba(8, 10, 11, 0.70);
@@ -33,7 +37,18 @@
   --ua-doc-active: rgba(89, 185, 209, 0.18);
   --ua-doc-active-border: rgba(139, 200, 215, 0.34);
   --ua-doc-shadow: 0 34px 120px rgba(0, 0, 0, 0.64);
-  --ua-doc-link: #8fc7e8;
+}
+
+/* Override MkDocs Material's body[data-md-color-accent="green"] (#00c753, ~2.2:1)
+   so focus/hover states on links, headerlinks, sidebar nav, and accent-filled
+   controls like .md-top stay >= 4.5:1 in both light and dark modes (PR-1, C22). */
+body[data-md-color-accent] {
+  --md-accent-fg-color: var(--ua-doc-link-hover);
+}
+
+:root[data-color-mode="dark"] body[data-md-color-accent] {
+  --md-accent-fg-color: var(--ua-doc-link-hover);
+  --md-accent-bg-color: #10201c;
 }
 
 :root[data-color-mode="dark"],
@@ -329,9 +344,23 @@ body {
 }
 
 .md-nav__link:hover,
-.md-nav__link:focus {
+.md-nav__link:focus,
+.md-nav__link:focus-visible,
+body[data-md-color-accent] .md-nav__link:hover,
+body[data-md-color-accent] .md-nav__link:focus,
+body[data-md-color-accent] .md-nav__link:focus-visible {
   color: var(--ua-doc-ink);
   background: rgba(255, 255, 255, 0.28);
+}
+
+:root[data-color-mode="dark"] .md-nav__link:hover,
+:root[data-color-mode="dark"] .md-nav__link:focus,
+:root[data-color-mode="dark"] .md-nav__link:focus-visible,
+:root[data-color-mode="dark"] body[data-md-color-accent] .md-nav__link:hover,
+:root[data-color-mode="dark"] body[data-md-color-accent] .md-nav__link:focus,
+:root[data-color-mode="dark"] body[data-md-color-accent] .md-nav__link:focus-visible {
+  color: var(--ua-doc-ink);
+  background: rgba(255, 255, 255, 0.10);
 }
 
 .md-nav__link--active,
@@ -360,8 +389,30 @@ body {
   color: var(--ua-doc-muted);
 }
 
-.md-typeset a {
+.md-typeset a,
+.md-typeset a:visited,
+body .md-typeset .headerlink,
+body .md-typeset a code,
+body .md-typeset a:visited code,
+:root[data-color-mode="dark"] body .md-typeset a code,
+:root[data-color-mode="dark"] body .md-typeset a:visited code {
   color: var(--ua-doc-link);
+}
+
+.md-typeset a:hover,
+.md-typeset a:focus,
+.md-typeset a:focus-visible,
+body .md-typeset a:hover code,
+body .md-typeset a:focus code,
+body .md-typeset a:focus-visible code,
+:root[data-color-mode="dark"] body .md-typeset a:hover code,
+:root[data-color-mode="dark"] body .md-typeset a:focus code,
+:root[data-color-mode="dark"] body .md-typeset a:focus-visible code,
+body .md-typeset .headerlink:hover,
+body .md-typeset .headerlink:focus,
+body .md-typeset .headerlink:focus-visible,
+body .md-typeset :target > .headerlink {
+  color: var(--ua-doc-link-hover);
 }
 
 .md-typeset .grid.cards > ul > li,

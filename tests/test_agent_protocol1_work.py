@@ -735,6 +735,7 @@ def test_runtime_state_repository_sqlite_atomic_protocol1_admission_and_rollback
     _exercise_atomic_runtime_admission(settings)
 
 
+@pytest.mark.live
 @pytest.mark.postgres
 def test_runtime_state_repository_postgres_atomic_protocol1_admission_and_rollback() -> None:
     """C03: PostgreSQL RuntimeStateRepository commits replay ledger + task/deferred state atomically."""

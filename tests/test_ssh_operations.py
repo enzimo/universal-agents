@@ -1980,6 +1980,13 @@ async def test_c63_slow_bundle_upload_honors_timeout_revoke_and_shutdown(tmp_pat
         },
         ssh_executable=stalled_ssh,
     )
+
+    async def until_uploading(session_id: str) -> None:
+        # Stopped any earlier, the upload is refused before it starts, which is another error.
+        async with asyncio.timeout(30):
+            while not any(c.session_id == session_id and c.process is not None for c in broker._commands.values()):
+                await asyncio.sleep(0.01)
+
     try:
         # (a) Timeout ends stalled upload promptly with TimeoutError (never "exit None"), no live ssh left.
         sess_to = _create_session_and_delegation(repository, target, bounds, session_id="ssh_sess_c63_to")
@@ -2011,7 +2018,7 @@ async def test_c63_slow_bundle_upload_honors_timeout_revoke_and_shutdown(tmp_pat
                 timeout_seconds=30.0,
             )
         )
-        await asyncio.sleep(0.25)
+        await until_uploading(sess_rev.session_id)
         t0 = time.monotonic()
         await broker.revoke_session(session_id=sess_rev.session_id, revoked_by="admin_c63")
         assert time.monotonic() - t0 < 3.5
@@ -2029,7 +2036,7 @@ async def test_c63_slow_bundle_upload_honors_timeout_revoke_and_shutdown(tmp_pat
                 timeout_seconds=30.0,
             )
         )
-        await asyncio.sleep(0.25)
+        await until_uploading(sess_sd.session_id)
         t0 = time.monotonic()
         await broker.shutdown()
         assert time.monotonic() - t0 < 3.5

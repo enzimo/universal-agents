@@ -845,18 +845,21 @@ class Protocol1DurableReceiver:
                 and audience.get("target") != "team_services"
                 and task_body.work.parent_task_id is MISSING
             )
+            extra_entries = ()
             if is_top_level_task_request and self._replay_lookup(delivery.admission.replay_key) is None:
-                await self._outbox.enqueue_and_publish(
-                    kind="delivery.refused",
-                    team=self._receiver.team,
-                    body=body,
-                    audience={
-                        "installation": verified.frame.issuer.installation,
-                        "team": self._receiver.team,
-                        "target": "team_services",
-                        "id": self._receiver.team,
-                    },
-                    agent=agent,
+                extra_entries = (
+                    self._outbox.prepare_entry(
+                        kind="delivery.refused",
+                        team=self._receiver.team,
+                        body=body,
+                        audience={
+                            "installation": verified.frame.issuer.installation,
+                            "team": self._receiver.team,
+                            "target": "team_services",
+                            "id": self._receiver.team,
+                        },
+                        agent=agent,
+                    ),
                 )
             refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay_ledger(
                 replay_ledger=self._replay_ledger,
@@ -867,6 +870,7 @@ class Protocol1DurableReceiver:
                 audience=audience,
                 agent=agent,
                 replay_lookup=self._replay_lookup,
+                extra_entries=extra_entries,
             )
         else:
             refusal_status = self._replay_ledger.record_standalone(delivery.admission)

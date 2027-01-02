@@ -9,13 +9,10 @@ credential checks on gateways and agent hosts run authentically without weakenin
 from __future__ import annotations
 
 import asyncio
-import shutil
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterable, Mapping, Optional, Sequence
-
-import pytest
 
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.partitions import account_mappings
@@ -39,6 +36,7 @@ from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthor
 from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import serve_team
 from team_services.profile import team_services_profile
+from tests.live_nats_support import require_nats_server_binary
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc
 
@@ -146,8 +144,7 @@ async def operator_nats_installation(
 ) -> AsyncIterator[OperatorNatsCluster]:
     """Start a real operator-mode NATS 2.15.3 server, mint host credentials, and start ``InstallationAuthority``."""
 
-    if shutil.which("nats-server") is None:
-        pytest.fail("Live operator-mode NATS tests require the 'nats-server' binary on PATH.")
+    require_nats_server_binary()
     op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(layout)
     hosts: dict[str, Any] = {}
     for profile in profiles:

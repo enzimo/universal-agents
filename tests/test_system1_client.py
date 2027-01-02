@@ -391,7 +391,8 @@ def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detect
     )
     assert gemini_model.get_config()["params"]["thinking_config"] == {"thinking_budget": 0}
 
-    # Ordinary native Anthropic models do not receive max_tokens or thinking overrides.
+    # Ordinary native Anthropic models do not receive thinking overrides, and
+    # max_output_tokens above a known lower model cap is clamped to that cap (8192).
     anth_keys = ModelKeys(None, env_lookup={"ANTHROPIC_API_KEY": "sk-ant-test-0000000000000000"}.get)
     ordinary_anth = _build_anthropic_model(
         StrandsModelFactoryConfig(
@@ -405,7 +406,7 @@ def test_provider_non_reasoning_parameters_anthropic_compat_and_rejection_detect
         "chat_completions",
         {"context_window_limit": 200000},
     )
-    assert ordinary_anth.get_config().get("max_tokens") != 55296
+    assert ordinary_anth.get_config().get("max_tokens") == 8192
     assert ordinary_anth.get_config().get("params") is None
 
     # System 1 native Anthropic sets thinking.type='disabled' and bounded max_tokens.

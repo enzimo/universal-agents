@@ -538,6 +538,19 @@ def resolve_shell_work_dir_in_scope(
     )
 
 
+def _tokenize_shell_command(command: str) -> list[str]:
+    """Tokenize a shell command without failing open on POSIX comments or unmatched quotes."""
+
+    try:
+        return shlex.split(command, posix=True)
+    except ValueError:
+        pass
+    try:
+        return shlex.split(command, comments=True, posix=True)
+    except ValueError:
+        return [cleaned for raw in command.split() if (cleaned := raw.strip("'\""))]
+
+
 def validate_shell_command_path_tokens_in_scope(
     command: str,
     *,
@@ -549,10 +562,7 @@ def validate_shell_command_path_tokens_in_scope(
 ) -> None:
     """Apply the shell path-token and protected-control checks shared by hook and tool."""
 
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        return
+    tokens = _tokenize_shell_command(command)
     for token in tokens:
         if Path(token).name in {"sh", "bash", "zsh"}:
             continue
@@ -587,15 +597,17 @@ def validate_shell_command_path_tokens_in_scope(
             shares_decided=shares_decided,
         )
     for index, token in enumerate(tokens[:-2]):
-        if Path(token).name in {"sh", "bash", "zsh"} and tokens[index + 1] == "-c":
-            validate_shell_command_path_tokens_in_scope(
-                tokens[index + 2],
-                cwd=cwd,
-                scope=scope,
-                layout=layout,
-                data_folders=data_folders,
-                shares_decided=shares_decided,
-            )
+        if Path(token).name in {"sh", "bash", "zsh"}:
+            flag = tokens[index + 1]
+            if flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]:
+                validate_shell_command_path_tokens_in_scope(
+                    tokens[index + 2],
+                    cwd=cwd,
+                    scope=scope,
+                    layout=layout,
+                    data_folders=data_folders,
+                    shares_decided=shares_decided,
+                )
     if contains_protected_runtime_control_reference_in_scope(command, layout=layout):
         raise PathPolicyError(
             _protected_runtime_control_shell_error(),

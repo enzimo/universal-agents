@@ -86,7 +86,9 @@ export function WikiHealthView({
       ) : null}
 
       {loading && !report ? (
-        <p className="kb-brand-sub">Scanning knowledge pages…</p>
+        <p className="kb-brand-sub" role="status">
+          Scanning knowledge pages…
+        </p>
       ) : report ? (
         <>
           {report.cached ? (
@@ -205,7 +207,7 @@ export function WikiHealthView({
                 {report.stale_pages.map(item => (
                   <div
                     key={`${item.space}/${item.page}`}
-                    style={{ display: "flex", justifyContent: "space-between", padding: "6px 0" }}
+                    className="kb-health-row"
                   >
                     <button
                       type="button"
@@ -233,7 +235,7 @@ export function WikiHealthView({
                 {report.open_notes.map(item => (
                   <div
                     key={`note-${item.space}/${item.page}`}
-                    style={{ display: "flex", justifyContent: "space-between", padding: "6px 0" }}
+                    className="kb-health-row"
                   >
                     <button
                       type="button"
@@ -256,7 +258,7 @@ export function WikiHealthView({
                 {report.frozen_pages.map(item => (
                   <div
                     key={`frozen-${item.space}/${item.page}`}
-                    style={{ display: "flex", justifyContent: "space-between", padding: "6px 0" }}
+                    className="kb-health-row"
                   >
                     <button
                       type="button"

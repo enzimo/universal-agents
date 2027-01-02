@@ -85,6 +85,11 @@ from storage.conversation_repository import (
     ensure_conversation_epoch_columns,
     lock_conversation_threads_for_snapshot_clear_in_tx,
 )
+from storage.dream_topic_repository import (
+    hold_person_dream_topics_in_tx,
+    purge_held_person_dream_topics_in_tx,
+    restore_held_person_dream_topics_in_tx,
+)
 from storage.memory_review_repository import delete_memory_review_jobs_by_ids_in_tx
 from storage.change_ledger_schema import (
     CHANGE_CASES_TABLE,
@@ -806,6 +811,13 @@ class PersonDepartureRepository(DualBackendStore):
                     )
                     position += 1
                 moved += len(taken)
+            moved += hold_person_dream_topics_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                person_id=person_id,
+                held_at=_utc(at),
+            )
             moved += hold_person_artifacts_in_tx(
                 conn,
                 self.dialect,
@@ -878,6 +890,12 @@ class PersonDepartureRepository(DualBackendStore):
                 f"DELETE FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
                 (team_id, person_id),
             )
+            restored += restore_held_person_dream_topics_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                person_id=person_id,
+            )
             restored += restore_held_person_artifacts_in_tx(
                 conn,
                 self.dialect,
@@ -941,6 +959,12 @@ class PersonDepartureRepository(DualBackendStore):
             deleted = conn.execute(
                 f"DELETE FROM person_held_rows WHERE team_id={p} AND person_id={p}", (team_id, person_id)
             ).rowcount
+            deleted_dream = purge_held_person_dream_topics_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                person_id=person_id,
+            )
             purged_artifacts = purge_held_person_artifacts_in_tx(
                 conn,
                 self.dialect,
@@ -962,7 +986,7 @@ class PersonDepartureRepository(DualBackendStore):
                     record_audit=False,
                 )
             conn.commit()
-        return int(deleted or 0) + len(purged_artifacts)
+        return int(deleted or 0) + deleted_dream + len(purged_artifacts)
 
     def held_artifact_paths(self, team_id: str, person_id: str) -> list[str]:
         """Files of the person's held conversation artifacts and tracked artifacts, deleted with the held rows."""

@@ -1054,6 +1054,10 @@ class PendingReportRuntime:
             now=moment,
             durable=durable,
         )
+        if not self._require_task(task_id).is_open:
+            # The task ended while its checkpoint was saved. Its requester has the result, and
+            # the team services refuse progress on a closed task.
+            return None
         next_seq = self._ledger.allocate_progress_sequence(
             task_id,
             custody_token=token,

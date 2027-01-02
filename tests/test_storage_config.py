@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from config_loader import load_config, resolve_agent_type_settings
+from config_loader import CONFIG_SCHEMA_VERSION, load_config, resolve_agent_type_settings
 from storage.config import resolve_storage_settings
 
 
@@ -90,13 +90,13 @@ def test_broker_security_layer_enables_secure_cli_by_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _clear_config_env_overrides(monkeypatch)
-    workspace_dir = tmp_path / "workspace"
+    instance_root = tmp_path / "instance"
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         f"""
-schema_version: 1
+schema_version: {CONFIG_SCHEMA_VERSION}
 agent:
-  workspace_dir: "{workspace_dir}"
+  instance_root: "{instance_root}"
 network:
   public_origin: "http://broker.public"
 security_layer:
@@ -128,13 +128,13 @@ def test_broker_security_layer_accepts_multi_tenant_sealbox_env_overrides(
     monkeypatch.setenv("SEALBOX_ROOT_TOKEN_FILE", "env/sealbox-root-token")
     monkeypatch.setenv("SEALBOX_URL", "https://sealbox.example.test")
     monkeypatch.setenv("SECURE_TOOL_BROKER_SEALBOX_TENANT_MATERIAL_DIR", "env/sealbox-tenants")
-    workspace_dir = tmp_path / "workspace"
+    instance_root = tmp_path / "instance"
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         f"""
-schema_version: 1
+schema_version: {CONFIG_SCHEMA_VERSION}
 agent:
-  workspace_dir: "{workspace_dir}"
+  instance_root: "{instance_root}"
 security_layer:
   mode: "broker"
   sealbox:
@@ -154,13 +154,13 @@ security_layer:
 
 
 def test_load_config_applies_storage_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace_dir = tmp_path / "workspace"
+    instance_root = tmp_path / "instance"
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         f"""
-schema_version: 1
+schema_version: {CONFIG_SCHEMA_VERSION}
 agent:
-  workspace_dir: "{workspace_dir}"
+  instance_root: "{instance_root}"
 storage:
   backend: "sqlite"
   sqlite:
@@ -182,7 +182,10 @@ storage:
 
 def test_load_config_refuses_removed_nats_user_file_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path = tmp_path / "config.yaml"
-    config_path.write_text("schema_version: 1\ntransport: {}\nagent: {}\nworkspace: {}\n", encoding="utf-8")
+    config_path.write_text(
+        f"schema_version: {CONFIG_SCHEMA_VERSION}\ntransport: {{}}\nagent: {{}}\nworkspace: {{}}\n",
+        encoding="utf-8",
+    )
     user_secret_path = tmp_path / "nats.user"
     user_secret_path.write_text("file-user\n", encoding="utf-8")
 
@@ -194,13 +197,13 @@ def test_load_config_refuses_removed_nats_user_file_override(tmp_path: Path, mon
 
 
 def test_load_config_applies_postgres_dsn_file_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    workspace_dir = tmp_path / "workspace"
+    instance_root = tmp_path / "instance"
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         f"""
-schema_version: 1
+schema_version: {CONFIG_SCHEMA_VERSION}
 agent:
-  workspace_dir: "{workspace_dir}"
+  instance_root: "{instance_root}"
 storage:
   backend: "postgres"
   postgres:
@@ -225,8 +228,8 @@ storage:
 def test_load_config_ignores_yaml_api_key_fields(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
-        """
-schema_version: 1
+        f"""
+schema_version: {CONFIG_SCHEMA_VERSION}
 llm:
   provider: "openai"
   openai_api_key: "yaml-openai-secret"

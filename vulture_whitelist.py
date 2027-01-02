@@ -11,6 +11,3 @@ RuntimeBudgetPolicyMode
 UniversalAgent
 # Stringified TYPE_CHECKING annotation in access_control/ssh_network.py:from_settings.
 ExecutionSSHSettings
-# Keyword parameter name on MilestoneStore.high_revision_pages Protocol stub (knowledge_base/milestones.py).
-min_revision = 0
-min_revision

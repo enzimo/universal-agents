@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -25,6 +26,7 @@ OWNER = "universal-agents-ci-build-cache-v1"
 # (v0.8.4, 2026-10-09). They hold no cache data, so cleanup removes them with
 # a warning; any other unexpected file in the root still stops the job.
 DESKTOP_METADATA_FILES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+RELEASE_CANDIDATE_REF = re.compile(r"refs/tags/v\d+\.\d+\.\d+-rc\.\d+")
 
 
 def is_desktop_metadata(path: Path) -> bool:
@@ -69,10 +71,18 @@ def key(repository: str, scope: str) -> str:
 
 
 def scope() -> str:
-    # PR merge refs, feature pushes and tag builds never write main's cache.
+    """The cache this job uses: main's, or one for its event and ref alone.
+
+    Release-candidate tags share main's cache. They are signed tags on main, and
+    a scope per tag made every candidate build from nothing. Whoever can push
+    such a tag can also push to main, so sharing admits no new writer. PR merge
+    refs, feature branches and every other tag never write main's cache.
+    """
     ref = os.environ.get("GITHUB_REF", "")
     event = os.environ.get("GITHUB_EVENT_NAME", "")
-    if ref == "refs/heads/main" and event in {"push", "workflow_dispatch"}:
+    if ref == "refs/heads/main" and event in {"push", "schedule", "workflow_dispatch"}:
+        return "main"
+    if event == "push" and RELEASE_CANDIDATE_REF.fullmatch(ref):
         return "main"
     return f"{event}:{ref}"
 
@@ -115,15 +125,21 @@ def entries(config: dict, remove) -> list[tuple[Path, dict, int]]:
         if (row["repository"] not in config["repositories"]
                 or path.name != key(row["repository"], row["scope"])):
             raise ValueError("Invalid build cache ownership")
-        # npm's cache option also redirects npx execution environments. Keep
-        # only download data between jobs. rmtree removes internal links without
-        # following them; reject links at the deletion boundary itself.
-        reject_link(path / "npm")
-        for name in ("_npx", "_logs"):
-            disposable = path / "npm" / name
-            reject_link(disposable)
-            remove(disposable)
-        result.append((path, row, size(path)))
+        # Only the job that uses a cache changes it, and prepare() then forgets its
+        # size. So every other cache keeps the size measured after its last job:
+        # reading all of them from a hard drive took over three minutes per job.
+        if "bytes" not in row:
+            # npm's cache option also redirects npx execution environments. Keep
+            # only download data between jobs. rmtree removes internal links without
+            # following them; reject links at the deletion boundary itself.
+            reject_link(path / "npm")
+            for name in ("_npx", "_logs"):
+                disposable = path / "npm" / name
+                reject_link(disposable)
+                remove(disposable)
+            row["bytes"] = size(path)
+            write_json(metadata, row)
+        result.append((path, row, row["bytes"]))
     return sorted(result, key=lambda entry: entry[1]["last_used"])
 
 
@@ -153,6 +169,7 @@ def prepare(config: dict) -> dict[str, str]:
     path = root(config) / key(repository, cache_scope)
     reject_link(path)
     path.mkdir(exist_ok=True)
+    # No "bytes": the job is about to change this cache, so entries() measures it again.
     write_json(path / "entry.json", {
         "repository": repository, "scope": cache_scope, "last_used": time.time(),
     })
