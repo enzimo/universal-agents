@@ -2947,6 +2947,18 @@ impl PostgresStore {
                     COALESCE(SUM(COALESCE(total_tokens, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0))), 0)::BIGINT,
                     COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0)::BIGINT,
                     COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0)::BIGINT,
+                    COALESCE(SUM(CASE
+                        WHEN input_tokens IS NULL THEN 0
+                        WHEN total_tokens IS NOT NULL
+                             AND output_tokens IS NOT NULL
+                             AND (input_tokens + output_tokens) = total_tokens
+                        THEN CASE
+                            WHEN input_tokens >= COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)
+                            THEN input_tokens
+                            ELSE COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)
+                        END
+                        ELSE input_tokens + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)
+                    END), 0)::BIGINT,
                     COALESCE(SUM(COALESCE(reasoning_tokens, 0)), 0)::BIGINT,
                     COALESCE(SUM(CASE WHEN failover_occurred != 0 THEN 1 ELSE 0 END), 0)::BIGINT,
                     COALESCE(SUM(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END), 0)::BIGINT,
@@ -2975,15 +2987,16 @@ impl PostgresStore {
                 total_tokens: row.try_get(9).map_err(map_pg_err)?,
                 cache_read_tokens: row.try_get(10).map_err(map_pg_err)?,
                 cache_write_tokens: row.try_get(11).map_err(map_pg_err)?,
-                reasoning_tokens: row.try_get(12).map_err(map_pg_err)?,
-                failover_count: row.try_get::<_, i64>(13).map_err(map_pg_err)?.max(0) as u64,
-                failed_turns: row.try_get::<_, i64>(14).map_err(map_pg_err)?.max(0) as u64,
-                paused_turns: row.try_get::<_, i64>(15).map_err(map_pg_err)?.max(0) as u64,
-                cancelled_turns: row.try_get::<_, i64>(16).map_err(map_pg_err)?.max(0) as u64,
-                total_tool_calls: row.try_get(17).map_err(map_pg_err)?,
-                cycle_sum: row.try_get(18).map_err(map_pg_err)?,
-                cycle_samples: row.try_get::<_, i64>(19).map_err(map_pg_err)?.max(0) as u64,
-                latency_max_ms: row.try_get(20).map_err(map_pg_err)?,
+                cache_effective_input_tokens: row.try_get(12).map_err(map_pg_err)?,
+                reasoning_tokens: row.try_get(13).map_err(map_pg_err)?,
+                failover_count: row.try_get::<_, i64>(14).map_err(map_pg_err)?.max(0) as u64,
+                failed_turns: row.try_get::<_, i64>(15).map_err(map_pg_err)?.max(0) as u64,
+                paused_turns: row.try_get::<_, i64>(16).map_err(map_pg_err)?.max(0) as u64,
+                cancelled_turns: row.try_get::<_, i64>(17).map_err(map_pg_err)?.max(0) as u64,
+                total_tool_calls: row.try_get(18).map_err(map_pg_err)?,
+                cycle_sum: row.try_get(19).map_err(map_pg_err)?,
+                cycle_samples: row.try_get::<_, i64>(20).map_err(map_pg_err)?.max(0) as u64,
+                latency_max_ms: row.try_get(21).map_err(map_pg_err)?,
             });
         }
 
