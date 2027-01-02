@@ -61,6 +61,8 @@ class DeclaredProvider:
             )
         if self.actions[action_name].returns_secret:
             raise ValueError(f"{self.name}.{action_name} is not allowed to return raw secrets")
+        if params is not None and not isinstance(params, Mapping):
+            raise ValueError(f"{self.name}.{action_name} parameters must be a JSON object.")
         return ValidatedAction(provider=self.name, action=action_name, params=dict(params or {}))
 
     def execute(self, action: ValidatedAction, context: ToolContext) -> ToolResult:

@@ -42,6 +42,8 @@ class InstalledCliProvider:
     def validate(self, action: str, params: dict[str, Any]) -> ValidatedAction:
         if action != INSTALLED_CLI_ACTION:
             raise ValueError(f"{self.name} has one action, {INSTALLED_CLI_ACTION}.")
+        if not isinstance(params, Mapping):
+            raise ValueError(f"{self.name} parameters must be a JSON object.")
         argv = argv_from_params(params, cli=self.name)
         checked: dict[str, Any] = {"argv": argv}
         stdin = params.get("stdin")

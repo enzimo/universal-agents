@@ -87,13 +87,24 @@ def policy_origin(base_url: str | None) -> str | None:
         return None
     if (
         parts.scheme not in {"http", "https"}
-        or parts.username
-        or parts.password
-        or not (_HOST_NAME.fullmatch(host) or _is_ipv6(host))
+        or parts.username is not None
+        or parts.password is not None
+        or (port is not None and port <= 0)
+        or not (_is_valid_hostname(host) or _is_ipv6(host))
     ):
         return None
     shown_host = f"[{host}]" if _is_ipv6(host) else host
     return f"{parts.scheme}://{shown_host}" + (f":{port}" if port is not None else "")
+
+
+def _is_valid_hostname(host: str) -> bool:
+    if not _HOST_NAME.fullmatch(host):
+        return False
+    labels = host.split(".")
+    return all(
+        1 <= len(label) <= 63 and not label.startswith("-") and not label.endswith("-")
+        for label in labels
+    )
 
 
 def _is_ipv6(host: str) -> bool:

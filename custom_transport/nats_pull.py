@@ -429,6 +429,19 @@ class PullRunner:
             )
             return False
 
+    def _is_draining_now(self) -> bool:
+        if self._is_draining is None:
+            return False
+        try:
+            return bool(self._is_draining())
+        except Exception:
+            self._logger.exception(
+                "Could not tell whether receiver is draining; pausing pulls. "
+                "event=nats_pull_draining_check_failed subscription=%s",
+                self.name,
+            )
+            return True
+
     async def _may_ask(self) -> bool:
         if self._ready is None:
             return True
@@ -461,7 +474,7 @@ class PullRunner:
                 # buffer every request and burst them all at once on reconnect.
                 await asyncio.sleep(NOT_READY_POLL_SECONDS)
                 continue
-            if not await self._may_ask():
+            if self._is_draining_now() or not await self._may_ask():
                 await self._return_buffered_messages()
                 await asyncio.sleep(NOT_READY_POLL_SECONDS)
                 continue
@@ -493,7 +506,7 @@ class PullRunner:
     async def _deliver(self, message: Any) -> None:
         """Hand one fetched message to the callback, or give it back to the queue."""
 
-        if self._stopping or self._is_closing() or (self._is_draining is not None and self._is_draining()):
+        if self._stopping or self._is_closing() or self._is_draining_now():
             await self._nak(message)
             return
         if self._policy == FetchPolicy.WHEN_READY and not await self._may_ask():
@@ -515,7 +528,26 @@ class PullRunner:
             # The handling failed outside its own error handling. Keep asking for
             # messages; give this one back (or end it on its last delivery).
             if self._on_handler_error is not None:
-                outcome = await self._on_handler_error(message, exc)
+                try:
+                    outcome = await self._on_handler_error(message, exc)
+                except Exception as handler_err:
+                    if _is_connection_closed(handler_err):
+                        self._stop_on_connection_closed(handler_err)
+                        return
+                    self._logger.error(
+                        "Delivery error handler failed; falling back to default return_or_end. "
+                        "event=nats_delivery_error_handler_failed subscription=%s "
+                        "consumer_name=%s error_type=%s",
+                        self.name,
+                        self.durable_name,
+                        type(handler_err).__name__,
+                        exc_info=handler_err,
+                    )
+                    outcome = await return_or_end(
+                        message,
+                        max_deliver=self._max_deliver,
+                        is_disconnected=lambda: not self._is_connected(),
+                    )
             else:
                 outcome = await return_or_end(
                     message,
@@ -551,11 +583,24 @@ class PullRunner:
         """
 
         subscription = self._subscription
-        if subscription is None or not getattr(subscription, "pending_msgs", 0):
+        if subscription is None:
+            return
+        pending = int(getattr(subscription, "pending_msgs", 0) or 0)
+        if pending <= 0:
             return
         with contextlib.suppress(Exception):
-            for message in await subscription.fetch(1, timeout=0.05):
-                await self._nak(message)
+            for _ in range(min(pending, 64)):
+                before = int(getattr(subscription, "pending_msgs", 0) or 0)
+                if before <= 0:
+                    break
+                fetched = await subscription.fetch(1, timeout=0.05)
+                if not fetched:
+                    break
+                for message in fetched:
+                    await self._nak(message)
+                after = int(getattr(subscription, "pending_msgs", 0) or 0)
+                if after >= before:
+                    break
 
     def _seconds_since_last_request(self) -> Optional[float]:
         if self._last_request_ended_at is None:
@@ -674,8 +719,11 @@ class PullRunner:
                 cancelled_exc = await self._cancel_task(task)
         subscription = self._subscription
         if subscription is not None:
+            if self._is_connected() and not self._is_closed():
+                await self._return_buffered_messages()
             with contextlib.suppress(Exception):
                 await subscription.unsubscribe()
+            self._subscription = None
         if cancelled_exc is not None:
             raise cancelled_exc
 

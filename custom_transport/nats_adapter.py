@@ -501,6 +501,9 @@ STREAM_LIST_SUBJECT = "$JS.API.STREAM.LIST"
 # 4 seconds for the servers holding the streams and then names those that did not answer as
 # missing; twice that lets such a reply arrive instead of turning a slow cluster into a timeout.
 STREAM_LIST_TIMEOUT_SECONDS = 8.0
+# Hard cap on stream-list pagination rounds (256 pages * 256 streams = 65,536 streams) so a
+# malformed server reply cannot keep jetstream_streams() looping forever.
+_MAX_STREAM_LIST_PAGES = 256
 
 
 @dataclass(frozen=True)
@@ -1114,6 +1117,15 @@ class NatsTransportAdapter:
                 "NATS transport selected, but nats-py is not installed. Install requirements.txt first."
             ) from exc
 
+        previous_nc = self._nc
+        previous_lifecycle = self._lifecycle
+        if previous_nc is not None:
+            previous_lifecycle.deliberate_close = True
+            self._nc = None
+            self._js = None
+            with contextlib.suppress(Exception):
+                await previous_nc.close()
+
         uses_tls = tls_context is not None or any(
             (urlsplit(ep).scheme or "").lower() == "tls" for ep in validated_servers
         )
@@ -1259,6 +1271,8 @@ class NatsTransportAdapter:
     async def _handle_nats_error(
         self, lifecycle: _ConnectionLifecycle, exc: Exception
     ) -> None:
+        if self._lifecycle is not lifecycle:
+            return
         if lifecycle.deliberate_close or self._is_expected_shutdown_error(exc):
             self._logger.debug(
                 "NATS client reported expected shutdown connection loss: %s", exc
@@ -1376,6 +1390,8 @@ class NatsTransportAdapter:
             await nc.close()
 
     async def _handle_nats_disconnected(self, lifecycle: _ConnectionLifecycle) -> None:
+        if self._lifecycle is not lifecycle:
+            return
         lifecycle.reconnecting = not lifecycle.deliberate_close and not self._closing
         nc = self._nc
         server = _safe_server_label(nc, self.config.servers)
@@ -1531,6 +1547,8 @@ class NatsTransportAdapter:
         lifecycle.reconnecting = False
         if lifecycle.reconnect_event is not None:
             lifecycle.reconnect_event.set()
+        if self._lifecycle is not lifecycle:
+            return
         nc = self._nc
         server = _safe_server_label(nc, self.config.servers)
         if lifecycle.deliberate_close:
@@ -1631,20 +1649,40 @@ class NatsTransportAdapter:
         streams: dict[str, JetStreamStreamUsage] = {}
         missing: set[str] = set()
         offset = 0
+        pages = 0
         while True:
+            if pages >= _MAX_STREAM_LIST_PAGES:
+                raise ValueError(
+                    f"JetStream stream list pagination exceeded {_MAX_STREAM_LIST_PAGES} pages."
+                )
+            pages += 1
             request = json.dumps({"subject": subject, "offset": offset}).encode()
             reply = json.loads(
                 (await self._nc.request(STREAM_LIST_SUBJECT, request, timeout=STREAM_LIST_TIMEOUT_SECONDS)).data
             )
+            if not isinstance(reply, dict):
+                raise ValueError(
+                    f"JetStream stream list returned non-object JSON ({type(reply).__name__})."
+                )
             if "error" in reply:
-                APIError.from_error(reply["error"])  # raises the error's kind
+                error_payload = reply["error"]
+                if not isinstance(error_payload, dict):
+                    raise ValueError(
+                        f"JetStream stream list returned malformed error payload ({type(error_payload).__name__})."
+                    )
+                APIError.from_error(error_payload)  # raises the error's kind
             page_missing = {str(name) for name in reply.get("missing") or ()}
             page_names: set[str] = set(page_missing)
+            missing |= page_missing
+            for name in page_missing:
+                streams.pop(name, None)
             for item in reply.get("streams") or []:
+                if not isinstance(item, dict):
+                    continue
                 config, state = item.get("config") or {}, item.get("state") or {}
                 name = str(config.get("name", ""))
                 page_names.add(name)
-                if name in page_missing:
+                if name in missing:
                     # A cluster lists a stream whose servers are all offline with its configuration
                     # and no state, and names it as missing too: its size is unknown.
                     continue
@@ -1654,7 +1692,6 @@ class NatsTransportAdapter:
                     stored_bytes=int(state.get("bytes") or 0),
                     messages=int(state.get("messages") or 0),
                 )
-            missing |= page_missing
             # Every stream of the page is listed, named as missing, or both, so the next page
             # starts after this page's distinct names.
             offset += len(page_names)
