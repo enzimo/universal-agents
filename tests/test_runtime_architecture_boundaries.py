@@ -5298,6 +5298,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.check_personal_details": "Repo personal-details linter; stdlib only.",
     "scripts.check_port_types": "Strict mypy runner for ports and wiring; stdlib only.",
     "scripts.check_vendored_rust": "Rust vendor checksum check; stdlib only.",
+    "scripts.check_unused_code": "Vulture runner for the Security Quality workflow; reaches no PortSlot.",
     "scripts.export_access_record_schemas": "JSON schema exporter for contract models; reaches no PortSlot.",
     "scripts.export_adapter_host_contract": "Contract exporter; reaches no PortSlot.",
     "scripts.export_mcp_schemas": "MCP contract schema exporter; reaches no PortSlot.",

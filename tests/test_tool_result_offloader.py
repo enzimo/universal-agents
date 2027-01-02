@@ -1285,3 +1285,77 @@ def test_offloader_includes_json_outline_for_hygiene_and_per_call_limit_but_not_
         artifact_only=True,
     )
     assert "json_outline" not in artifact_only_payload
+
+
+def test_ingestion_hygiene_fits_preview_budget_under_deep_artifact_paths_without_offloading_tiny_blobs(
+    tmp_path,
+):
+    """Deep artifact roots (e.g. macOS TMPDIR or production instance roots) trim preview to keep
+    valid ~1K-token noise offloads inside max_hygiene_payload_ratio while still skipping tiny blobs.
+    """
+    from custom_agents.token_estimation import count_text_tokens
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    deep_root = (
+        tmp_path
+        / "private"
+        / "var"
+        / "folders"
+        / "ab"
+        / "cdefghijklmnopqrstuvwxyz0123456789abcdefghij"
+        / "T"
+        / "universal-agents"
+        / "instances"
+        / "production-team-alpha"
+        / "state"
+        / "tool_results"
+    )
+    model = _ApproxTokenModel()
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=model,
+        artifact_root=deep_root,
+    )
+    bind_task("task_deep_artifact_root_hygiene")
+
+    html = _category_sample("html_document")
+    html_event = _tool_event("web_fetch", html, tool_use_id="call_html_deep")
+    offloader._after_tool_call(html_event)
+
+    replaced_text = html_event.result["content"][0]["text"]
+    payload = json.loads(replaced_text)
+    assert payload["offloaded_tool_result"] is True
+    assert payload["filtered_tool_result"] is True
+    assert payload["filter"] == "html_document"
+    assert payload["head"]
+    assert payload["artifact_manifest_path"].startswith(str(deep_root))
+    orig_tokens = count_text_tokens(model, html)
+    assert count_text_tokens(model, replaced_text) <= int(
+        orig_tokens * offloader.config.max_hygiene_payload_ratio
+    )
+    manifest = json.loads(open(payload["artifact_manifest_path"], encoding="utf-8").read())
+    assert open(manifest["blocks"][0]["path"], encoding="utf-8").read() == html
+
+    # Even under a very short root, ~260-300 token noise blobs must still skip offloading
+    # rather than stripping the preview down to an empty stub.
+    short_offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=model,
+        artifact_root=tmp_path / "a",
+    )
+    small_js = "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 39) + "];"
+    small_js_event = _tool_event("web_fetch", small_js, tool_use_id="js_tiny")
+    short_offloader._after_tool_call(small_js_event)
+    assert small_js_event.result["content"][0]["text"] == small_js
+
+    small_css = (
+        "<style>"
+        + (
+            "@media (max-width:600px){.box{display:flex;color:#111;margin:4px;padding:4px;font-size:12px;}}"
+            * 13
+        )
+        + "</style>"
+    )
+    small_css_event = _tool_event("web_fetch", small_css, tool_use_id="css_tiny")
+    short_offloader._after_tool_call(small_css_event)
+    assert small_css_event.result["content"][0]["text"] == small_css

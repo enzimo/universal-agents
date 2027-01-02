@@ -1,0 +1,4024 @@
+"""Unit and integration tests for the external /api/workspace/* API."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+from aiohttp import web
+import pytest
+
+from assistant_gateway.application.identity_service import (
+    GatewayIdentityService,
+    GatewayIdentitySettings,
+)
+from assistant_gateway.application.website_application import WEB_CHAT_CHAT_ID
+from assistant_gateway.application.website_services import (
+    WebsiteIdentityApplication,
+    WebsiteIdentitySettings,
+)
+from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
+    WORKSPACE_BEARER_PREFIX,
+    WorkspaceAuthSupport,
+    WorkspaceSessionCapacityError,
+    WorkspaceSessionStore,
+)
+from assistant_gateway.store import GatewayStateStore
+from runtime_settings.instance_config import GatewayInstanceConfig
+from tests.people_directory_support import people_directory
+from tests.test_gateway_identity_service import (
+    _DeterministicSecrets,
+    _FixedClock,
+    _RoleAuthorizer,
+)
+
+
+class _MutableClock:
+    def __init__(self, current: datetime) -> None:
+        self.current = current
+
+    def now_utc(self) -> datetime:
+        return self.current
+
+
+class _StaticBootstrapSource:
+    def __init__(self, token: str | None) -> None:
+        self._token = token
+
+    def read(self) -> str | None:
+        return self._token
+
+
+def _identity_stack(
+    tmp_path: Path,
+    *,
+    bootstrap_token: str | None = "bootstrap_secret_token",
+    clock: _MutableClock | None = None,
+) -> tuple[
+    GatewayStateStore,
+    GatewayIdentityService,
+    WebsiteIdentityApplication,
+    _MutableClock,
+]:
+    active_clock = clock or _MutableClock(_FixedClock().now_utc())
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    people_sync, _ = people_directory(
+        tmp_path,
+        store.identity_repository,
+        team_id="team_test",
+        clock=active_clock,
+    )
+    service = GatewayIdentityService(
+        repository=store.identity_repository,
+        unit_of_work_factory=store,
+        authorizer=_RoleAuthorizer(),
+        secrets=_DeterministicSecrets(),
+        clock=active_clock,
+        settings=GatewayIdentitySettings(
+            enabled=True,
+            allow_newuser_registration=False,
+            web_user_tokens_enabled=True,
+            web_user_token_ttl_days=30,
+            web_user_invite_ttl_seconds=3600,
+            link_code_ttl_seconds=600,
+            default_timezone="UTC",
+            team_id="team_test",
+            web_chat_url="http://127.0.0.1:18500/webchat",
+        ),
+        people_directory=people_sync,
+    )
+    website_identity = WebsiteIdentityApplication(
+        identity=service,
+        bootstrap_tokens=_StaticBootstrapSource(bootstrap_token),
+        settings=WebsiteIdentitySettings(
+            bootstrap_canonical_user_id="user_bootstrap",
+            bootstrap_display_name="Bootstrap Admin",
+        ),
+    )
+    return store, service, website_identity, active_clock
+
+
+def _register_user(
+    store: GatewayStateStore,
+    *,
+    canonical_user_id: str,
+    display_name: str,
+    role: str = "member",
+) -> None:
+    with store.identity_unit_of_work() as uow:
+        uow.identity.create_gateway_user(
+            canonical_user_id=canonical_user_id,
+            display_name=display_name,
+            timezone="UTC",
+        )
+        uow.identity.create_team_membership(
+            canonical_user_id=canonical_user_id,
+            team_id="team_test",
+            role=role,
+        )
+        uow.commit()
+
+
+def test_workspace_api_config_gate_is_off_by_default(tmp_path: Path) -> None:
+    config = GatewayInstanceConfig.create(
+        instance_name="workspace-default-test",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_test",
+        timezone="UTC",
+    )
+    assert config.interactive_apps.internal_website.workspace_api.enabled is False
+
+
+def test_auth_workspace_token_discriminates_user_bootstrap_and_preserves_invite(
+    tmp_path: Path,
+) -> None:
+    store, service, website_identity, clock = _identity_stack(tmp_path)
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+
+    issued = service.issue_web_token(canonical_user_id="user_alpha", label="Primary")
+    assert issued is not None
+
+    # Create a one-time browser invite for user_alpha.
+    invite_raw = "uainvite_one_time_code"
+    store.identity_repository.create_web_user_invite(
+        invite_hash=service.hash_secret(invite_raw),
+        canonical_user_id="user_alpha",
+        label="Browser invite",
+        expires_at_utc=(clock.now_utc() + timedelta(hours=1)).isoformat(),
+        created_by_canonical_user_id="user_alpha",
+    )
+
+    # 1. Valid permanent user token succeeds and carries source_token_id.
+    user_identity = website_identity.authenticate_workspace_token(issued.raw_token)
+    assert user_identity is not None
+    assert user_identity.auth_kind == "user"
+    assert user_identity.credential_kind == "user_token"
+    assert user_identity.canonical_user_id == "user_alpha"
+    assert user_identity.source_token_id == issued.record.token_id
+
+    # 2. Bootstrap token is identified as bootstrap_token (so HTTP layer returns 403).
+    boot_identity = website_identity.authenticate_workspace_token("bootstrap_secret_token")
+    assert boot_identity is not None
+    assert boot_identity.auth_kind == "bootstrap"
+    assert boot_identity.credential_kind == "bootstrap_token"
+
+    # 3. Invalid token returns None.
+    assert website_identity.authenticate_workspace_token("invalid_token") is None
+
+    # 4. Invite code returns None AND is NOT consumed, so browser Web Chat auth still succeeds.
+    assert website_identity.authenticate_workspace_token(invite_raw) is None
+    browser_invite = website_identity.authenticate_web_chat_token(invite_raw)
+    assert browser_invite is not None
+    assert browser_invite.credential_kind == "invite"
+    assert browser_invite.enrollment_required is True
+
+
+def test_auth_token_active_check_is_read_only_and_detects_revocation_and_expiry(
+    tmp_path: Path,
+) -> None:
+    store, service, website_identity, clock = _identity_stack(tmp_path)
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha")
+    issued = service.issue_web_token(canonical_user_id="user_alpha", label="CLI")
+    assert issued is not None
+
+    before = store.list_web_user_tokens("user_alpha", status="active")[0]
+    assert before.last_used_at_utc is None
+
+    assert (
+        website_identity.is_workspace_token_active("user_alpha", issued.record.token_id)
+        is True
+    )
+    after = store.list_web_user_tokens("user_alpha", status="active")[0]
+    assert after.last_used_at_utc is None
+
+    # Advancing past token TTL marks it inactive without DB writes.
+    clock.current = clock.current + timedelta(days=31)
+    assert (
+        website_identity.is_workspace_token_active("user_alpha", issued.record.token_id)
+        is False
+    )
+
+    # Reset clock, then revoke the token explicitly.
+    clock.current = _FixedClock().now_utc()
+    assert (
+        website_identity.is_workspace_token_active("user_alpha", issued.record.token_id)
+        is True
+    )
+    assert store.revoke_web_user_token(issued.record.token_id, canonical_user_id="user_alpha") is True
+    assert (
+        website_identity.is_workspace_token_active("user_alpha", issued.record.token_id)
+        is False
+    )
+
+
+def test_auth_session_store_caps_isolation_hashing_and_revocation() -> None:
+    now = [1_700_000_000.0]
+    store = WorkspaceSessionStore(
+        ttl_seconds=600,
+        max_sessions=4,
+        max_sessions_per_user=2,
+        clock=lambda: now[0],
+    )
+
+    tok_a1, sess_a1 = store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id="tok_src_1",
+    )
+    assert tok_a1.startswith(WORKSPACE_BEARER_PREFIX)
+    # Raw bearer token is never stored as a dict key.
+    assert tok_a1 not in store._sessions
+    assert sess_a1.source_token_id == "tok_src_1"
+
+    now[0] += 1
+    tok_a2, _ = store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id="tok_src_1",
+    )
+    now[0] += 1
+    tok_b1, _ = store.issue(
+        canonical_user_id="user_beta",
+        display_name="User Beta",
+        source_token_id="tok_src_b",
+    )
+    now[0] += 1
+    tok_b2, _ = store.issue(
+        canonical_user_id="user_beta",
+        display_name="User Beta",
+        source_token_id="tok_src_b",
+    )
+
+    # User Alpha issuing a 3rd session evicts ONLY Alpha's oldest (tok_a1), never Beta's.
+    now[0] += 1
+    tok_a3, _ = store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id="tok_src_1",
+    )
+    assert store.lookup(tok_a1) is None
+    assert store.lookup(tok_a2) is not None
+    assert store.lookup(tok_a3) is not None
+    assert store.lookup(tok_b1) is not None
+    assert store.lookup(tok_b2) is not None
+
+    # Store is now at global cap (4). User Gamma cannot evict Alpha or Beta.
+    with pytest.raises(WorkspaceSessionCapacityError):
+        store.issue(
+            canonical_user_id="user_gamma",
+            display_name="User Gamma",
+            source_token_id="tok_src_g",
+        )
+    assert store.lookup(tok_a2) is not None
+    assert store.lookup(tok_b1) is not None
+
+    # Revoking source_token_id invalidates every session issued from that UA token.
+    assert store.revoke_source_token("user_alpha", "tok_src_1") == 2
+    assert store.lookup(tok_a2) is None
+    assert store.lookup(tok_a3) is None
+    assert store.lookup(tok_b1) is not None
+
+    # Expiry clears sessions cleanly.
+    now[0] += 700
+    assert store.lookup(tok_b1) is None
+    assert store.lookup(tok_b2) is None
+
+
+def test_auth_support_bearer_only_and_owner_verified_route_context() -> None:
+    store = WorkspaceSessionStore(ttl_seconds=600)
+    tok_alpha, _ = store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id="tok_1",
+    )
+    active_flag = {"active": True}
+    revoked_users: list[str] = []
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda uid: active_flag["active"],
+            is_workspace_token_active=lambda uid, tid: active_flag["active"],
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda uid: SimpleNamespace(roles=("owner",))
+            if uid == "user_alpha"
+            else None
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **kwargs: (
+                [SimpleNamespace(session_key="website:web-chat:alpha-1")]
+                if kwargs.get("owner_canonical_user_id") == "user_alpha"
+                else []
+            ),
+            can_access_web_chat_session=lambda **kwargs: (
+                kwargs.get("session_key") == "website:web-chat:alpha-1"
+                and kwargs.get("owner_canonical_user_id") == "user_alpha"
+                and kwargs.get("allow_missing") is False
+            ),
+            get_session_details=lambda key: (
+                SimpleNamespace(channel_name="website", chat_id=WEB_CHAT_CHAT_ID)
+                if key == "website:web-chat:alpha-1"
+                else None
+            ),
+        ),
+    )
+    auth = WorkspaceAuthSupport(
+        application=fake_app,  # type: ignore[arg-type]
+        sessions=store,
+        on_session_revoked=revoked_users.append,
+    )
+
+    # Cookie or X-Web-Chat-Session alone is ignored and rejected with 401.
+    cookie_req = SimpleNamespace(
+        headers={"X-Web-Chat-Session": tok_alpha},
+        cookies={"ua_web_chat_session": tok_alpha},
+    )
+    assert auth.extract_bearer_token(cookie_req) == ""  # type: ignore[arg-type]
+    with pytest.raises(web.HTTPUnauthorized):
+        auth.require_workspace_session(cookie_req)  # type: ignore[arg-type]
+
+    # Valid Authorization: Bearer succeeds.
+    bearer_req = SimpleNamespace(
+        headers={"Authorization": f"Bearer {tok_alpha}"},
+        cookies={},
+        get=lambda *_args, **_kwargs: None,
+    )
+    web_sess = auth.require_workspace_session(bearer_req)  # type: ignore[arg-type]
+    assert web_sess.canonical_user_id == "user_alpha"
+    assert auth.resolve_roles("user_alpha") == ("owner",)
+
+    # Default session key returns existing thread for Alpha and None (no fabrication) for Beta.
+    assert auth.default_session_key("user_alpha") == "website:web-chat:alpha-1"
+    assert auth.default_session_key("user_beta") is None
+
+    # Route context uses chat_id="web-chat" and rejects foreign/missing session keys with 404.
+    ctx = auth.permission_api_context(
+        bearer_req,  # type: ignore[arg-type]
+        web_sess,
+        session_key="website:web-chat:alpha-1",
+    )
+    assert ctx.chat_id == WEB_CHAT_CHAT_ID
+    assert ctx.canonical_user_id == "user_alpha"
+    with pytest.raises(web.HTTPNotFound):
+        auth.permission_api_context(
+            bearer_req,  # type: ignore[arg-type]
+            web_sess,
+            session_key="website:web-chat:other",
+        )
+
+    # Underlying token becoming inactive revokes the workspace session immediately on recheck.
+    active_flag["active"] = False
+    with pytest.raises(web.HTTPUnauthorized):
+        auth.require_workspace_session(bearer_req, force_token_recheck=True)  # type: ignore[arg-type]
+    assert store.lookup(tok_alpha) is None
+    assert revoked_users == ["user_alpha"]
+
+
+@pytest.mark.parametrize("checked_active", [True, False, None])
+def test_auth_require_workspace_session_middleware_and_scheduled_recheck(
+    tmp_path: Path,
+    checked_active: bool | None,
+) -> None:
+    """Verify off-loop middleware verdicts avoid loop DB I/O and scheduled rechecks isolate tokens (C09/C10/C11)."""
+
+    from assistant_gateway.interactive_apps.website_handlers.off_loop import (
+        CHECKED_PERSON_KEY,
+    )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_auth import (
+        WORKSPACE_STANDING_KEY,
+        _token_digest,
+    )
+
+    store, service, website_identity, _clock = _identity_stack(tmp_path)
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    tok_one = service.issue_web_token(canonical_user_id="user_alpha", label="Device 1")
+    tok_two = service.issue_web_token(canonical_user_id="user_alpha", label="Device 2")
+    assert tok_one is not None and tok_two is not None
+
+    now = [1_700_000_000.0]
+    session_store = WorkspaceSessionStore(ttl_seconds=3600, clock=lambda: now[0])
+    # Fail-closed check: empty source_token_id is rejected at issue time.
+    with pytest.raises(ValueError, match="source_token_id"):
+        session_store.issue(
+            canonical_user_id="user_alpha",
+            display_name="User Alpha",
+            source_token_id="",
+        )
+
+    bearer_1, _ = session_store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id=tok_one.record.token_id,
+    )
+    bearer_2, _ = session_store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id=tok_two.record.token_id,
+    )
+
+    db_calls: list[str] = []
+
+    class _CountingIdentity:
+        def is_web_chat_user_active(self, uid: str) -> bool:
+            db_calls.append(f"user:{uid}")
+            return website_identity.is_web_chat_user_active(uid)
+
+        def is_workspace_token_active(self, uid: str, tid: str) -> bool:
+            db_calls.append(f"token:{uid}:{tid}")
+            return website_identity.is_workspace_token_active(uid, tid)
+
+    revoked_users: list[str] = []
+    fake_app = SimpleNamespace(
+        identity=_CountingIdentity(),
+        access_inbox=SimpleNamespace(person=lambda uid: SimpleNamespace(roles=("owner",))),
+        sessions=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(
+        application=fake_app,  # type: ignore[arg-type]
+        sessions=session_store,
+        token_recheck_interval_seconds=60.0,
+        on_session_revoked=revoked_users.append,
+        clock=lambda: now[0],
+    )
+
+    class _FakeReq(dict):
+        def __init__(self, token: str, path: str = "/api/workspace/inbox") -> None:
+            super().__init__()
+            self.headers = {"Authorization": f"Bearer {token}"}
+            self.cookies: dict[str, str] = {}
+            self.path = path
+
+    req1 = _FakeReq(bearer_1)
+    # Browser CHECKED_PERSON_KEY must never be trusted by require_workspace_session (C12).
+    req1[CHECKED_PERSON_KEY] = ("user_alpha", True)
+    if checked_active is not None:
+        req1[WORKSPACE_STANDING_KEY] = (_token_digest(bearer_1), checked_active)
+
+    if checked_active is False:
+        with pytest.raises(web.HTTPUnauthorized):
+            auth.require_workspace_session(req1)  # type: ignore[arg-type]
+        assert db_calls == []
+        assert session_store.lookup(bearer_1) is None
+        assert session_store.lookup(bearer_2) is None
+        assert revoked_users == ["user_alpha"]
+        return
+
+    sess = auth.require_workspace_session(req1)  # type: ignore[arg-type]
+    assert sess.canonical_user_id == "user_alpha"
+    if checked_active is True:
+        # Middleware already verified standing off-loop: handler makes zero DB reads.
+        assert db_calls == []
+    else:
+        # No middleware verdict (e.g. off-loop SSE tick): performs one user check.
+        assert db_calls == ["user:user_alpha"]
+
+    # Now revoke ONLY tok_one in SQLite and advance clock past the 60s recheck interval.
+    db_calls.clear()
+    assert store.revoke_web_user_token(tok_one.record.token_id, canonical_user_id="user_alpha") is True
+    now[0] += 61.0
+
+    # Middleware standing check runs off-loop: rejects bearer_1 and revokes ONLY tok_one's sessions.
+    assert auth.check_request_standing(_FakeReq(bearer_1)) is False  # type: ignore[arg-type]
+    assert revoked_users == ["user_alpha"]
+    assert session_store.lookup(bearer_1) is None
+    assert session_store.lookup(bearer_2) is not None
+    assert db_calls == [f"token:user_alpha:{tok_one.record.token_id}"]
+
+    # bearer_2 (issued from tok_two) still passes scheduled recheck cleanly.
+    db_calls.clear()
+    assert auth.check_request_standing(_FakeReq(bearer_2)) is True  # type: ignore[arg-type]
+    assert db_calls == [f"token:user_alpha:{tok_two.record.token_id}"]
+    req2 = _FakeReq(bearer_2)
+    req2[WORKSPACE_STANDING_KEY] = (_token_digest(bearer_2), True)
+    db_calls.clear()
+    assert auth.require_workspace_session(req2).canonical_user_id == "user_alpha"  # type: ignore[arg-type]
+    assert db_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint 2: WorkspaceEventBroker & resumable SSE stream unit tests (A4)
+# ---------------------------------------------------------------------------
+
+
+def test_stream_cursor_parse_and_reject_malformed() -> None:
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventCursorError,
+        format_workspace_cursor,
+        parse_workspace_cursor,
+    )
+
+    encoded = format_workspace_cursor(
+        stream_id="ws_0123456789ab",
+        state_seq=7,
+        transcript_cursor="eyJraW5kIjoiZXZlbnRzIiwic2VxdWVuY2UiOjMsInN0cmVhbSI6ImFiYyIsInYiOjF9",
+    )
+    parsed = parse_workspace_cursor(encoded)
+    assert parsed.stream_id == "ws_0123456789ab"
+    assert parsed.state_seq == 7
+    assert parsed.format() == encoded
+
+    for bad in (
+        "",
+        "invalid",
+        "ws2:ws_0123456789ab:1:abc",
+        "ws1:bad_stream:1:abc",
+        "ws1:ws_0123456789ab:-1:abc",
+        "ws1:ws_0123456789ab:abc:xyz",
+        "ws1:ws_0123456789ab:1:bad space",
+    ):
+        with pytest.raises(WorkspaceEventCursorError):
+            parse_workspace_cursor(bad)
+
+
+async def _read_sse_event(response: object) -> tuple[str | None, str, dict[str, object]]:
+    import asyncio
+    import json
+
+    async def _read() -> tuple[str | None, str, dict[str, object]]:
+        while True:
+            event_id: str | None = None
+            event_type = "message"
+            data_lines: list[str] = []
+            while True:
+                line = await response.content.readline()  # type: ignore[attr-defined]
+                if not line:
+                    raise AssertionError("SSE stream closed before next event")
+                if line in (b"\n", b"\r\n"):
+                    break
+                text = line.decode("utf-8").rstrip("\r\n")
+                if text.startswith(":"):
+                    continue
+                if text.startswith("id:"):
+                    event_id = text[3:].strip()
+                elif text.startswith("event:"):
+                    event_type = text[6:].strip()
+                elif text.startswith("data:"):
+                    data_lines.append(text[5:].strip())
+            if data_lines:
+                return event_id, event_type, json.loads("\n".join(data_lines))
+
+    return await asyncio.wait_for(_read(), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_stream_broker_shared_poller_probe_isolation_and_no_session_writes(
+    tmp_path: Path,
+) -> None:
+    """Two concurrent refreshes share one poller; a failing/slow probe never blocks healthy domains or creates sessions."""
+
+    import asyncio
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    probe_counts = {"threads": 0, "inbox": 0, "objectives": 0, "tasks": 0}
+    inbox_state = {
+        "reviews": [],
+        "counts": {"decidable_requests": 0, "unread_notices": 0},
+    }
+
+    async def slow_objectives(_ctx: object) -> object:
+        probe_counts["objectives"] += 1
+        await asyncio.sleep(2.0)
+        return SimpleNamespace(model_dump=lambda **_kw: {"objectives": []})
+
+    async def failing_tasks(_req: object) -> object:
+        probe_counts["tasks"] += 1
+        raise RuntimeError("team services unreachable")
+
+    async def inbox_read(_owner: str, _query: object) -> dict[str, object]:
+        probe_counts["inbox"] += 1
+        await asyncio.sleep(0.03)
+        return {"reviews": list(inbox_state["reviews"])}
+
+    async def inbox_counts(_owner: str) -> dict[str, int]:
+        return dict(inbox_state["counts"])  # type: ignore[arg-type]
+
+    def list_threads(**kwargs: object) -> list[object]:
+        probe_counts["threads"] += 1
+        return []
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda _u: SimpleNamespace(roles=("owner",)),
+            inbox=inbox_read,
+            counts=inbox_counts,
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=list_threads,
+            can_access_web_chat_session=lambda **_kw: False,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=slow_objectives,
+            list_web_chat_tasks=failing_tasks,
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": [{"agent_id": "lead_1"}]}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        probe_timeout_seconds=0.1,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=0.0,
+        objectives_interval_seconds=0.0,
+        tasks_interval_seconds=0.0,
+    )
+
+    # User has no Web Chat thread -> objectives/tasks probes skipped and ZERO sessions created.
+    await asyncio.gather(
+        broker.refresh_owner("user_alpha", force_all=True, baseline_only=True),
+        broker.refresh_owner("user_alpha", force_all=True, baseline_only=True),
+    )
+    assert probe_counts["inbox"] == 1
+    assert probe_counts["objectives"] == 0
+    assert probe_counts["tasks"] == 0
+    assert store.session_repository.list_sessions() == []
+
+    # Now add a waiting inbox request AND enable an existing thread so slow/failing probes run
+    # without blocking inbox.request emission!
+    store.create_session(
+        session_key="website:web-chat:alpha-1",
+        conversation_id="conv_1",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    fake_app.sessions.list_web_chat_threads = lambda **_kw: [
+        SimpleNamespace(session_key="website:web-chat:alpha-1")
+    ]
+    fake_app.sessions.can_access_web_chat_session = lambda **kw: (
+        kw.get("session_key") == "website:web-chat:alpha-1"
+        and kw.get("owner_canonical_user_id") == "user_alpha"
+    )
+    inbox_state["reviews"] = [{"request_id": "req_1", "title": "Approve tool"}]
+    inbox_state["counts"] = {"decidable_requests": 1, "unread_notices": 0}
+
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    stream = broker.stream_for("user_alpha")
+    events = stream.events_after(0)
+    assert [ev.event_type for ev in events] == ["inbox.request"]
+    assert events[0].data["request_id"] == "req_1"
+    # Slow objectives timed out at 0.1s, failing tasks raised, yet inbox succeeded & no extra sessions created.
+    assert probe_counts["objectives"] == 1
+    assert probe_counts["tasks"] == 1
+    sessions = store.session_repository.list_sessions()
+    assert len(sessions) == 1
+    assert sessions[0].chat_id == WEB_CHAT_CHAT_ID
+
+
+@pytest.mark.asyncio
+async def test_stream_sse_resume_last_event_id_after_restart_and_revocation(
+    tmp_path: Path,
+) -> None:
+    """Verify end-to-end SSE monotonic cursors, Last-Event-ID/?after= resume, restart durability, and revocation."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
+    from assistant_gateway.application.website_services import (
+        WebsiteTranscriptApplication,
+    )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+        stream_workspace_events,
+    )
+    from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
+    from tests.test_gateway_transcript import _create_web_session, _service
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    _create_web_session(store, session_key="website:web-chat:alpha", owner="user_alpha")
+    _create_web_session(store, session_key="website:web-chat:beta", owner="user_beta")
+    transcript_svc = _service(store)
+    web_transcripts = WebsiteTranscriptApplication(
+        credential_actions=lambda _owner: (),
+        transcript=transcript_svc,
+        session_repository=store.session_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_test",
+    )
+
+    state: dict[str, object] = {
+        "threads_rev": "rev_1",
+        "reviews": [],
+        "counts": {"decidable_requests": 0, "unread_notices": 0},
+        "decided": {},
+        "objectives": [
+            {
+                "objective_id": "obj_1",
+                "record_digest": "a" * 64,
+                "status": "active",
+                "updated_at": "2026-12-23T00:00:00Z",
+            }
+        ],
+        "tasks_lead": {
+            "tasks": [],
+            "total": 0,
+            "queued_count": 0,
+            "current_count": 0,
+            "inventory_digest": "b" * 64,
+        },
+        "tasks_worker": {
+            "tasks": [],
+            "total": 0,
+            "queued_count": 0,
+            "current_count": 0,
+            "inventory_digest": "c" * 64,
+        },
+    }
+
+    async def _inbox(owner: str, _q: object) -> dict[str, object]:
+        return {"reviews": list(state["reviews"]) if owner == "user_alpha" else []}  # type: ignore[arg-type]
+
+    async def _counts(owner: str) -> dict[str, int]:
+        return (
+            dict(state["counts"])  # type: ignore[arg-type]
+            if owner == "user_alpha"
+            else {"decidable_requests": 0, "unread_notices": 0}
+        )
+
+    async def _review(owner: str, req_id: str) -> dict[str, object] | None:
+        if owner != "user_alpha":
+            return None
+        return state["decided"].get(req_id)  # type: ignore[attr-defined]
+
+    async def _objectives(ctx: object) -> object:
+        items = list(state["objectives"]) if ctx.canonical_user_id == "user_alpha" else []  # type: ignore[attr-defined]
+        return SimpleNamespace(model_dump=lambda **_kw: {"objectives": items})
+
+    async def _tasks(req: object) -> object:
+        key = "tasks_lead" if req.agent_id == "agent_lead" else "tasks_worker"  # type: ignore[attr-defined]
+        return SimpleNamespace(model_dump=lambda **_kw: dict(state[key]))  # type: ignore[arg-type]
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda _u: SimpleNamespace(roles=("owner",)),
+            inbox=_inbox,
+            counts=_counts,
+            review=_review,
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **kw: [
+                SimpleNamespace(
+                    session_key=f"website:web-chat:{'alpha' if kw['owner_canonical_user_id'] == 'user_alpha' else 'beta'}"
+                )
+            ],
+            can_access_web_chat_session=lambda **kw: (
+                kw.get("session_key")
+                == f"website:web-chat:{'alpha' if kw['owner_canonical_user_id'] == 'user_alpha' else 'beta'}"
+            ),
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": state["threads_rev"]
+                    if kw["owner_canonical_user_id"] == "user_alpha"
+                    else "rev_beta",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=_objectives,
+            list_web_chat_tasks=_tasks,
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "members": [
+                        {"agent_id": "agent_lead"},
+                        {"agent_id": "agent_worker"},
+                    ]
+                }
+            ),
+        ),
+        transcripts=web_transcripts,
+    )
+
+    session_store = WorkspaceSessionStore(ttl_seconds=600)
+    tok_alpha, _ = session_store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id="tok_alpha",
+    )
+    tok_beta, _ = session_store.issue(
+        canonical_user_id="user_beta",
+        display_name="User Beta",
+        source_token_id="tok_beta",
+    )
+    broker_holder: dict[str, WorkspaceEventBroker] = {}
+    auth = WorkspaceAuthSupport(
+        application=fake_app,  # type: ignore[arg-type]
+        sessions=session_store,
+        on_session_revoked=lambda uid: broker_holder["broker"].notify(uid),
+    )
+
+    def _new_broker() -> WorkspaceEventBroker:
+        return WorkspaceEventBroker(
+            application=fake_app,  # type: ignore[arg-type]
+            auth=auth,
+            poll_interval_seconds=0.05,
+            thread_status_interval_seconds=0.02,
+            inbox_interval_seconds=0.02,
+            objectives_interval_seconds=0.02,
+            tasks_interval_seconds=0.02,
+            heartbeat_seconds=5.0,
+        )
+
+    broker_holder["broker"] = _new_broker()
+
+    def _append_msg(event_id: str, session_key: str, text: str) -> None:
+        transcript_svc.append_delivery_event(
+            GatewayDeliveryEvent(
+                text=text,
+                session_key=session_key,
+                channel_name="website",
+                user_id="user_alpha" if "alpha" in session_key else "user_beta",
+                chat_id="web-chat",
+                thread_id=None,
+                conversation_id="conversation_alpha",
+                scheduled_job_id=None,
+                correlation_id=event_id,
+                original_message_id=None,
+                event_id=event_id,
+                message_type="assistant_message",
+            )
+        )
+
+    async def _handle_stream(req: web.Request) -> web.StreamResponse:
+        return await stream_workspace_events(
+            req, auth=auth, broker=broker_holder["broker"]
+        )
+
+    app = web.Application()
+    app.router.add_get("/api/workspace/events/stream", _handle_stream)
+
+    headers_a = {"Authorization": f"Bearer {tok_alpha}"}
+    headers_b = {"Authorization": f"Bearer {tok_beta}"}
+    async with TestClient(TestServer(app)) as client:
+        # Unauthenticated & malformed cursor rejected before streaming headers.
+        assert (await client.get("/api/workspace/events/stream")).status == 401
+        assert (
+            await client.get(
+                "/api/workspace/events/stream",
+                headers=headers_a,
+                params={"after": "not-a-cursor"},
+            )
+        ).status == 400
+
+        # Open fresh stream -> receives ready with valid ws1 cursor.
+        stream1 = await client.get("/api/workspace/events/stream", headers=headers_a)
+        assert stream1.status == 200
+        assert stream1.headers["Content-Type"] == "text/event-stream"
+        ready_id, ready_type, ready_payload = await _read_sse_event(stream1)
+        assert ready_type == "ready"
+        assert ready_id == ready_payload["cursor"]
+        last_seq = int(ready_payload["seq"])  # type: ignore[arg-type]
+
+        # Trigger events across thread.message (alpha + private beta), inbox.request, objective, worker task.
+        _append_msg("ev_a1", "website:web-chat:alpha", "Hello Alpha 1")
+        _append_msg("ev_b1", "website:web-chat:beta", "Private Beta")
+        state["reviews"] = [{"request_id": "req_10", "title": "Need access"}]
+        state["counts"] = {"decidable_requests": 1, "unread_notices": 0}
+        state["objectives"] = [
+            {
+                "objective_id": "obj_1",
+                "record_digest": "d" * 64,
+                "status": "paused",
+                "updated_at": "2026-12-23T00:01:00Z",
+            }
+        ]
+        state["tasks_worker"] = {
+            "tasks": [{"root_task_id": "t_1", "state": "in_progress"}],
+            "total": 1,
+            "queued_count": 0,
+            "current_count": 1,
+            "inventory_digest": "e" * 64,
+        }
+        broker_holder["broker"].notify("user_alpha")
+
+        seen_types: list[str] = []
+        last_id = ready_id
+        for _ in range(4):
+            ev_id, ev_type, ev_payload = await _read_sse_event(stream1)
+            assert ev_id is not None
+            seq = int(ev_payload["seq"])  # type: ignore[arg-type]
+            assert seq > last_seq
+            last_seq = seq
+            last_id = ev_id
+            seen_types.append(ev_type)
+            if ev_type == "thread.message":
+                assert ev_payload["data"]["content"] == "Hello Alpha 1"  # type: ignore[index]
+        assert set(seen_types) == {
+            "thread.message",
+            "inbox.request",
+            "objective.updated",
+            "task.updated",
+        }
+        stream1.close()
+
+        # While disconnected, append a message AND decide the inbox request.
+        _append_msg("ev_a2", "website:web-chat:alpha", "Offline Alpha 2")
+        state["reviews"] = []
+        state["counts"] = {"decidable_requests": 0, "unread_notices": 1}
+        state["decided"] = {"req_10": {"request_id": "req_10", "status": "approved"}}
+
+        # Resume with Last-Event-ID taking precedence over an older ?after= query parameter!
+        assert last_id is not None and ready_id is not None
+        stream2 = await client.get(
+            "/api/workspace/events/stream",
+            headers={**headers_a, "Last-Event-ID": last_id},
+            params={"after": ready_id},
+        )
+        resumed_types: list[str] = []
+        resume_id = last_id
+        for _ in range(3):
+            ev_id, ev_type, ev_payload = await _read_sse_event(stream2)
+            assert ev_id is not None
+            seq = int(ev_payload["seq"])  # type: ignore[arg-type]
+            assert seq > last_seq
+            last_seq = seq
+            resume_id = ev_id
+            resumed_types.append(ev_type)
+            if ev_type == "thread.message":
+                assert ev_payload["data"]["content"] == "Offline Alpha 2"  # type: ignore[index]
+            if ev_type == "inbox.decision":
+                assert ev_payload["data"]["request_id"] == "req_10"  # type: ignore[index]
+        assert resumed_types == ["thread.message", "inbox.decision", "inbox.notices"]
+        stream2.close()
+
+        # Simulate a broker restart (new stream_id) with an offline durable message:
+        # ONE atomic resync frame arrives FIRST carrying requested transcript_cursor,
+        # followed by durable thread.message frames (C19).
+        _append_msg("ev_a3", "website:web-chat:alpha", "After Restart Alpha 3")
+        broker_holder["broker"] = _new_broker()
+        new_stream_id = broker_holder["broker"].stream_for("user_alpha").stream_id
+        stream3 = await client.get(
+            "/api/workspace/events/stream",
+            headers=headers_a,
+            params={"after": resume_id},
+        )
+        resync_id, resync_type, resync_payload = await _read_sse_event(stream3)
+        assert resync_type == "resync"
+        assert resync_id == resync_payload["cursor"]
+        assert resync_payload["stream_id"] == new_stream_id
+        assert resync_payload["data"]["stale_domains"] == []  # type: ignore[index]
+        assert len(resync_payload["data"]["objectives"]) == 1  # type: ignore[index]
+        assert "agent_worker" in resync_payload["data"]["tasks_by_agent"]  # type: ignore[index]
+        # Drop RIGHT AFTER the resync frame (before reading messages) and reconnect with resync_id:
+        # all missed durable messages MUST arrive once (C19)!
+        stream3.close()
+
+        stream3_after_resync = await client.get(
+            "/api/workspace/events/stream",
+            headers={**headers_a, "Last-Event-ID": str(resync_id)},
+        )
+        ev_id, ev_type, ev_payload = await _read_sse_event(stream3_after_resync)
+        assert ev_type == "thread.message"
+        assert ev_payload["data"]["content"] == "After Restart Alpha 3"  # type: ignore[index]
+        assert ev_payload["stream_id"] == new_stream_id
+
+        # Reconnecting from the last message ID repeats nothing.
+        stream3_resume = await client.get(
+            "/api/workspace/events/stream",
+            headers={**headers_a, "Last-Event-ID": str(ev_id)},
+        )
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(_read_sse_event(stream3_resume), timeout=0.15)
+        stream3_resume.close()
+
+        # User Beta cannot see ANY of Alpha's events even when passing Alpha's cursor (C17).
+        stream_b = await client.get(
+            "/api/workspace/events/stream",
+            headers=headers_b,
+            params={"after": ready_id},
+        )
+        beta_frames: list[tuple[str | None, str, dict[str, object]]] = []
+        while True:
+            try:
+                beta_frames.append(
+                    await asyncio.wait_for(_read_sse_event(stream_b), timeout=0.15)
+                )
+            except TimeoutError:
+                break
+        assert any(
+            ft == "thread.message" and fp["data"]["content"] == "Private Beta"  # type: ignore[index]
+            for _, ft, fp in beta_frames
+        )
+        for _, _, fp in beta_frames:
+            assert "Alpha" not in json.dumps(fp)
+            assert "req_10" not in json.dumps(fp)
+            assert "obj_1" not in json.dumps(fp)
+        stream_b.close()
+
+        # Revoking Alpha's bearer session closes stream3_after_resync with event: unauthorized.
+        session_store.revoke(tok_alpha)
+        broker_holder["broker"].notify("user_alpha")
+        while True:
+            _u_id, u_type, _u_payload = await _read_sse_event(stream3_after_resync)
+            if u_type == "unauthorized":
+                break
+        stream3_after_resync.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_notify_during_probe_blocked_thread_guard_and_coordination_refresh() -> None:
+    """Verify C14 (notify mid-probe preserved), C15 (blocked probe not duplicated), C16 (coordination refresh)."""
+
+    import asyncio
+    import threading
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        DOMAIN_OBJECTIVES,
+        WorkspaceEventBroker,
+    )
+
+    obj_started = asyncio.Event()
+    obj_release = asyncio.Event()
+    obj_calls = 0
+    thread_probe_calls = 0
+    thread_gate = threading.Event()
+    coordination_calls: list[dict[str, object]] = []
+
+    async def blocking_objectives(_ctx: object) -> object:
+        nonlocal obj_calls
+        obj_calls += 1
+        if obj_calls == 1:
+            obj_started.set()
+            await obj_release.wait()
+        return SimpleNamespace(model_dump=lambda **_kw: {"objectives": []})
+
+    def slow_threads(**_kw: object) -> list[object]:
+        nonlocal thread_probe_calls
+        thread_probe_calls += 1
+        if thread_probe_calls == 1:
+            thread_gate.wait(timeout=2.0)
+        return [
+            SimpleNamespace(
+                session_key="website:web-chat:alpha-1",
+                running_task_id="task_active_1",
+                has_open_request=True,
+            )
+        ]
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda _u: SimpleNamespace(roles=("owner",)),
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(
+                0, result={"decidable_requests": 0, "unread_notices": 0}
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=slow_threads,
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            schedule_thread_coordination_refresh=lambda **kw: coordination_calls.append(
+                kw
+            ),
+            build_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev_active",
+                    "busy_session_keys": ["website:web-chat:alpha-1"],
+                    "open_request_session_keys": ["website:web-chat:alpha-1"],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=blocking_objectives,
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_kw: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    # Keep default_session_key fast (non-blocking) for this test so only thread_status blocks.
+    auth.default_session_key = lambda _owner: "website:web-chat:alpha-1"  # type: ignore[method-assign]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        probe_timeout_seconds=0.05,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=60.0,
+        objectives_interval_seconds=60.0,
+        tasks_interval_seconds=60.0,
+    )
+
+    # C15: Run 3 refreshes while thread_status probe thread is blocked -> only ONE probe thread started.
+    obj_release.set()
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+    await broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    await broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    assert thread_probe_calls == 1
+
+    # Release the blocked thread, wait briefly for task completion, then run thread_status probe -> C16 coordination refresh fires!
+    thread_gate.set()
+    stream = broker.stream_for("user_alpha")
+    inflight = stream._domain_inflight.get("thread_status")
+    if inflight is not None:
+        await inflight
+    await broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    assert len(coordination_calls) >= 1
+    assert coordination_calls[0] == {
+        "owner_canonical_user_id": "user_alpha",
+        "has_active": True,
+    }
+
+    # C14/F9: notify(DOMAIN_OBJECTIVES) arriving while objectives probe is in flight is NOT lost,
+    # and refresh_owner automatically runs the follow-up refresh inside the same call.
+    obj_calls = 0
+    obj_started.clear()
+    obj_release.clear()
+    broker.probe_timeout_seconds = 2.0
+    broker.notify("user_alpha", domains=(DOMAIN_OBJECTIVES,))
+    refresh_task = asyncio.create_task(
+        broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    )
+    await asyncio.wait_for(obj_started.wait(), timeout=2.0)
+    # Notify while first probe is mid-flight!
+    broker.notify("user_alpha", domains=(DOMAIN_OBJECTIVES,))
+    obj_release.set()
+    await refresh_task
+    assert obj_calls == 2
+    # Dirty flag was drained by the follow-up refresh; another call without notify is a no-op.
+    await broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    assert obj_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_stream_worker_thread_notify_wakes_waiter() -> None:
+    """Verify C20: broker.notify called from a worker thread wakes wait_for_generation promptly."""
+
+    import time
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(),
+        sessions=SimpleNamespace(),
+        operations=SimpleNamespace(),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+    )
+    stream = broker.stream_for("user_alpha")
+    gen = stream.wakeup_generation
+
+    async def _worker_notify() -> None:
+        await asyncio.sleep(0.05)
+        await asyncio.to_thread(broker.notify, "user_alpha")
+
+    start = time.monotonic()
+    notifier = asyncio.create_task(_worker_notify())
+    new_gen, woke = await stream.wait_for_generation(gen, 2.0)
+    elapsed = time.monotonic() - start
+    await notifier
+    assert woke is True
+    assert new_gen > gen
+    assert elapsed < 0.8
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint 4: Real build_app() HTTP integration tests across A1-A4 (C22)
+# ---------------------------------------------------------------------------
+
+
+class _WorkspaceHttpFakeAccessInbox:
+    """Per-user stateful inbox and access-map double enforcing real ownership and refusal rules."""
+
+    def __init__(self, store: GatewayStateStore) -> None:
+        self._store = store
+        self.roles: dict[str, tuple[str, ...]] = {
+            "user_alpha": ("owner",),
+            "user_beta": ("member",),
+        }
+        self.requests: dict[str, dict[str, object]] = {
+            "req_alpha_1": {
+                "request_id": "req_alpha_1",
+                "owner_id": "user_alpha",
+                "status": "waiting",
+                "title": "Allow read access to team docs",
+                "can_decide": True,
+            },
+            "req_beta_1": {
+                "request_id": "req_beta_1",
+                "owner_id": "user_beta",
+                "status": "waiting",
+                "title": "Allow web search for Beta",
+                "can_decide": True,
+            },
+        }
+        self.notices: dict[str, list[dict[str, object]]] = {
+            "user_alpha": [
+                {"notice_id": "not_a1", "title": "Alpha notice 1", "read": False},
+                {"notice_id": "not_a2", "title": "Alpha notice 2", "read": True},
+            ],
+            "user_beta": [
+                {"notice_id": "not_b1", "title": "Beta notice 1", "read": False},
+            ],
+        }
+        self.access_map = SimpleNamespace(view=self._access_map_view)
+        self.raise_on_next_inbox: bool = False
+        self.decide_calls: list[dict[str, object]] = []
+
+    def person(self, person_id: str) -> object | None:
+        roles = self.roles.get(person_id)
+        if not roles:
+            return None
+        return SimpleNamespace(person_id=person_id, team_id="team_test", roles=roles)
+
+    async def inbox(self, person_id: str, notices: object) -> dict[str, object]:
+        if self.raise_on_next_inbox:
+            self.raise_on_next_inbox = False
+            raise RuntimeError("secret internal failure detail")
+        reviews = [
+            {k: v for k, v in req.items() if k != "owner_id"}
+            for req in self.requests.values()
+            if req["owner_id"] == person_id and req["status"] == "waiting"
+        ]
+        all_notices = list(self.notices.get(person_id, []))
+        unread_only = bool(getattr(notices, "unread_only", True))
+        filtered = [n for n in all_notices if not n["read"]] if unread_only else all_notices
+        offset = int(getattr(notices, "offset", 0))
+        limit = int(getattr(notices, "limit", 20))
+        unread_count = sum(1 for n in all_notices if not n["read"])
+        return {
+            "reviews": reviews,
+            "notices": filtered[offset : offset + limit],
+            "notices_offset": offset,
+            "notices_total": len(filtered),
+            "notices_all_total": len(all_notices),
+            "unread_notices": unread_count,
+        }
+
+    async def counts(self, person_id: str) -> dict[str, int]:
+        decidable = sum(
+            1
+            for req in self.requests.values()
+            if req["owner_id"] == person_id and req["status"] == "waiting"
+        )
+        unread = sum(1 for n in self.notices.get(person_id, []) if not n["read"])
+        return {"decidable_requests": decidable, "unread_notices": unread}
+
+    async def review(self, person_id: str, request_id: str) -> dict[str, object] | None:
+        req = self.requests.get(request_id)
+        if req is None or req["owner_id"] != person_id:
+            return None
+        return {k: v for k, v in req.items() if k != "owner_id"}
+
+    async def decide(
+        self,
+        person_id: str,
+        request_id: str,
+        choice: str,
+        note: str = "",
+        **kwargs: object,
+    ) -> dict[str, object]:
+        from access_control.decisions import HandDownRefused
+        from assistant_gateway.application.access_reviews import CHANGE_REVIEW_CHOICES
+        from custom_messages.contracts.access_v2 import AccessReviewChoice
+
+        valid_choices = {item.value for item in AccessReviewChoice} | set(
+            CHANGE_REVIEW_CHOICES
+        )
+        self.decide_calls.append(
+            {
+                "person_id": person_id,
+                "request_id": request_id,
+                "choice": choice,
+                "note": note,
+                **kwargs,
+            }
+        )
+        req = self.requests.get(request_id)
+        if req is None or req["owner_id"] != person_id:
+            raise HandDownRefused("You cannot decide this access request.")
+        if req["status"] != "waiting":
+            raise HandDownRefused("This request has already been decided.")
+        if choice not in valid_choices:
+            raise HandDownRefused("Choose a valid Access Inbox decision.")
+        req["status"] = "denied" if choice in {"deny", "stop_request"} else "approved"
+        req["decision"] = choice
+        req["note"] = note
+        return {k: v for k, v in req.items() if k != "owner_id"}
+
+    async def mark_notices_read(
+        self, person_id: str, notice_ids: tuple[str, ...] | None
+    ) -> dict[str, int]:
+        marked = 0
+        for item in self.notices.get(person_id, []):
+            if item["read"]:
+                continue
+            if notice_ids is None or item["notice_id"] in notice_ids:
+                item["read"] = True
+                marked += 1
+        unread = sum(1 for item in self.notices.get(person_id, []) if not item["read"])
+        return {"marked": marked, "unread_notices": unread}
+
+    async def _access_map_view(
+        self,
+        person_id: str,
+        *,
+        view: str,
+        offset: int = 0,
+        agent: str = "",
+    ) -> dict[str, object]:
+        return {
+            "view": view,
+            "offset": offset,
+            "agent": agent,
+            "viewer": person_id,
+            "entries": [{"owner": person_id, "rule": f"{view}:default"}],
+        }
+
+
+def _build_workspace_http_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    workspace_api_enabled: bool = True,
+) -> dict[str, object]:
+    """Compose a real InternalWebsiteInteractiveApp backed by real SQLite identity & transcripts."""
+
+    from tests.test_gateway_website_app import (
+        InternalWebsiteInteractiveApp,
+        _StatefulFakeGateway,
+        _config,
+    )
+
+    config = _config(tmp_path)
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    config.interactive_apps.internal_website.workspace_api.enabled = workspace_api_enabled
+    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "bootstrap_host_secret_value")
+
+    store, identity_svc, _website_identity, clock = _identity_stack(tmp_path)
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+    _register_user(store, canonical_user_id="user_beta", display_name="User Beta", role="member")
+    tok_alpha = identity_svc.issue_web_token(canonical_user_id="user_alpha", label="Alpha WS")
+    tok_beta = identity_svc.issue_web_token(canonical_user_id="user_beta", label="Beta WS")
+    assert tok_alpha is not None and tok_beta is not None
+
+    invite_raw = "uainvite_http_preserved"
+    store.identity_repository.create_web_user_invite(
+        invite_hash=identity_svc.hash_secret(invite_raw),
+        canonical_user_id="user_alpha",
+        label="Browser invite",
+        expires_at_utc=(clock.now_utc() + timedelta(hours=2)).isoformat(),
+        created_by_canonical_user_id="user_alpha",
+    )
+
+    class _WorkspaceHttpFakeGateway(_StatefulFakeGateway):
+        def __init__(self) -> None:
+            super().__init__(store)
+            self.identity_service = identity_svc
+            self.access_inbox = _WorkspaceHttpFakeAccessInbox(store)
+            self.objectives_by_user: dict[str, list[dict[str, object]]] = {
+                "user_alpha": [
+                    {
+                        "objective_id": "obj_alpha_1",
+                        "record_digest": "a" * 64,
+                        "title": "Alpha objective",
+                        "desired_outcome": "Deliver alpha milestone.",
+                        "status": "active",
+                        "horizon": "finite",
+                        "priority": "normal",
+                        "updated_at": "2026-12-23T00:00:00Z",
+                        "available_actions": ["pause", "resume", "stop"],
+                    }
+                ],
+                "user_beta": [
+                    {
+                        "objective_id": "obj_beta_1",
+                        "record_digest": "b" * 64,
+                        "title": "Beta objective",
+                        "desired_outcome": "Deliver beta milestone.",
+                        "status": "active",
+                        "horizon": "finite",
+                        "priority": "normal",
+                        "updated_at": "2026-12-23T00:00:00Z",
+                        "available_actions": ["pause", "stop"],
+                    }
+                ],
+            }
+            self.tasks_by_user: dict[str, list[dict[str, object]]] = {
+                "user_alpha": [
+                    {
+                        "root_task_id": "task_alpha_1",
+                        "state": "in_progress",
+                        "problem_statement": "Run alpha checks",
+                        "is_current": True,
+                    }
+                ],
+                "user_beta": [],
+            }
+            self.task_digest_by_user: dict[str, str] = {
+                "user_alpha": "c" * 64,
+                "user_beta": "d" * 64,
+            }
+            self.task_control_calls: list[dict[str, object]] = []
+            self.timeout_next_objectives: bool = False
+
+        async def list_web_chat_objectives(self, **context: object) -> list[dict[str, object]]:
+            if self.timeout_next_objectives:
+                self.timeout_next_objectives = False
+                raise TimeoutError("Team services timed out")
+            owner = str(context.get("canonical_user_id") or "")
+            return list(self.objectives_by_user.get(owner, []))
+
+        async def control_web_chat_objective(self, **request: object) -> dict[str, object]:
+            self.objective_control_calls.append(dict(request))
+            owner = str(request.get("canonical_user_id") or "")
+            obj_id = str(request.get("objective_id") or "")
+            action = str(request.get("action") or "")
+            for item in self.objectives_by_user.get(owner, []):
+                if item["objective_id"] == obj_id:
+                    item["status"] = (
+                        "paused"
+                        if action == "pause"
+                        else "active"
+                        if action == "resume"
+                        else "stopped"
+                    )
+                    item["record_digest"] = ("e" if action == "pause" else "f") * 64
+                    return {
+                        "objective_id": obj_id,
+                        "action": action,
+                        "status": item["status"],
+                        "success": True,
+                        "message": f"Objective {action} applied.",
+                        "cancellation_receipts": [],
+                    }
+            raise LookupError("Objective not found.")
+
+        async def list_web_chat_tasks(self, **request: object) -> dict[str, object]:
+            owner = str(request.get("canonical_user_id") or "")
+            tasks = list(self.tasks_by_user.get(owner, []))
+            return {
+                "tasks": tasks,
+                "total": len(tasks),
+                "queued_count": 0,
+                "current_count": len(tasks),
+                "inventory_digest": self.task_digest_by_user.get(owner, "0" * 64),
+            }
+
+        async def control_web_chat_tasks(self, **request: object) -> dict[str, object]:
+            self.task_control_calls.append(dict(request))
+            owner = str(request.get("canonical_user_id") or "")
+            task_id = request.get("task_id")
+            if request.get("action") == "remove":
+                self.tasks_by_user[owner] = [
+                    t
+                    for t in self.tasks_by_user.get(owner, [])
+                    if t["root_task_id"] != task_id
+                ]
+                self.task_digest_by_user[owner] = "9" * 64
+            return {
+                "success": True,
+                "message": "Removed 1 task.",
+                "cancellation_receipts": [
+                    {
+                        "root_task_id": str(task_id or "task_alpha_1"),
+                        "confirmed": True,
+                        "cancelled_task_count": 1,
+                        "stop_signals_sent": 1,
+                        "unconfirmed_worker_count": 0,
+                        "message": "",
+                    }
+                ],
+            }
+
+    gateway = _WorkspaceHttpFakeGateway()
+    website = InternalWebsiteInteractiveApp(
+        config,
+        gateway=gateway,
+        bridge=SimpleNamespace(),
+    )
+    # Keep SSE polling snappy in tests.
+    website.workspace_api.broker.poll_interval_seconds = 0.05
+    website.workspace_api.broker._domain_intervals = {
+        k: 0.02 for k in website.workspace_api.broker._domain_intervals
+    }
+    return {
+        "config": config,
+        "store": store,
+        "identity": identity_svc,
+        "clock": clock,
+        "gateway": gateway,
+        "website": website,
+        "tok_alpha": tok_alpha,
+        "tok_beta": tok_beta,
+        "invite_raw": invite_raw,
+    }
+
+
+@pytest.mark.asyncio
+async def test_auth_http_disabled_gate_refuses_without_touching_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When workspace_api.enabled is False (default), /api/workspace/* returns 404 workspace_api_disabled."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    caplog.set_level("INFO")
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=False)
+    website = h["website"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    invite_raw: str = h["invite_raw"]  # type: ignore[assignment]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        assert any(
+            "event=workspace_api_config_loaded enabled=False" in rec.getMessage()
+            for rec in caplog.records
+        )
+        r_auth = await client.post("/api/workspace/auth", json={"token": invite_raw})
+        assert r_auth.status == 404
+        assert r_auth.content_type == "application/json"
+        assert (await r_auth.json())["code"] == "workspace_api_disabled"
+
+        r_decide = await client.post(
+            "/api/workspace/inbox/requests/req_alpha_1/decision",
+            json={"choice": "approve"},
+        )
+        assert r_decide.status == 404
+        assert (await r_decide.json())["code"] == "workspace_api_disabled"
+
+        # Invite was NOT consumed while disabled, so browser auth still consumes it cleanly.
+        browser_auth = await client.post("/api/web-chat/auth", json={"token": invite_raw})
+        assert browser_auth.status == 200
+        assert store.session_repository.list_sessions() == []
+
+
+@pytest.mark.asyncio
+async def test_auth_http_sign_in_session_logout_bootstrap_invite_and_channel_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Full A1 HTTP lifecycle: auth, fresh roles, logout, 401/403, token isolation, no secret logs."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    caplog.set_level("DEBUG")
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    tok_alpha = h["tok_alpha"]
+    invite_raw: str = h["invite_raw"]  # type: ignore[assignment]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        assert any(
+            "event=workspace_api_config_loaded enabled=True" in rec.getMessage()
+            for rec in caplog.records
+        )
+        # Invalid & empty tokens -> 401 JSON; wrong method preserves Allow header (C24).
+        bad_method = await client.get("/api/workspace/auth")
+        assert bad_method.status == 405
+        assert "POST" in bad_method.headers.get("Allow", "")
+        assert (await bad_method.json())["code"] == "method_not_allowed"
+
+        bad = await client.post("/api/workspace/auth", json={"token": "bad_token"})
+        assert bad.status == 401
+        assert (await bad.json())["code"] == "unauthorized"
+
+        # Bootstrap token -> 403 bootstrap_token_refused.
+        boot = await client.post(
+            "/api/workspace/auth", json={"token": "bootstrap_host_secret_value"}
+        )
+        assert boot.status == 403
+        assert (await boot.json())["code"] == "bootstrap_token_refused"
+
+        # Invite code -> 401 AND NOT consumed.
+        inv = await client.post("/api/workspace/auth", json={"token": invite_raw})
+        assert inv.status == 401
+
+        # Registered user token -> 200 Bearer session with no browser cookie set.
+        ok = await client.post("/api/workspace/auth", json={"token": tok_alpha.raw_token})  # type: ignore[attr-defined]
+        assert ok.status == 200
+        assert ok.headers["Cache-Control"] == "no-store"
+        assert "ua_web_chat_session" not in ok.cookies
+        auth_body = await ok.json()
+        bearer = auth_body["access_token"]
+        assert auth_body["token_type"] == "Bearer"
+        assert auth_body["canonical_user_id"] == "user_alpha"
+        assert auth_body["roles"] == ["owner"]
+        headers = {"Authorization": f"Bearer {bearer}"}
+
+        # GET /api/workspace/session reflects live role updates immediately.
+        gateway.access_inbox.roles["user_alpha"] = ("owner", "admin")  # type: ignore[attr-defined]
+        sess_res = await client.get("/api/workspace/session", headers=headers)
+        assert sess_res.status == 200
+        sess_body = await sess_res.json()
+        assert sess_body["canonical_user_id"] == "user_alpha"
+        assert sess_body["roles"] == ["owner", "admin"]
+
+        # Workspace bearer token is refused on browser /api/web-chat/* routes (C02/C08).
+        for method, path in (
+            ("GET", "/api/web-chat/sessions"),
+            ("GET", "/api/web-chat/access-inbox"),
+            ("GET", "/api/web-chat/host-joins"),
+            ("GET", "/api/web-chat/federation/pairings"),
+            ("GET", "/api/web-chat/team-links"),
+            ("POST", "/api/web-chat/access-map/blocks"),
+            ("POST", "/api/web-chat/access-inbox/grants/grant_1/revoke"),
+        ):
+            res = await client.request(method, path, headers=headers)
+            assert res.status in {401, 403}, f"{method} {path} returned {res.status}"
+
+        # Browser sign-in cookie & browser session token as Bearer are refused on /api/workspace/session (C08).
+        browser_login = await client.post(
+            "/api/web-chat/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+        )
+        assert browser_login.status == 200
+        browser_cookie = browser_login.cookies["ua_web_chat_session"].value
+        cookie_only = await client.get("/api/workspace/session")
+        assert cookie_only.status == 401
+        browser_as_bearer = await client.get(
+            "/api/workspace/session",
+            headers={"Authorization": f"Bearer {browser_cookie}"},
+        )
+        assert browser_as_bearer.status == 401
+
+        # Invite code was still untouched and works on browser /api/web-chat/auth.
+        invite_browser = await client.post("/api/web-chat/auth", json={"token": invite_raw})
+        assert invite_browser.status == 200
+
+        # Logout revokes bearer session; subsequent /session and /logout return 401.
+        out = await client.post("/api/workspace/logout", headers=headers)
+        assert out.status == 200
+        assert (await client.get("/api/workspace/session", headers=headers)).status == 401
+        assert (await client.post("/api/workspace/logout", headers=headers)).status == 401
+
+        # Neither raw user token nor issued bearer token appears in logs (A6).
+        all_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert tok_alpha.raw_token not in all_logs  # type: ignore[attr-defined]
+        assert bearer not in all_logs
+        assert "bootstrap_host_secret_value" not in all_logs
+
+
+@pytest.mark.asyncio
+async def test_auth_http_token_revocation_via_real_middleware_and_global_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Revoking the underlying UA token fails the next /api/workspace/inbox through workspace_standing_middleware (C12)."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    now = [1_700_000_000.0]
+    website.workspace_api.auth._clock = lambda: now[0]  # type: ignore[attr-defined]
+    website.workspace_api.auth.sessions._clock = lambda: now[0]  # type: ignore[attr-defined]
+    website.workspace_api.auth.sessions._max_sessions = 2  # type: ignore[attr-defined]
+    website.workspace_api.auth.sessions._max_sessions_per_user = 1  # type: ignore[attr-defined]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        r_a = await client.post("/api/workspace/auth", json={"token": tok_alpha.raw_token})  # type: ignore[attr-defined]
+        bearer_a = (await r_a.json())["access_token"]
+        r_b = await client.post("/api/workspace/auth", json={"token": tok_beta.raw_token})  # type: ignore[attr-defined]
+        bearer_b = (await r_b.json())["access_token"]
+
+        # Both users hold 1 session (global cap = 2). Third user would get 503 if added;
+        # Alpha re-authing evicts ONLY Alpha's own session, never Beta's!
+        now[0] += 1.0
+        r_a2 = await client.post("/api/workspace/auth", json={"token": tok_alpha.raw_token})  # type: ignore[attr-defined]
+        assert r_a2.status == 200
+        bearer_a2 = (await r_a2.json())["access_token"]
+        assert (
+            await client.get(
+                "/api/workspace/session",
+                headers={"Authorization": f"Bearer {bearer_a}"},
+            )
+        ).status == 401
+        assert (
+            await client.get(
+                "/api/workspace/session",
+                headers={"Authorization": f"Bearer {bearer_b}"},
+            )
+        ).status == 200
+
+        # Revoke Alpha's underlying UA token in SQLite and advance clock past 60s recheck interval.
+        assert (
+            store.revoke_web_user_token(
+                tok_alpha.record.token_id, canonical_user_id="user_alpha"  # type: ignore[attr-defined]
+            )
+            is True
+        )
+        now[0] += 65.0
+        revoked_inbox = await client.get(
+            "/api/workspace/inbox",
+            headers={"Authorization": f"Bearer {bearer_a2}"},
+        )
+        assert revoked_inbox.status == 401
+        assert (await revoked_inbox.json())["code"] == "unauthorized"
+
+
+@pytest.mark.asyncio
+async def test_inbox_and_access_map_http_per_user_auth_decisions_and_error_envelopes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify A2 + C02 audit tags + C18 JSON error envelopes across inbox and access-map routes."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    caplog.set_level("INFO")
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        bearer_b = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_beta.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        headers_b = {"Authorization": f"Bearer {bearer_b}"}
+
+        # Per-user inbox and counts.
+        inbox_a = await client.get("/api/workspace/inbox", headers=headers_a)
+        assert inbox_a.status == 200
+        inbox_a_body = await inbox_a.json()
+        assert [r["request_id"] for r in inbox_a_body["reviews"]] == ["req_alpha_1"]
+        assert len(inbox_a_body["notices"]) == 1
+
+        counts_a = await (
+            await client.get("/api/workspace/inbox/counts", headers=headers_a)
+        ).json()
+        assert counts_a["decidable_requests"] == 1
+        assert counts_a["unread_notices"] == 1
+
+        # Bad notices filter -> 400 JSON error envelope.
+        bad_notices = await client.get(
+            "/api/workspace/inbox?notices=bogus", headers=headers_a
+        )
+        assert bad_notices.status == 400
+        assert (await bad_notices.json())["code"] == "bad_request"
+
+        # Cross-user review -> 404 normalized JSON envelope (C18).
+        foreign_review = await client.get(
+            "/api/workspace/inbox/requests/req_alpha_1", headers=headers_b
+        )
+        assert foreign_review.status == 404
+        foreign_review_body = await foreign_review.json()
+        assert foreign_review_body["status"] == "error"
+        assert foreign_review_body["code"] == "not_found"
+
+        # Cross-user decision -> 409 normalized JSON envelope (C18).
+        foreign_decide = await client.post(
+            "/api/workspace/inbox/requests/req_alpha_1/decision",
+            headers=headers_b,
+            json={"choice": "approve"},
+        )
+        assert foreign_decide.status == 409
+        foreign_decide_body = await foreign_decide.json()
+        assert foreign_decide_body["status"] == "error"
+        assert foreign_decide_body["code"] == "refused"
+
+        # Authorized decision succeeds and logs source=workspace_api audit tag (C02).
+        ok_decide = await client.post(
+            "/api/workspace/inbox/requests/req_alpha_1/decision",
+            headers=headers_a,
+            json={"choice": "approve", "note": "Looks good"},
+        )
+        assert ok_decide.status == 200
+        assert (await ok_decide.json())["review"]["status"] == "approved"
+        assert any(
+            "event=workspace_api_inbox_decision_applied" in rec.getMessage()
+            and "source=workspace_api" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # Mark notices read scoped to Alpha; Beta's unread notice stays unread.
+        marked = await client.post(
+            "/api/workspace/inbox/notices/read",
+            headers=headers_a,
+            json={"notice_ids": ["not_a1"]},
+        )
+        assert marked.status == 200
+        assert (await marked.json())["unread_notices"] == 0
+        counts_b = await (
+            await client.get("/api/workspace/inbox/counts", headers=headers_b)
+        ).json()
+        assert counts_b["unread_notices"] == 1
+
+        # Access map is user-scoped and validates view parameter.
+        am_a = await client.get("/api/workspace/access-map?view=tools", headers=headers_a)
+        assert am_a.status == 200
+        assert (await am_a.json())["viewer"] == "user_alpha"
+        bad_view = await client.get(
+            "/api/workspace/access-map?view=invalid", headers=headers_a
+        )
+        assert bad_view.status == 400
+        assert (await bad_view.json())["code"] == "bad_request"
+
+        # Unhandled 500 exception produces safe JSON envelope without leaking exception text (C18).
+        gateway.access_inbox.raise_on_next_inbox = True  # type: ignore[attr-defined]
+        err_500 = await client.get("/api/workspace/inbox", headers=headers_a)
+        assert err_500.status == 500
+        assert err_500.headers["Cache-Control"] == "no-store"
+        err_500_body = await err_500.json()
+        assert err_500_body == {
+            "status": "error",
+            "code": "internal_error",
+            "message": "Internal server error.",
+        }
+        assert "secret internal failure detail" not in json.dumps(err_500_body)
+
+
+@pytest.mark.asyncio
+async def test_sessions_and_chat_http_idempotency_steering_multipart_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify A3 sessions/messages/chat: idempotent client_request_id, steering, multipart session_id, isolation."""
+
+    from aiohttp import FormData
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        bearer_b = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_beta.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        headers_b = {"Authorization": f"Bearer {bearer_b}"}
+
+        # Create a new thread for Alpha and list user-scoped sessions.
+        created = await client.post("/api/workspace/sessions", headers=headers_a)
+        assert created.status == 201
+        session_key = (await created.json())["session"]["session_key"]
+
+        sessions_a = await (
+            await client.get("/api/workspace/sessions", headers=headers_a)
+        ).json()
+        assert [s["session_key"] for s in sessions_a["sessions"]] == [session_key]
+        sessions_b = await (
+            await client.get("/api/workspace/sessions", headers=headers_b)
+        ).json()
+        assert sessions_b["sessions"] == []
+
+        # Send message via session_id alias + client_request_id; replay returns same exchange without 2nd dispatch!
+        chat1 = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_id": session_key,
+                "client_request_id": "req-idem-1",
+                "message": "Hello lead",
+            },
+        )
+        assert chat1.status == 200
+        chat1_body = await chat1.json()
+        assert len(gateway.sent_user_messages) == 1  # type: ignore[attr-defined]
+
+        chat1_retry = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_id": session_key,
+                "client_request_id": "req-idem-1",
+                "message": "Hello lead",
+            },
+        )
+        assert chat1_retry.status == 200
+        assert len(gateway.sent_user_messages) == 1  # type: ignore[attr-defined]
+        assert [m["message_id"] for m in (await chat1_retry.json())["messages"]] == [
+            m["message_id"] for m in chat1_body["messages"]
+        ]
+
+        # Multipart send with session_id alias works (C07), and cross-user multipart returns 404.
+        form = FormData()
+        form.add_field("session_id", session_key)
+        form.add_field("client_request_id", "req-multipart-1")
+        form.add_field("message", "Multipart hello")
+        form.add_field(
+            "file",
+            b"hello workspace attachment",
+            filename="note.txt",
+            content_type="text/plain",
+        )
+        mp_ok = await client.post("/api/workspace/chat", headers=headers_a, data=form)
+        assert mp_ok.status == 200
+        assert len(gateway.sent_user_messages) == 2  # type: ignore[attr-defined]
+
+        form_foreign = FormData()
+        form_foreign.add_field("session_id", session_key)
+        form_foreign.add_field("client_request_id", "req-multipart-foreign")
+        form_foreign.add_field("message", "Sneaky")
+        form_foreign.add_field(
+            "file",
+            b"sneaky bytes",
+            filename="note.txt",
+            content_type="text/plain",
+        )
+        mp_foreign = await client.post(
+            "/api/workspace/chat", headers=headers_b, data=form_foreign
+        )
+        assert mp_foreign.status == 404
+        assert (await mp_foreign.json())["code"] == "not_found"
+
+        # Mismatched session_key and session_id -> 400 bad_request.
+        mismatch = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_key": session_key,
+                "session_id": "other-id",
+                "client_request_id": "req-mismatch-1",
+                "message": "Mismatch",
+            },
+        )
+        assert mismatch.status == 400
+        assert (await mismatch.json())["code"] == "bad_request"
+
+        # GET /api/workspace/sessions/{session_id}/messages returns Alpha's history, 404 to Beta.
+        msgs_a = await client.get(
+            f"/api/workspace/sessions/{session_key}/messages", headers=headers_a
+        )
+        assert msgs_a.status == 200
+        assert len((await msgs_a.json())["messages"]) >= 2
+        msgs_b = await client.get(
+            f"/api/workspace/sessions/{session_key}/messages", headers=headers_b
+        )
+        assert msgs_b.status == 404
+        assert (await msgs_b.json())["code"] == "not_found"
+
+        # Steering / answering a waiting question routes through reply_to_pending_query.
+        store.create_session(
+            session_key="pending_session",
+            conversation_id="conv_pending",
+            manager_agent_id="manager_1",
+            channel_name="website",
+            user_id="user_alpha",
+            chat_id=WEB_CHAT_CHAT_ID,
+            owner_canonical_user_id="user_alpha",
+        )
+        gateway.waiting_question = "q_123"  # type: ignore[attr-defined]
+        steer = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_key": "pending_session",
+                "client_request_id": "req-steer-1",
+                "message": "Proceed with plan B",
+            },
+        )
+        assert steer.status == 200
+        assert len(gateway.replies_to_pending) == 1  # type: ignore[attr-defined]
+        assert gateway.replies_to_pending[0]["task_query_id"] == "q_123"  # type: ignore[attr-defined]
+
+        # Archived thread chat returns normalized 409 JSON envelope with code='thread_archived' (C18).
+        assert (
+            website.application.sessions.archive_web_chat_session(  # type: ignore[attr-defined]
+                session_key=session_key,
+                owner_canonical_user_id="user_alpha",
+            )
+            is True
+        )
+        archived_chat = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_key": session_key,
+                "client_request_id": "req-arch-1",
+                "message": "After archive",
+            },
+        )
+        assert archived_chat.status == 409
+        archived_body = await archived_chat.json()
+        assert archived_body["status"] == "error"
+        assert archived_body["code"] == "thread_archived"
+
+
+@pytest.mark.asyncio
+async def test_objectives_and_tasks_http_controls_no_side_effect_sessions_and_single_standing_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify A3 objectives/tasks: no session fabrication (C01), cancel->remove, single standing check (C21/C22)."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    standing_calls = 0
+    orig_verify = website.workspace_api.auth._verify_standing_sync  # type: ignore[attr-defined]
+
+    def _spy_verify(**kwargs: object) -> bool:
+        nonlocal standing_calls
+        standing_calls += 1
+        return bool(orig_verify(**kwargs))
+
+    monkeypatch.setattr(
+        website.workspace_api.auth, "_verify_standing_sync", _spy_verify  # type: ignore[attr-defined]
+    )
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        bearer_b = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_beta.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        headers_b = {"Authorization": f"Bearer {bearer_b}"}
+
+        # Before any thread exists: reads return empty lists, controls return 409 no_thread,
+        # and ZERO sessions are created in SQLite (C01).
+        assert store.session_repository.list_sessions() == []
+        obj_empty = await client.get("/api/workspace/objectives", headers=headers_a)
+        assert obj_empty.status == 200
+        assert (await obj_empty.json())["objectives"] == []
+
+        tasks_empty = await client.get("/api/workspace/tasks", headers=headers_a)
+        assert tasks_empty.status == 200
+        assert (await tasks_empty.json())["tasks"] == []
+
+        no_thread_obj = await client.post(
+            "/api/workspace/objectives/obj_alpha_1/control",
+            headers=headers_a,
+            json={"action": "pause", "expected_record_digest": "a" * 64},
+        )
+        assert no_thread_obj.status == 409
+        assert (await no_thread_obj.json())["code"] == "no_thread"
+
+        no_thread_task = await client.post(
+            "/api/workspace/tasks/control",
+            headers=headers_a,
+            json={
+                "action": "cancel",
+                "task_id": "task_alpha_1",
+                "inventory_digest": "c" * 64,
+            },
+        )
+        assert no_thread_task.status == 409
+        assert (await no_thread_task.json())["code"] == "no_thread"
+        assert store.session_repository.list_sessions() == []
+
+        # Create one real Web Chat thread for Alpha.
+        session_key = (
+            await (
+                await client.post("/api/workspace/sessions", headers=headers_a)
+            ).json()
+        )["session"]["session_key"]
+        assert len(store.session_repository.list_sessions()) == 1
+
+        # List objectives & run pause -> resume -> stop; verify standing check runs ONCE per request.
+        standing_calls = 0
+        objs = await client.get("/api/workspace/objectives", headers=headers_a)
+        assert objs.status == 200
+        assert [o["objective_id"] for o in (await objs.json())["objectives"]] == [
+            "obj_alpha_1"
+        ]
+        assert standing_calls == 1
+
+        for action, digest in (
+            ("pause", "a" * 64),
+            ("resume", "e" * 64),
+            ("stop", "f" * 64),
+        ):
+            standing_calls = 0
+            ctrl = await client.post(
+                "/api/workspace/objectives/obj_alpha_1/control",
+                headers=headers_a,
+                json={"action": action, "expected_record_digest": digest},
+            )
+            assert ctrl.status == 200
+            assert (await ctrl.json())["action"] == action
+            assert standing_calls == 1
+
+        # Timeout maps to 504 JSON code='timeout' (C05).
+        gateway.timeout_next_objectives = True  # type: ignore[attr-defined]
+        to_res = await client.get("/api/workspace/objectives", headers=headers_a)
+        assert to_res.status == 504
+        assert (await to_res.json())["code"] == "timeout"
+
+        # Tasks list (defaulting to lead agent) + cancel (normalized to remove) + bad payload -> 400.
+        standing_calls = 0
+        t_list = await client.get("/api/workspace/tasks", headers=headers_a)
+        assert t_list.status == 200
+        t_body = await t_list.json()
+        assert [t["root_task_id"] for t in t_body["tasks"]] == ["task_alpha_1"]
+        assert standing_calls == 1
+
+        bad_task = await client.post(
+            "/api/workspace/tasks/control",
+            headers=headers_a,
+            json={"action": "cancel", "task_id": "task_alpha_1"},
+        )
+        assert bad_task.status == 400
+        assert (await bad_task.json())["code"] == "bad_request"
+
+        standing_calls = 0
+        t_cancel = await client.post(
+            "/api/workspace/tasks/control",
+            headers=headers_a,
+            json={
+                "action": "cancel",
+                "task_id": "task_alpha_1",
+                "inventory_digest": "c" * 64,
+            },
+        )
+        assert t_cancel.status == 200
+        assert gateway.task_control_calls[-1]["action"] == "remove"  # type: ignore[attr-defined]
+        assert gateway.task_control_calls[-1]["canonical_user_id"] == "user_alpha"  # type: ignore[attr-defined]
+        assert standing_calls == 1
+
+        # Cross-user objective & task control naming Alpha's session_key returns 404 JSON.
+        foreign_obj = await client.post(
+            "/api/workspace/objectives/obj_alpha_1/control",
+            headers=headers_b,
+            json={
+                "session_key": session_key,
+                "action": "stop",
+                "expected_record_digest": "f" * 64,
+            },
+        )
+        assert foreign_obj.status == 404
+        assert (await foreign_obj.json())["code"] == "not_found"
+
+        foreign_task = await client.post(
+            "/api/workspace/tasks/control",
+            headers=headers_b,
+            json={
+                "session_key": session_key,
+                "action": "remove",
+                "task_id": "task_alpha_1",
+                "inventory_digest": "c" * 64,
+            },
+        )
+        assert foreign_task.status == 404
+        assert (await foreign_task.json())["code"] == "not_found"
+
+        # Session count stayed exactly 1 and chat_id stayed 'web-chat' (C01).
+        all_sessions = store.session_repository.list_sessions()
+        assert len(all_sessions) == 1
+        assert all_sessions[0].chat_id == WEB_CHAT_CHAT_ID
+
+
+@pytest.mark.asyncio
+async def test_stream_http_build_app_end_to_end_and_scheduled_token_revocation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify A4 & C17 through real build_app(): live events, offline resume, and scheduled UA token revocation."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+
+    now = [1_700_000_000.0]
+    website.workspace_api.auth._clock = lambda: now[0]  # type: ignore[attr-defined]
+    website.workspace_api.auth.sessions._clock = lambda: now[0]  # type: ignore[attr-defined]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        assert (await client.get("/api/workspace/events/stream")).status == 401
+        bearer = (
+            await (
+                await client.post(
+                    "/api/workspace/auth", json={"token": tok_alpha.raw_token}  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers = {"Authorization": f"Bearer {bearer}"}
+
+        # Create one thread before opening stream.
+        session_key = (
+            await (
+                await client.post("/api/workspace/sessions", headers=headers)
+            ).json()
+        )["session"]["session_key"]
+
+        stream = await client.get("/api/workspace/events/stream", headers=headers)
+        assert stream.status == 200
+        ready_id, ready_type, ready_payload = await _read_sse_event(stream)
+        assert ready_type == "ready"
+        last_seq = int(ready_payload["seq"])  # type: ignore[arg-type]
+
+        # Trigger live events through real /api/workspace/* HTTP endpoints: chat + inbox decide + objective pause + task cancel!
+        assert (
+            await client.post(
+                "/api/workspace/chat",
+                headers=headers,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": "stream-chat-1",
+                    "message": "Trigger stream",
+                },
+            )
+        ).status == 200
+        assert (
+            await client.post(
+                "/api/workspace/inbox/requests/req_alpha_1/decision",
+                headers=headers,
+                json={"choice": "approve"},
+            )
+        ).status == 200
+        assert (
+            await client.post(
+                "/api/workspace/objectives/obj_alpha_1/control",
+                headers=headers,
+                json={"action": "pause", "expected_record_digest": "a" * 64},
+            )
+        ).status == 200
+        assert (
+            await client.post(
+                "/api/workspace/tasks/control",
+                headers=headers,
+                json={
+                    "action": "cancel",
+                    "task_id": "task_alpha_1",
+                    "inventory_digest": "c" * 64,
+                },
+            )
+        ).status == 200
+
+        seen: set[str] = set()
+        expected = {"thread.message", "inbox.decision", "objective.updated", "task.updated"}
+        last_id = ready_id
+        for _ in range(12):
+            ev_id, ev_type, ev_payload = await _read_sse_event(stream)
+            assert ev_id is not None
+            seq = int(ev_payload["seq"])  # type: ignore[arg-type]
+            assert seq > last_seq
+            last_seq = seq
+            last_id = ev_id
+            seen.add(ev_type)
+            if expected.issubset(seen):
+                break
+        assert expected.issubset(seen)
+
+        # Revoke Alpha's underlying UA Web Chat token in SQLite and advance clock past 60s recheck interval:
+        # scheduled recheck inside stream loop MUST emit event: unauthorized and close (C17)!
+        assert (
+            store.revoke_web_user_token(
+                tok_alpha.record.token_id, canonical_user_id="user_alpha"  # type: ignore[attr-defined]
+            )
+            is True
+        )
+        now[0] += 65.0
+        website.workspace_api.broker.notify("user_alpha")  # type: ignore[attr-defined]
+        got_unauth = False
+        for _ in range(10):
+            _u_id, u_type, _u_payload = await _read_sse_event(stream)
+            if u_type == "unauthorized":
+                got_unauth = True
+                break
+        assert got_unauth is True
+        stream.close()
+        assert last_id is not None
+        # Still exactly 1 session row with chat_id == 'web-chat' after all stream ticks (C01).
+        rows = store.session_repository.list_sessions()
+        assert len(rows) == 1
+        assert rows[0].chat_id == WEB_CHAT_CHAT_ID
+
+
+
+# ---------------------------------------------------------------------------
+# Fix-round regression tests for findings F1-F13
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chat_workspace_refuses_privileged_slash_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: /api/workspace/chat refuses privileged slash commands with 403 and no side effects."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    tok_alpha = h["tok_alpha"]
+
+    executed_commands: list[str] = []
+
+    async def _exec_cmd(**kwargs: object) -> object:
+        executed_commands.append(str(kwargs.get("raw_text") or ""))
+        return SimpleNamespace(
+            handled=True,
+            text="Workspace help response.",
+            session_key=kwargs.get("current_session_key"),
+            transient_action=None,
+        )
+
+    monkeypatch.setattr(
+        website.application,  # type: ignore[attr-defined]
+        "execute_interactive_command",
+        _exec_cmd,
+    )
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        session_key = (
+            await (
+                await client.post("/api/workspace/sessions", headers=headers_a)
+            ).json()
+        )["session"]["session_key"]
+
+        privileged_commands = (
+            "/user token persist",
+            "/USER list",
+            "/access grant tool web_search",
+            "/auth status",
+            "/link code",
+            "/accounts list",
+            "/setup",
+            "/mcp add demo",
+            "/disable",
+            "/upgrade",
+            "/reply 123 hi",
+        )
+        for idx, cmd in enumerate(privileged_commands):
+            res = await client.post(
+                "/api/workspace/chat",
+                headers=headers_a,
+                json={
+                    "session_key": session_key,
+                    "client_request_id": f"req-priv-{idx}",
+                    "message": cmd,
+                },
+            )
+            assert res.status == 403, f"Expected 403 for {cmd!r}, got {res.status}"
+            body = await res.json()
+            assert body["status"] == "error"
+            assert body["code"] == "forbidden"
+
+        assert executed_commands == []
+        assert gateway.sent_user_messages == []  # type: ignore[attr-defined]
+        msgs_before = await (
+            await client.get(
+                f"/api/workspace/sessions/{session_key}/messages", headers=headers_a
+            )
+        ).json()
+        assert msgs_before["messages"] == []
+
+        # Non-privileged /help command remains permitted.
+        ok_help = await client.post(
+            "/api/workspace/chat",
+            headers=headers_a,
+            json={
+                "session_key": session_key,
+                "client_request_id": "req-help-ok",
+                "message": "/help",
+            },
+        )
+        assert ok_help.status == 200
+        assert executed_commands == ["/help"]
+
+
+@pytest.mark.asyncio
+async def test_sessions_chat_objectives_tasks_reject_non_web_chat_channels_without_mutating_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2: Non-Web-Chat (Telegram/Discord) sessions are refused with 404 across all workspace endpoints."""
+
+    import sqlite3
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+
+    tg_key = "telegram:tg-999:user_alpha"
+    dc_key = "discord:dc-888:user_alpha"
+    store.create_session(
+        session_key=tg_key,
+        conversation_id="conv_tg",
+        manager_agent_id="manager_1",
+        channel_name="telegram",
+        user_id="tg_uid_alpha",
+        chat_id="tg-999",
+        owner_canonical_user_id="user_alpha",
+    )
+    store.create_session(
+        session_key=dc_key,
+        conversation_id="conv_dc",
+        manager_agent_id="manager_1",
+        channel_name="discord",
+        user_id="dc_uid_alpha",
+        chat_id="dc-888",
+        owner_canonical_user_id="user_alpha",
+    )
+
+    def _snapshot_channels() -> list[tuple[object, ...]]:
+        with sqlite3.connect(str(tmp_path / "gateway.db")) as conn:
+            return conn.execute(
+                "SELECT session_key, channel_name, chat_id, updated_at "
+                "FROM gateway_sessions ORDER BY session_key"
+            ).fetchall()
+
+    before = _snapshot_channels()
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+
+        # Telegram/Discord sessions must not appear in /api/workspace/sessions.
+        listed = await (
+            await client.get("/api/workspace/sessions", headers=headers_a)
+        ).json()
+        assert listed["sessions"] == []
+
+        # Every workspace endpoint naming a Telegram/Discord session_key returns 404 not_found.
+        checks = [
+            await client.get(
+                "/api/workspace/objectives",
+                headers=headers_a,
+                params={"session_key": tg_key},
+            ),
+            await client.post(
+                "/api/workspace/objectives/obj_alpha_1/control",
+                headers=headers_a,
+                json={
+                    "session_key": tg_key,
+                    "action": "pause",
+                    "expected_record_digest": "a" * 64,
+                },
+            ),
+            await client.get(
+                "/api/workspace/tasks",
+                headers=headers_a,
+                params={"session_key": dc_key},
+            ),
+            await client.post(
+                "/api/workspace/tasks/control",
+                headers=headers_a,
+                json={
+                    "session_key": dc_key,
+                    "action": "cancel",
+                    "task_id": "task_alpha_1",
+                    "inventory_digest": "c" * 64,
+                },
+            ),
+            await client.post(
+                "/api/workspace/chat",
+                headers=headers_a,
+                json={
+                    "session_key": tg_key,
+                    "client_request_id": "req-tg-chat",
+                    "message": "Should fail",
+                },
+            ),
+            await client.get(
+                f"/api/workspace/sessions/{tg_key}/messages",
+                headers=headers_a,
+            ),
+        ]
+        for res in checks:
+            assert res.status == 404
+            body = await res.json()
+            assert body["status"] == "error"
+            assert body["code"] == "not_found"
+
+    assert _snapshot_channels() == before
+
+
+@pytest.mark.asyncio
+async def test_objectives_operational_control_readonly_preserves_sqlite_sessions_and_saved_ask(
+    tmp_path: Path,
+) -> None:
+    """F3: Real GatewayOperationalControlApplication never mutates gateway_sessions/channel_sessions on read/web control."""
+
+    import sqlite3
+
+    from assistant_gateway.application.operational_control import (
+        GatewayOperationalControlApplication,
+        GatewayOperationalControlSettings,
+    )
+    from assistant_gateway.application.request_context import (
+        GatewayCommandPerson,
+        GatewayRequestRoute,
+    )
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    _register_user(store, canonical_user_id="user_alpha", display_name="User Alpha", role="owner")
+
+    older_key = "website:web-chat:alpha-older"
+    active_key = "website:web-chat:alpha-active"
+    saved_ask_key = "website:web-chat:alpha-saved-ask"
+
+    store.create_session(
+        session_key=older_key,
+        conversation_id="conv_older",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    store.create_session(
+        session_key=saved_ask_key,
+        conversation_id="conv_saved_ask",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    store.create_session(
+        session_key=active_key,
+        conversation_id="conv_active",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="user_alpha",
+    )
+    store.session_repository.set_active_session_for_channel(
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        thread_id=None,
+        session_key=active_key,
+    )
+
+    # Mark saved_ask_key as an archived saved Ask thread and backdate older_key's updated_at
+    # so any upsert_session call would immediately mutate SQLite.
+    with sqlite3.connect(str(tmp_path / "gateway.db")) as conn:
+        conn.execute(
+            "UPDATE gateway_sessions SET saved_knowledge_page = 'kb/notes', status = 'archived' WHERE session_key = ?",
+            (saved_ask_key,),
+        )
+        conn.execute(
+            "UPDATE gateway_sessions SET updated_at = '2026-01-01T00:00:00Z' WHERE session_key = ?",
+            (older_key,),
+        )
+        conn.commit()
+
+    def _sqlite_snapshot() -> tuple[list[tuple[object, ...]], list[tuple[object, ...]]]:
+        with sqlite3.connect(str(tmp_path / "gateway.db")) as conn:
+            sessions_rows = conn.execute(
+                "SELECT session_key, channel_name, chat_id, status, saved_knowledge_page, updated_at "
+                "FROM gateway_sessions ORDER BY session_key"
+            ).fetchall()
+            channel_rows = conn.execute(
+                "SELECT channel_name, user_id, chat_id, thread_id, session_key "
+                "FROM gateway_channel_sessions ORDER BY channel_name, user_id, chat_id"
+            ).fetchall()
+            return sessions_rows, channel_rows
+
+    before_sessions, before_channels = _sqlite_snapshot()
+
+    class _FakeIds:
+        def new_session_key(self) -> str:
+            raise AssertionError("new_session_key must not be called")
+
+        def new_conversation_id(self) -> str:
+            raise AssertionError("new_conversation_id must not be called")
+
+        def new_correlation_id(self) -> str:
+            return "corr_test_1"
+
+    class _FakeRequestContext:
+        users_enabled = True
+
+        def canonical_user_id(self, route: GatewayRequestRoute) -> str | None:
+            return route.canonical_user_id
+
+        def requester_presentation_for_session(
+            self, session: object, route: GatewayRequestRoute
+        ) -> object:
+            _ = session
+            return SimpleNamespace(
+                canonical_user_id=route.canonical_user_id,
+                display_name="User Alpha",
+                timezone="UTC",
+            )
+
+        def manager_principal(self, route: GatewayRequestRoute) -> GatewayCommandPerson:
+            return GatewayCommandPerson(
+                canonical_user_id=str(route.canonical_user_id or "user_alpha"),
+                team_id="team_test",
+                roles=("owner",),
+            )
+
+    class _FakeTeamCommands:
+        async def request(
+            self,
+            command_name: str,
+            body: dict[str, object],
+            *,
+            person_id: str,
+        ) -> dict[str, object]:
+            _ = person_id
+            if command_name == "objectives.list":
+                return {
+                    "outcome": "ok",
+                    "objectives": [
+                        {
+                            "objective_id": "obj_1",
+                            "seen_version": "a" * 64,
+                            "title": "Alpha objective",
+                            "desired_outcome": "Deliver milestone.",
+                            "status": "active",
+                            "horizon": "finite",
+                            "priority": "normal",
+                            "updated_at": "2026-12-23T00:00:00Z",
+                        }
+                    ],
+                    "next_offset": None,
+                }
+            return {
+                "outcome": "ok",
+                "objective_id": body.get("objective_id"),
+                "status": "paused",
+                "seen_version": "b" * 64,
+                "message": "Paused.",
+                "receipts": [],
+                "incomplete": [],
+            }
+
+    session_service = GatewaySessionService(
+        repository=store.session_repository,
+        id_generator=_FakeIds(),  # type: ignore[arg-type]
+        authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_test",
+    )
+    ops = GatewayOperationalControlApplication(
+        settings=GatewayOperationalControlSettings(
+            response_route="gateway",
+            default_session_key=active_key,
+            default_owner_canonical_user_id="user_alpha",
+        ),
+        sessions=session_service,
+        request_context=_FakeRequestContext(),  # type: ignore[arg-type]
+        requests=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(manager_agent_id="manager_1"),  # type: ignore[arg-type]
+        id_generator=_FakeIds(),  # type: ignore[arg-type]
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        local_responses=SimpleNamespace(),  # type: ignore[arg-type]
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+    )
+
+    from assistant_gateway.application.website_application import (
+        GatewayRouteContextV1,
+        WebObjectiveControlRequestV1,
+    )
+    from assistant_gateway.application.website_services import (
+        WebsiteOperationsApplication,
+    )
+
+    web_ops = WebsiteOperationsApplication(
+        team=SimpleNamespace(),  # type: ignore[arg-type]
+        mcp=SimpleNamespace(),  # type: ignore[arg-type]
+        event_output=SimpleNamespace(),  # type: ignore[arg-type]
+        operational_controls=ops,
+        team_commands=_FakeTeamCommands(),  # type: ignore[arg-type]
+        schedules=SimpleNamespace(),  # type: ignore[arg-type]
+        memory_operations=SimpleNamespace(),  # type: ignore[arg-type]
+        workspace_browser=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+    older_ctx = GatewayRouteContextV1(
+        session_key=older_key,
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id="user_alpha",
+    )
+    saved_ctx = GatewayRouteContextV1(
+        session_key=saved_ask_key,
+        channel_name="website",
+        user_id="user_alpha",
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id="user_alpha",
+    )
+
+    # 1. WebsiteOperationsApplication.list_web_chat_objectives passes for_web=True -> read-only on older & archived saved Ask threads (F3/C31).
+    objs_older = await web_ops.list_web_chat_objectives(older_ctx)
+    assert [o.objective_id for o in objs_older.objectives] == ["obj_1"]
+    objs_saved = await web_ops.list_web_chat_objectives(saved_ctx)
+    assert [o.objective_id for o in objs_saved.objectives] == ["obj_1"]
+
+    # 2. WebsiteOperationsApplication.control_web_chat_objective passes for_web=True -> read-only on older & archived saved Ask threads (F3/C31).
+    ctrl_older = await web_ops.control_web_chat_objective(
+        WebObjectiveControlRequestV1(
+            context=older_ctx,
+            objective_id="obj_1",
+            action="pause",
+            expected_record_digest="a" * 64,
+        )
+    )
+    assert ctrl_older.success is True
+    ctrl_saved = await web_ops.control_web_chat_objective(
+        WebObjectiveControlRequestV1(
+            context=saved_ctx,
+            objective_id="obj_1",
+            action="pause",
+            expected_record_digest="a" * 64,
+        )
+    )
+    assert ctrl_saved.success is True
+
+    # ZERO mutations to gateway_sessions (including updated_at) or gateway_channel_sessions!
+    after_sessions, after_channels = _sqlite_snapshot()
+    assert after_sessions == before_sessions
+    assert after_channels == before_channels
+
+
+@pytest.mark.asyncio
+async def test_stream_stale_reconnect_preserves_live_subscriber_diffs_and_validates_cursor_first(
+    tmp_path: Path,
+) -> None:
+    """F4: Stale stream_id reconnect does not suppress live subscriber diffs and validates transcript cursor before probing."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from assistant_gateway.application.website_services import (
+        WebsiteTranscriptApplication,
+    )
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+        format_workspace_cursor,
+        stream_workspace_events,
+    )
+    from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
+    from tests.test_gateway_transcript import _create_web_session, _service
+
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    _create_web_session(store, session_key="website:web-chat:alpha", owner="user_alpha")
+    transcript_svc = _service(store)
+    web_transcripts = WebsiteTranscriptApplication(
+        credential_actions=lambda _owner: (),
+        transcript=transcript_svc,
+        session_repository=store.session_repository,
+        private_authorizer=OwnershipPrivateResourceAuthorizer(),
+        team_id="team_test",
+    )
+
+    state: dict[str, object] = {"reviews": [], "inbox_probes": 0}
+
+    async def _inbox(_owner: str, _q: object) -> dict[str, object]:
+        state["inbox_probes"] = int(state["inbox_probes"]) + 1  # type: ignore[arg-type]
+        return {"reviews": list(state["reviews"])}  # type: ignore[arg-type]
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda _u: SimpleNamespace(roles=("owner",)),
+            inbox=_inbox,
+            counts=lambda _u: asyncio.sleep(
+                0,
+                result={
+                    "decidable_requests": len(state["reviews"]),  # type: ignore[arg-type]
+                    "unread_notices": 0,
+                },
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [
+                SimpleNamespace(session_key="website:web-chat:alpha")
+            ],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+                0, result=SimpleNamespace(model_dump=lambda **_k: {"objectives": []})
+            ),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=web_transcripts,
+    )
+
+    session_store = WorkspaceSessionStore(ttl_seconds=600)
+    tok_alpha, _ = session_store.issue(
+        canonical_user_id="user_alpha",
+        display_name="User Alpha",
+        source_token_id="tok_alpha",
+    )
+    auth = WorkspaceAuthSupport(application=fake_app, sessions=session_store)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        poll_interval_seconds=0.05,
+        thread_status_interval_seconds=60.0,
+        inbox_interval_seconds=60.0,
+        objectives_interval_seconds=60.0,
+        tasks_interval_seconds=60.0,
+    )
+
+    async def _handle_stream(req: web.Request) -> web.StreamResponse:
+        return await stream_workspace_events(req, auth=auth, broker=broker)
+
+    app = web.Application()
+    app.router.add_get("/api/workspace/events/stream", _handle_stream)
+    app.on_shutdown.append(broker.close)
+    headers = {"Authorization": f"Bearer {tok_alpha}"}
+
+    async with TestClient(TestServer(app)) as client:
+        # Part A: Client A opens a live stream on the current stream_id.
+        client_a = await client.get("/api/workspace/events/stream", headers=headers)
+        _ready_id, ready_type, _ready_payload = await _read_sse_event(client_a)
+        assert ready_type == "ready"
+        valid_tc = web_transcripts.snapshot_cursor()
+
+        # New inbox request appears. Before Client A polls, Client B reconnects with an OLD stream_id!
+        state["reviews"] = [{"request_id": "req_live_1", "title": "Approve tool"}]
+        stale_cursor = format_workspace_cursor(
+            stream_id="ws_000000000000",
+            state_seq=0,
+            transcript_cursor=valid_tc,
+        )
+        client_b = await client.get(
+            "/api/workspace/events/stream",
+            headers=headers,
+            params={"after": stale_cursor},
+        )
+        _b_id, b_type, b_payload = await _read_sse_event(client_b)
+        assert b_type == "resync"
+        assert len(b_payload["data"]["inbox"]["requests"]) == 1  # type: ignore[index]
+
+        # Client A MUST STILL receive the live inbox.request diff event!
+        _a_id, a_type, a_payload = await _read_sse_event(client_a)
+        assert a_type == "inbox.request"
+        assert a_payload["data"]["request_id"] == "req_live_1"  # type: ignore[index]
+        client_a.close()
+        client_b.close()
+
+        # Part B: Reconnect with old stream_id AND an invalid/replaced transcript_cursor
+        # must emit cursor_reset_required WITHOUT calling refresh_owner (no new inbox probes)!
+        probes_before = int(state["inbox_probes"])  # type: ignore[arg-type]
+        bad_tc_cursor = format_workspace_cursor(
+            stream_id="ws_111111111111",
+            state_seq=0,
+            transcript_cursor="invalid_replaced_transcript_cursor",
+        )
+        client_c = await client.get(
+            "/api/workspace/events/stream",
+            headers=headers,
+            params={"after": bad_tc_cursor},
+        )
+        _c_id, c_type, c_payload = await _read_sse_event(client_c)
+        assert c_type == "cursor_reset_required"
+        assert "current_cursor" in c_payload
+        assert int(state["inbox_probes"]) == probes_before  # type: ignore[arg-type]
+        client_c.close()
+
+
+@pytest.mark.asyncio
+async def test_inbox_real_decision_choices_passthrough_and_log_injection_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F5 + F6: Real AccessReviewChoice/CHANGE_REVIEW_CHOICES passthrough and control-char log guard."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    caplog.set_level("INFO")
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    tok_alpha = h["tok_alpha"]
+
+    # Add two extra waiting requests for alpha to test approve_read, approve_task, and use_change.
+    gateway.access_inbox.requests["req_alpha_2"] = {  # type: ignore[attr-defined]
+        "request_id": "req_alpha_2",
+        "owner_id": "user_alpha",
+        "status": "waiting",
+        "title": "Read access",
+        "can_decide": True,
+    }
+    gateway.access_inbox.requests["req_alpha_3"] = {  # type: ignore[attr-defined]
+        "request_id": "req_alpha_3",
+        "owner_id": "user_alpha",
+        "status": "waiting",
+        "title": "Change review",
+        "can_decide": True,
+    }
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        # F6: Unauthenticated request with newline in request_id still returns 401.
+        unauth_nl = await client.get(
+            "/api/workspace/inbox/requests/req_alpha_1%0Aforged=1"
+        )
+        assert unauth_nl.status == 401
+
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+
+        # F5: Bogus legacy choice name is rejected with 409 refused.
+        bogus = await client.post(
+            "/api/workspace/inbox/requests/req_alpha_1/decision",
+            headers=headers_a,
+            json={"choice": "approve_read_only"},
+        )
+        assert bogus.status == 409
+        assert (await bogus.json())["code"] == "refused"
+
+        # F5: Real choices + optional checkbox fields pass through cleanly.
+        ok_read = await client.post(
+            "/api/workspace/inbox/requests/req_alpha_1/decision",
+            headers=headers_a,
+            json={
+                "choice": "approve_read",
+                "note": "Read only ok",
+                "keep": True,
+                "kept_item_ids": ["item_1"],
+                "keep_hours": 12,
+                "hand_on": False,
+            },
+        )
+        assert ok_read.status == 200
+        last_call = gateway.access_inbox.decide_calls[-1]  # type: ignore[attr-defined]
+        assert last_call["choice"] == "approve_read"
+        assert last_call["keep"] is True
+        assert last_call["kept_item_ids"] == ("item_1",)
+        assert last_call["keep_hours"] == 12
+        assert last_call["hand_on"] is False
+
+        ok_task = await client.post(
+            "/api/workspace/inbox/requests/req_alpha_2/decision",
+            headers=headers_a,
+            json={"choice": "approve_task"},
+        )
+        assert ok_task.status == 200
+        assert (await ok_task.json())["review"]["decision"] == "approve_task"
+
+        ok_change = await client.post(
+            "/api/workspace/inbox/requests/req_alpha_3/decision",
+            headers=headers_a,
+            json={"choice": "use_change"},
+        )
+        assert ok_change.status == 200
+        assert (await ok_change.json())["review"]["decision"] == "use_change"
+
+        # F6: Control characters (%0A / %0D) in request_id are rejected with 400 bad_request
+        # and never forge raw newline-separated log lines.
+        caplog.clear()
+        nl_review = await client.get(
+            "/api/workspace/inbox/requests/req_alpha_1%0Aforged=1",
+            headers=headers_a,
+        )
+        assert nl_review.status == 400
+        assert (await nl_review.json())["code"] == "bad_request"
+
+        nl_decide = await client.post(
+            "/api/workspace/inbox/requests/req_alpha_1%0Aforged=1/decision",
+            headers=headers_a,
+            json={"choice": "approve"},
+        )
+        assert nl_decide.status == 400
+        assert (await nl_decide.json())["code"] == "bad_request"
+        for rec in caplog.records:
+            assert "\nforged=1" not in rec.getMessage()
+
+        # F6: Unhandled 500 log escapes request.path via %r.
+        caplog.clear()
+        gateway.access_inbox.raise_on_next_inbox = True  # type: ignore[attr-defined]
+        err_res = await client.get("/api/workspace/inbox", headers=headers_a)
+        assert err_res.status == 500
+        assert any(
+            "event=workspace_api_unhandled_error path='/api/workspace/inbox'"
+            in rec.getMessage()
+            for rec in caplog.records
+        )
+
+
+@pytest.mark.asyncio
+async def test_stream_graceful_shutdown_closes_open_sse_and_cancels_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F7: aiohttp app shutdown closes active SSE connections promptly and cancels tracked broker tasks."""
+
+    import time
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    tok_alpha = h["tok_alpha"]
+    broker = website.workspace_api.broker  # type: ignore[attr-defined]
+    # Keep poll interval long so without broker.close() shutdown would stall!
+    broker.poll_interval_seconds = 30.0
+
+    server = TestServer(website.build_app())  # type: ignore[attr-defined]
+    client = TestClient(server)
+    await client.start_server()
+    try:
+        bearer = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers = {"Authorization": f"Bearer {bearer}"}
+
+        stream_resp = await client.get("/api/workspace/events/stream", headers=headers)
+        assert stream_resp.status == 200
+        _ready_id, ready_type, _ready_payload = await _read_sse_event(stream_resp)
+        assert ready_type == "ready"
+
+        # Register an artificial long-running task on the stream to verify close() cancels and drains it.
+        stream_obj = broker.stream_for("user_alpha")
+        lingering = asyncio.create_task(asyncio.sleep(60.0))
+        stream_obj._domain_inflight["test_lingering"] = lingering
+
+        started = time.monotonic()
+        await client.close()
+        elapsed = time.monotonic() - started
+
+        assert broker.closing is True
+        assert elapsed < 2.0
+        assert lingering.done()
+        stream_resp.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_tasks_concurrent_per_agent_isolation_departure_and_last_thread_archive() -> (
+    None
+):
+    """F8: Task probes run concurrently with per-agent isolation, emit removed=True on departure, and clear cache when last thread archives."""
+
+    import time
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    state: dict[str, object] = {
+        "has_thread": True,
+        "members": [{"agent_id": "agent_slow"}, {"agent_id": "agent_fast"}],
+        "fast_tasks": [{"root_task_id": "t_fast_1", "state": "in_progress"}],
+        "objectives": [
+            {
+                "objective_id": "obj_1",
+                "record_digest": "a" * 64,
+                "status": "active",
+                "updated_at": "2026-12-23T00:00:00Z",
+            }
+        ],
+    }
+
+    async def _tasks(req: object) -> object:
+        agent_id = str(getattr(req, "agent_id", ""))
+        if agent_id == "agent_slow":
+            await asyncio.sleep(5.0)
+        return SimpleNamespace(
+            model_dump=lambda **_kw: {
+                "tasks": list(state["fast_tasks"]),  # type: ignore[arg-type]
+                "total": len(state["fast_tasks"]),  # type: ignore[arg-type]
+                "queued_count": 0,
+                "current_count": len(state["fast_tasks"]),  # type: ignore[arg-type]
+                "inventory_digest": "b" * 64,
+            }
+        )
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda _u: SimpleNamespace(roles=("owner",)),
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(
+                0, result={"decidable_requests": 0, "unread_notices": 0}
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: (
+                [SimpleNamespace(session_key="website:web-chat:alpha-1")]
+                if state["has_thread"]
+                else []
+            ),
+            can_access_web_chat_session=lambda **_kw: bool(state["has_thread"]),
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_kw: {"objectives": list(state["objectives"])}  # type: ignore[arg-type]
+                ),
+            ),
+            list_web_chat_tasks=_tasks,
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": list(state["members"])}  # type: ignore[arg-type]
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        probe_timeout_seconds=0.12,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=0.0,
+        objectives_interval_seconds=0.0,
+        tasks_interval_seconds=0.0,
+    )
+
+    # 1. Baseline refresh with one hanging agent + one healthy agent succeeds promptly and keeps agent_fast!
+    t0 = time.monotonic()
+    stream = await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0
+    snap = stream.resync_payload()
+    assert "agent_fast" in snap["tasks_by_agent"]
+    assert "obj_1" in {o["objective_id"] for o in snap["objectives"]}
+
+    # 2. Healthy agent_fast updates while agent_slow still times out -> emits task.updated for agent_fast!
+    state["fast_tasks"] = [
+        {"root_task_id": "t_fast_1", "state": "in_progress"},
+        {"root_task_id": "t_fast_2", "state": "queued"},
+    ]
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    events = stream.events_after(0)
+    assert any(
+        ev.event_type == "task.updated" and ev.data.get("agent_id") == "agent_fast"
+        for ev in events
+    )
+    seq_after_update = stream.latest_state_seq
+
+    # 3. agent_fast departs from team presence -> emits task.updated with removed=True and removes from cache!
+    state["members"] = []
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    depart_events = stream.events_after(seq_after_update)
+    assert any(
+        ev.event_type == "task.updated"
+        and ev.data.get("agent_id") == "agent_fast"
+        and ev.data.get("removed") is True
+        and ev.data.get("tasks") == []
+        for ev in depart_events
+    )
+    assert stream.resync_payload()["tasks_by_agent"] == {}
+    seq_after_depart = stream.latest_state_seq
+
+    # 4. Last Web Chat thread is archived (default_session_key -> None) -> clears cached objectives and emits removal!
+    state["has_thread"] = False
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    archive_events = stream.events_after(seq_after_depart)
+    assert any(
+        ev.event_type == "objective.updated"
+        and ev.data.get("objective_id") == "obj_1"
+        and ev.data.get("action") == "removed"
+        for ev in archive_events
+    )
+    assert stream.resync_payload()["objectives"] == []
+
+
+@pytest.mark.asyncio
+async def test_stream_refresh_owner_cancellation_force_all_coalescing_and_exception_handling(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F9: Cancelled caller does not clear _inflight_refresh; concurrent force_all coalesces; failed background task is retrieved."""
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    caplog.set_level("WARNING")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    run_count = 0
+    should_fail = False
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(),
+        sessions=SimpleNamespace(),
+        operations=SimpleNamespace(),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(application=fake_app, auth=auth)  # type: ignore[arg-type]
+
+    async def _controlled_run_refresh(
+        stream: object, *, force_all: bool, baseline_only: bool
+    ) -> None:
+        nonlocal run_count
+        _ = (stream, force_all, baseline_only)
+        run_count += 1
+        started.set()
+        await release.wait()
+        if should_fail:
+            raise RuntimeError("boom inside background refresh")
+
+    broker._run_refresh = _controlled_run_refresh  # type: ignore[method-assign]
+
+    # 1. Caller 1 is cancelled mid-flight; Caller 2 joins the same in-flight task (no duplicate refresh!).
+    caller1 = asyncio.create_task(broker.refresh_owner("user_alpha", force_all=True))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    stream = broker.stream_for("user_alpha")
+    inflight_task = stream._inflight_refresh
+    assert inflight_task is not None
+
+    caller1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller1
+    # Cancelled caller MUST NOT clear _inflight_refresh while the shielded task is still running!
+    assert stream._inflight_refresh is inflight_task
+
+    caller2 = asyncio.create_task(broker.refresh_owner("user_alpha", force_all=True))
+    await asyncio.sleep(0.02)
+    assert run_count == 1
+    release.set()
+    await caller2
+    await asyncio.sleep(0)
+    assert run_count == 1
+    assert stream._inflight_refresh is None
+
+    # 2. If the shielded task fails after its caller was cancelled, done-callback retrieves & logs the exception.
+    started.clear()
+    release.clear()
+    should_fail = True
+    caller3 = asyncio.create_task(broker.refresh_owner("user_alpha", force_all=True))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    bg_task = stream._inflight_refresh
+    assert bg_task is not None
+    caller3.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller3
+    release.set()
+    await asyncio.gather(bg_task, return_exceptions=True)
+    await asyncio.sleep(0)
+    assert stream._inflight_refresh is None
+    assert any(
+        "event=workspace_api_refresh_failed" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_objective_subgoal_and_task_blocker_emit_updates() -> None:
+    """F10: Payload-level diffs detect objective subgoal/plan edits and task blocker/activity edits even when digests are unchanged."""
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    state: dict[str, object] = {
+        "objectives": [
+            {
+                "objective_id": "obj_1",
+                "record_digest": "a" * 64,
+                "status": "active",
+                "updated_at": "2026-12-23T00:00:00Z",
+                "plan_summary": "Step 1 running",
+                "subgoals": [{"step_id": "s1", "status": "in_progress"}],
+            }
+        ],
+        "tasks": [
+            {
+                "root_task_id": "task_1",
+                "state": "in_progress",
+                "blocker": None,
+                "latest_activity": "Starting",
+            }
+        ],
+    }
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(
+                0, result={"decidable_requests": 0, "unread_notices": 0}
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [
+                SimpleNamespace(session_key="website:web-chat:alpha-1")
+            ],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_kw: {"objectives": list(state["objectives"])}  # type: ignore[arg-type]
+                ),
+            ),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_kw: {
+                        "tasks": list(state["tasks"]),  # type: ignore[arg-type]
+                        "total": 1,
+                        "queued_count": 0,
+                        "current_count": 1,
+                        "inventory_digest": "b" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": [{"agent_id": "agent_lead"}]}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        thread_status_interval_seconds=0.0,
+        inbox_interval_seconds=0.0,
+        objectives_interval_seconds=0.0,
+        tasks_interval_seconds=0.0,
+    )
+    stream = await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+    assert stream.events_after(0) == []
+
+    # Mutate ONLY subgoal/plan_summary and task blocker/latest_activity while keeping both digests identical!
+    state["objectives"] = [
+        {
+            "objective_id": "obj_1",
+            "record_digest": "a" * 64,
+            "status": "active",
+            "updated_at": "2026-12-23T00:00:00Z",
+            "plan_summary": "Step 1 done; Step 2 running",
+            "subgoals": [{"step_id": "s1", "status": "completed"}],
+        }
+    ]
+    state["tasks"] = [
+        {
+            "root_task_id": "task_1",
+            "state": "in_progress",
+            "blocker": "Waiting for approval",
+            "latest_activity": "Blocked on access request",
+        }
+    ]
+    await broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    events = stream.events_after(0)
+    assert {ev.event_type for ev in events} == {"objective.updated", "task.updated"}
+
+
+@pytest.mark.asyncio
+async def test_tasks_empty_presence_validates_foreign_session_key_and_empty_objectives_schema_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F11: Empty team presence still validates explicit foreign session_key (404), and empty objectives includes schema_version=1."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    gateway = h["gateway"]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    # Simulate zero observed team members.
+    monkeypatch.setattr(
+        gateway,
+        "list_web_chat_team_members",
+        lambda *, presence_only=False: [],
+    )
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        bearer_b = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_beta.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+        headers_b = {"Authorization": f"Bearer {bearer_b}"}
+
+        # Empty objectives response includes schema_version: 1.
+        empty_obj = await client.get("/api/workspace/objectives", headers=headers_a)
+        assert empty_obj.status == 200
+        assert await empty_obj.json() == {
+            "status": "ok",
+            "schema_version": 1,
+            "objectives": [],
+        }
+
+        alpha_session = (
+            await (
+                await client.post("/api/workspace/sessions", headers=headers_a)
+            ).json()
+        )["session"]["session_key"]
+
+        # With empty team presence, Beta naming Alpha's session_key gets 404 on BOTH GET and POST /tasks!
+        foreign_get = await client.get(
+            "/api/workspace/tasks",
+            headers=headers_b,
+            params={"session_key": alpha_session},
+        )
+        assert foreign_get.status == 404
+        assert (await foreign_get.json())["code"] == "not_found"
+
+        foreign_post = await client.post(
+            "/api/workspace/tasks/control",
+            headers=headers_b,
+            json={
+                "session_key": alpha_session,
+                "action": "cancel",
+                "task_id": "task_1",
+                "inventory_digest": "c" * 64,
+            },
+        )
+        assert foreign_post.status == 404
+        assert (await foreign_post.json())["code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_auth_http_middleware_runs_off_event_loop_and_503_global_capacity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F12: Standing verification runs off the event-loop thread once per request, and global cap returns 503."""
+
+    import threading
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    store: GatewayStateStore = h["store"]  # type: ignore[assignment]
+    identity_svc: GatewayIdentityService = h["identity"]  # type: ignore[assignment]
+    tok_alpha = h["tok_alpha"]
+    tok_beta = h["tok_beta"]
+
+    _register_user(
+        store, canonical_user_id="user_gamma", display_name="User Gamma", role="member"
+    )
+    tok_gamma = identity_svc.issue_web_token(
+        canonical_user_id="user_gamma", label="Gamma WS"
+    )
+    assert tok_gamma is not None
+
+    website.workspace_api.auth.sessions._max_sessions = 2  # type: ignore[attr-defined]
+    website.workspace_api.auth.sessions._max_sessions_per_user = 1  # type: ignore[attr-defined]
+
+    loop_thread_id = threading.get_ident()
+    verify_thread_ids: list[int] = []
+    orig_verify = website.workspace_api.auth._verify_standing_sync  # type: ignore[attr-defined]
+
+    def _spy_verify(**kwargs: object) -> bool:
+        verify_thread_ids.append(threading.get_ident())
+        return bool(orig_verify(**kwargs))
+
+    monkeypatch.setattr(
+        website.workspace_api.auth, "_verify_standing_sync", _spy_verify  # type: ignore[attr-defined]
+    )
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        r_a = await client.post(
+            "/api/workspace/auth",
+            json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+        )
+        assert r_a.status == 200
+        bearer_a = (await r_a.json())["access_token"]
+
+        r_b = await client.post(
+            "/api/workspace/auth",
+            json={"token": tok_beta.raw_token},  # type: ignore[attr-defined]
+        )
+        assert r_b.status == 200
+        bearer_b = (await r_b.json())["access_token"]
+
+        # 3rd distinct user at global cap=2 receives HTTP 503 session_capacity_exceeded!
+        r_g = await client.post(
+            "/api/workspace/auth",
+            json={"token": tok_gamma.raw_token},
+        )
+        assert r_g.status == 503
+        g_body = await r_g.json()
+        assert g_body["status"] == "error"
+        assert g_body["code"] == "session_capacity_exceeded"
+
+        # Existing Alpha and Beta sessions remain valid and verify off the event loop!
+        verify_thread_ids.clear()
+        inbox_a = await client.get(
+            "/api/workspace/inbox",
+            headers={"Authorization": f"Bearer {bearer_a}"},
+        )
+        assert inbox_a.status == 200
+        assert len(verify_thread_ids) == 1
+        assert verify_thread_ids[0] != loop_thread_id
+
+        sess_b = await client.get(
+            "/api/workspace/session",
+            headers={"Authorization": f"Bearer {bearer_b}"},
+        )
+        assert sess_b.status == 200
+
+
+@pytest.mark.asyncio
+async def test_auth_and_stream_non_ascii_token_and_unicode_or_oversized_cursor_seq(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F13: Non-ASCII auth tokens return 401 and Unicode/oversized cursor sequences return 400 (never 500)."""
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    h = _build_workspace_http_harness(tmp_path, monkeypatch, workspace_api_enabled=True)
+    website = h["website"]
+    tok_alpha = h["tok_alpha"]
+
+    # Direct service-level check on both browser and workspace auth paths.
+    assert website.application.identity.authenticate_workspace_token("tok_é_🚀") is None  # type: ignore[attr-defined]
+    assert website.application.identity.authenticate_web_chat_token("tok_é_🚀") is None  # type: ignore[attr-defined]
+
+    async with TestClient(TestServer(website.build_app())) as client:  # type: ignore[attr-defined]
+        non_ascii_auth = await client.post(
+            "/api/workspace/auth", json={"token": "tok_é_🚀"}
+        )
+        assert non_ascii_auth.status == 401
+        assert (await non_ascii_auth.json())["code"] == "unauthorized"
+
+        bearer_a = (
+            await (
+                await client.post(
+                    "/api/workspace/auth",
+                    json={"token": tok_alpha.raw_token},  # type: ignore[attr-defined]
+                )
+            ).json()
+        )["access_token"]
+        headers_a = {"Authorization": f"Bearer {bearer_a}"}
+
+        # Superscript Unicode digit '²' and 5000-digit integer must return 400 bad_request (never 500).
+        for bad_cursor in (
+            "ws1:ws_0123456789ab:²:abc",
+            f"ws1:ws_0123456789ab:{'9' * 5000}:abc",
+        ):
+            res = await client.get(
+                "/api/workspace/events/stream",
+                headers=headers_a,
+                params={"after": bad_cursor},
+            )
+            assert res.status == 400
+            body = await res.json()
+            assert body["status"] == "error"
+            assert body["code"] == "bad_request"
+
+
+@pytest.mark.asyncio
+async def test_stream_refresh_owner_no_spin_on_stuck_dirty_domain() -> None:
+    """C26: refresh_owner does not busy-spin when a dirty domain's probe is stuck in _domain_inflight."""
+
+    import threading
+    import time
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        DOMAIN_THREAD_STATUS,
+        WorkspaceEventBroker,
+    )
+
+    gate = threading.Event()
+    run_refresh_calls = 0
+
+    def blocked_threads(**_kw: object) -> list[object]:
+        gate.wait(timeout=5.0)
+        return [SimpleNamespace(session_key="website:web-chat:alpha-1")]
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(
+            is_web_chat_user_active=lambda _u: True,
+            is_workspace_token_active=lambda _u, _t: True,
+        ),
+        access_inbox=SimpleNamespace(
+            person=lambda _u: SimpleNamespace(roles=("owner",)),
+            inbox=lambda _u, _q: asyncio.sleep(0, result={"reviews": []}),
+            counts=lambda _u: asyncio.sleep(
+                0, result={"decidable_requests": 0, "unread_notices": 0}
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=blocked_threads,
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+                0, result=SimpleNamespace(model_dump=lambda **_k: {"objectives": []})
+            ),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    auth.default_session_key = lambda _owner: "website:web-chat:alpha-1"  # type: ignore[method-assign]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        probe_timeout_seconds=0.05,
+        thread_status_interval_seconds=60.0,
+        inbox_interval_seconds=60.0,
+        objectives_interval_seconds=60.0,
+        tasks_interval_seconds=60.0,
+    )
+
+    orig_run_refresh = broker._run_refresh
+
+    async def _counting_run_refresh(*args: object, **kwargs: object) -> None:
+        nonlocal run_refresh_calls
+        run_refresh_calls += 1
+        await orig_run_refresh(*args, **kwargs)  # type: ignore[arg-type]
+
+    broker._run_refresh = _counting_run_refresh  # type: ignore[method-assign]
+
+    try:
+        # 1. Start baseline refresh so thread_status times out at 0.05s and stays stuck in _domain_inflight.
+        await broker.refresh_owner("user_alpha", force_all=True, baseline_only=True)
+        stream = broker.stream_for("user_alpha")
+        assert DOMAIN_THREAD_STATUS in stream._domain_inflight
+        assert not stream._domain_inflight[DOMAIN_THREAD_STATUS].done()
+
+        # 2. Mark the stuck domain dirty and call refresh_owner -> must return promptly with <= 2 _run_refresh calls (no busy spin!).
+        run_refresh_calls = 0
+        broker.notify("user_alpha", domains=(DOMAIN_THREAD_STATUS,))
+        started = time.monotonic()
+        await asyncio.wait_for(
+            broker.refresh_owner("user_alpha", force_all=False, baseline_only=False),
+            timeout=1.0,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.2
+        assert run_refresh_calls <= 2
+    finally:
+        gate.set()
+        await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_broker_close_wakes_waiters_and_preserves_caller_cancellation() -> None:
+    """C27: broker.close() wakes wait_for_generation directly (woke=True < 0.2s) and refresh_owner re-raises direct caller cancellation."""
+
+    import time
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        WorkspaceEventBroker,
+    )
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(),
+        sessions=SimpleNamespace(),
+        operations=SimpleNamespace(),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(application=fake_app, auth=auth)  # type: ignore[arg-type]
+    stream = broker.stream_for("user_alpha")
+    initial_gen = stream.wakeup_generation
+
+    # 1. Direct close() wakes a long waiter with woke=True promptly (without cancelling its own wake-up).
+    waiter = asyncio.create_task(stream.wait_for_generation(initial_gen, 5.0))
+    await asyncio.sleep(0.02)
+    t0 = time.monotonic()
+    await broker.close()
+    new_gen, woke = await asyncio.wait_for(waiter, timeout=1.0)
+    elapsed = time.monotonic() - t0
+    assert woke is True
+    assert new_gen > initial_gen
+    assert elapsed < 0.2
+
+    # 2. If a caller awaiting refresh_owner is directly cancelled even after _closing is set,
+    # CancelledError MUST propagate (not be swallowed by _closing).
+    broker2 = WorkspaceEventBroker(application=fake_app, auth=auth)  # type: ignore[arg-type]
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def _hang(_s: object, *, force_all: bool, baseline_only: bool) -> None:
+        _ = (force_all, baseline_only)
+        started.set()
+        await never.wait()
+
+    broker2._run_refresh = _hang  # type: ignore[method-assign]
+    caller = asyncio.create_task(broker2.refresh_owner("user_alpha", force_all=True))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    broker2._closing = True
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    await broker2.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_waiter_after_cancelled_creator_picks_up_mid_probe_notify() -> None:
+    """C30: When the creator of an in-flight refresh is cancelled and a notify arrives mid-probe, a waiting handler repeats once."""
+
+    from assistant_gateway.interactive_apps.website_handlers.workspace_events import (
+        DOMAIN_INBOX,
+        WorkspaceEventBroker,
+    )
+
+    inbox_started = asyncio.Event()
+    inbox_release = asyncio.Event()
+    inbox_calls = 0
+
+    async def _slow_inbox(_owner: str, _q: object) -> dict[str, object]:
+        nonlocal inbox_calls
+        inbox_calls += 1
+        if inbox_calls == 1:
+            inbox_started.set()
+            await inbox_release.wait()
+        return {"reviews": [{"request_id": f"req_{inbox_calls}", "title": "Need access"}]}
+
+    fake_app = SimpleNamespace(
+        identity=SimpleNamespace(),
+        access_inbox=SimpleNamespace(
+            inbox=_slow_inbox,
+            counts=lambda _u: asyncio.sleep(
+                0, result={"decidable_requests": 1, "unread_notices": 0}
+            ),
+            review=lambda _u, _r: asyncio.sleep(0, result=None),
+        ),
+        sessions=SimpleNamespace(
+            list_web_chat_threads=lambda **_kw: [
+                SimpleNamespace(session_key="website:web-chat:alpha-1")
+            ],
+            can_access_web_chat_session=lambda **_kw: True,
+            get_session_details=lambda _key: SimpleNamespace(
+                channel_name="website", chat_id=WEB_CHAT_CHAT_ID
+            ),
+            web_chat_thread_states=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {
+                    "threads_revision": "rev1",
+                    "busy_session_keys": [],
+                    "open_request_session_keys": [],
+                }
+            ),
+        ),
+        operations=SimpleNamespace(
+            list_web_chat_objectives=lambda _ctx: asyncio.sleep(
+                0, result=SimpleNamespace(model_dump=lambda **_k: {"objectives": []})
+            ),
+            list_web_chat_tasks=lambda _req: asyncio.sleep(
+                0,
+                result=SimpleNamespace(
+                    model_dump=lambda **_k: {
+                        "tasks": [],
+                        "total": 0,
+                        "queued_count": 0,
+                        "current_count": 0,
+                        "inventory_digest": "a" * 64,
+                    }
+                ),
+            ),
+            list_web_chat_team_members=lambda **_kw: SimpleNamespace(
+                model_dump=lambda **_k: {"members": []}
+            ),
+        ),
+        transcripts=SimpleNamespace(),
+    )
+    auth = WorkspaceAuthSupport(application=fake_app)  # type: ignore[arg-type]
+    broker = WorkspaceEventBroker(
+        application=fake_app,  # type: ignore[arg-type]
+        auth=auth,
+        probe_timeout_seconds=2.0,
+        thread_status_interval_seconds=60.0,
+        inbox_interval_seconds=60.0,
+        objectives_interval_seconds=60.0,
+        tasks_interval_seconds=60.0,
+    )
+
+    # 1. Creator starts force_all refresh and blocks inside inbox probe #1.
+    creator = asyncio.create_task(
+        broker.refresh_owner("user_alpha", force_all=True, baseline_only=False)
+    )
+    await asyncio.wait_for(inbox_started.wait(), timeout=2.0)
+
+    # 2. Creator disconnects (cancelled); then notify(DOMAIN_INBOX) arrives mid-probe BEFORE waiter joins!
+    creator.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await creator
+    broker.notify("user_alpha", domains=(DOMAIN_INBOX,))
+
+    # 3. Waiter joins the still-running refresh -> must compare against _inflight_dirty_gen
+    #    (captured when the refresh started) and execute follow-up inbox probe #2!
+    waiter = asyncio.create_task(
+        broker.refresh_owner("user_alpha", force_all=False, baseline_only=False)
+    )
+    await asyncio.sleep(0.02)
+    inbox_release.set()
+    stream = await asyncio.wait_for(waiter, timeout=2.0)
+
+    assert inbox_calls == 2
+    assert DOMAIN_INBOX not in stream._dirty_domains
+    await broker.close()

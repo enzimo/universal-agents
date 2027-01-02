@@ -722,7 +722,7 @@ def _free_tcp_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _start_nats_process(tmp_path: Path, name: str, conf_body: str) -> tuple[subprocess.Popen[bytes], int]:
+def _start_nats_process(tmp_path: Path, name: str, conf_body: str) -> tuple[subprocess.Popen[bytes], int, Path]:
     configured = os.environ.get("LIVE_TEST_NATS_SERVER")
     if configured:
         if not Path(configured).is_file():
@@ -734,9 +734,10 @@ def _start_nats_process(tmp_path: Path, name: str, conf_body: str) -> tuple[subp
             pytest.skip("nats-server binary not installed")
     port = _free_tcp_port()
     conf_path = tmp_path / f"{name}.conf"
+    log_path = tmp_path / f"{name}.log"
     conf_path.write_text(f"host: 0.0.0.0\nport: {port}\n{conf_body}", encoding="utf-8")
     proc = subprocess.Popen(
-        [binary, "-c", str(conf_path)],
+        [binary, "-c", str(conf_path), "-l", str(log_path)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -744,7 +745,7 @@ def _start_nats_process(tmp_path: Path, name: str, conf_body: str) -> tuple[subp
     while time.monotonic() < deadline:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                return proc, port
+                return proc, port, log_path
         except OSError:
             time.sleep(0.05)
     proc.terminate()
@@ -769,11 +770,11 @@ async def test_live_nats_tls_handshake_ca_mtls_and_plaintext_refusal(
     )
     procs: list[subprocess.Popen[bytes]] = []
     try:
-        p_tls, tls_port = _start_nats_process(tmp_path, "tls", tls_block)
+        p_tls, tls_port, _tls_log_path = _start_nats_process(tmp_path, "tls", tls_block)
         procs.append(p_tls)
-        p_plain, plain_port = _start_nats_process(tmp_path, "plain", "")
+        p_plain, plain_port, _plain_log_path = _start_nats_process(tmp_path, "plain", "")
         procs.append(p_plain)
-        p_mtls, mtls_port = _start_nats_process(tmp_path, "mtls", mtls_block)
+        p_mtls, mtls_port, mtls_log_path = _start_nats_process(tmp_path, "mtls", mtls_block)
         procs.append(p_mtls)
 
         def _make_adapter(servers: list[str], **tls_kwargs: Any) -> NatsTransportAdapter:
@@ -820,12 +821,63 @@ async def test_live_nats_tls_handshake_ca_mtls_and_plaintext_refusal(
 
         # 4. mTLS server requires client cert; connects when client cert/key are configured
         caplog.clear()
+        prior_cert_refusals = (
+            mtls_log_path.read_text(encoding="utf-8", errors="replace").count(
+                "client didn't provide a certificate"
+            )
+            if mtls_log_path.exists()
+            else 0
+        )
         a_mtls_no_cert = _make_adapter([f"tls://127.0.0.2:{mtls_port}"], tls_ca_cert_path=pki["ca"])
         with caplog.at_level(logging.WARNING), pytest.raises(NoServersError):
             await asyncio.wait_for(a_mtls_no_cert.connect(), timeout=10.0)
+        assert not a_mtls_no_cert.connected
         await a_mtls_no_cert.close()
-        assert "event=nats_connect_failed" in caplog.text
-        assert "error_type=SSLError" in caplog.text
+
+        connect_fail_msgs = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "event=nats_connect_failed" in rec.getMessage()
+        ]
+        assert connect_fail_msgs, f"expected event=nats_connect_failed in logs, got: {caplog.text!r}"
+        logged_error_types = {
+            msg.split("error_type=", 1)[1].split(None, 1)[0]
+            for msg in connect_fail_msgs
+            if "error_type=" in msg
+        }
+        # In TLS 1.3 (RFC 8446), the client's start_tls() completes as soon as it sends
+        # an empty Certificate + Finished; when the mTLS server then sends the
+        # certificate_required alert and closes the socket, the client legitimately sees
+        # SSLError/SSLEOFError or a peer-close error (BrokenPipeError, ConnectionResetError,
+        # EOFError) depending on whether write/drain or readline hits the close first.
+        allowed_mtls_error_types = {
+            "SSLError",
+            "SSLEOFError",
+            "BrokenPipeError",
+            "ConnectionResetError",
+            "EOFError",
+        }
+        assert logged_error_types, f"missing error_type in connect failure logs: {connect_fail_msgs!r}"
+        assert logged_error_types <= allowed_mtls_error_types, (
+            f"unexpected mTLS refusal error_type(s) {logged_error_types!r} in logs: {connect_fail_msgs!r}"
+        )
+
+        # Confirm on the mTLS server side that the unauthenticated client was genuinely
+        # rejected for omitting a client certificate rather than an unrelated disconnect.
+        log_deadline = time.monotonic() + 2.0
+        mtls_log_text = ""
+        while time.monotonic() < log_deadline:
+            mtls_log_text = (
+                mtls_log_path.read_text(encoding="utf-8", errors="replace")
+                if mtls_log_path.exists()
+                else ""
+            )
+            if mtls_log_text.count("client didn't provide a certificate") > prior_cert_refusals:
+                break
+            await asyncio.sleep(0.02)
+        assert mtls_log_text.count("client didn't provide a certificate") > prior_cert_refusals, (
+            f"mTLS server log did not record missing client certificate refusal:\n{mtls_log_text}"
+        )
 
         a_mtls_ok = _make_adapter(
             [f"tls://127.0.0.2:{mtls_port}"],

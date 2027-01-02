@@ -36,6 +36,7 @@ from custom_agents.tool_result_hygiene import (
     build_hygiene_replacement_payload,
     classify_tool_result_text,
     positive_int,
+    serialize_hygiene_replacement_payload,
 )
 from custom_agents.tool_result_json import build_json_outline, summarize_json_text
 from storage.artifact_repository import (
@@ -577,6 +578,7 @@ class TaskAwareToolResultOffloader:
                 tool_name=tool_name,
                 tool_use_id=tool_use_id_str,
             )
+            max_payload_tokens = int(block_tokens * self.config.max_hygiene_payload_ratio)
             payload = build_hygiene_replacement_payload(
                 filter_name=decision.filter_name,
                 reason=decision.reason,
@@ -592,10 +594,10 @@ class TaskAwareToolResultOffloader:
                 tool_name=tool_name,
                 tool_use_id=str(tool_use_id) if tool_use_id is not None else None,
                 artifact_dir=str(planned_dir),
+                max_payload_tokens=max_payload_tokens,
             )
-            serialized_payload = json.dumps(payload, indent=2, sort_keys=True)
+            serialized_payload = serialize_hygiene_replacement_payload(payload)
             payload_tokens = estimate(serialized_payload)
-            max_payload_tokens = int(block_tokens * self.config.max_hygiene_payload_ratio)
             if payload_tokens > max_payload_tokens:
                 self.logger.debug(
                     "Skipping ingestion hygiene offload because replacement is not meaningfully smaller: "
