@@ -81,9 +81,14 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
             agent_metadata=agent_metadata,
             dynamic_trailing_blocks=dynamic_trailing_blocks,
         )
-        request["input"] = self._format_request_messages_with_state(
-            messages, model_state
-        )
+        # Preserve any leading items placed by Strands (such as the leading
+        # developer system prompt on models with message-placed system prompts).
+        leading_input = request.get("input")
+        leading_items = list(leading_input) if isinstance(leading_input, list) else []
+        request["input"] = [
+            *leading_items,
+            *self._format_request_messages_with_state(messages, model_state),
+        ]
         return request
 
     def _format_request_messages_with_state(

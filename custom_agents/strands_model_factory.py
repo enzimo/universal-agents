@@ -105,6 +105,53 @@ _OPENAI_NONE_EFFORT_MODEL_PATTERN = re.compile(
 _GEMINI_DISABLEABLE_THINKING_MODEL_PATTERN = re.compile(
     r"^gemini-2\.5-flash(?:$|[-.])"
 )
+# Gemini 2.5 models accept integer thinking_budget; Gemini 3+ models accept thinking_level.
+_GEMINI_THINKING_BUDGET_MODEL_PATTERN = re.compile(r"^gemini-2\.5(?:$|[-.])")
+_GEMINI_THINKING_LEVEL_MODEL_PATTERN = re.compile(
+    r"^gemini-(?:[3-9]|[1-9]\d+)(?:$|[-.])"
+)
+_GEMINI_25_THINKING_BUDGETS: dict[str, int] = {
+    "minimal": 512,
+    "low": 1024,
+    "medium": 2048,
+    "high": 8192,
+    "xhigh": 16384,
+    "max": 24576,
+    "ultra": 24576,
+}
+_GEMINI_3_THINKING_LEVELS: dict[str, str] = {
+    "low": "LOW",
+    "medium": "MEDIUM",
+    "high": "HIGH",
+    "xhigh": "HIGH",
+    "max": "HIGH",
+    "ultra": "HIGH",
+}
+# Native Anthropic thinking & sampling capability families:
+# - Claude 4.6+ and Claude 5+ use adaptive thinking + output_config.effort.
+# - Claude 3.7 and Claude 4.0–4.5 use budget-based extended thinking.
+# - Claude 4.7+ and Claude 5+ accept xhigh effort and reject sampling parameters (temperature).
+_ANTHROPIC_ADAPTIVE_THINKING_MODEL_PATTERN = re.compile(
+    r"^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[6-9]|[1-9]\d+)|(?:[5-9]|[1-9]\d+)|latest|preview)(?:$|[-.])"
+)
+_ANTHROPIC_LEGACY_BUDGET_THINKING_MODEL_PATTERN = re.compile(
+    r"^(?:claude-3-7-sonnet(?:$|[-.])|claude-(?:opus|sonnet|haiku)-4(?:$|-(?:[0-5](?:$|[-.])|\d{8}(?:$|[-.]))))"
+)
+_ANTHROPIC_NO_SAMPLING_PARAMS_MODEL_PATTERN = re.compile(
+    r"^claude-(?:opus|sonnet|haiku|fable|mythos)-(?:4-(?:[7-9]|[1-9]\d+)|(?:[5-9]|[1-9]\d+)|latest|preview)(?:$|[-.])"
+)
+_ANTHROPIC_XHIGH_EFFORT_MODEL_PATTERN = _ANTHROPIC_NO_SAMPLING_PARAMS_MODEL_PATTERN
+_ANTHROPIC_MIN_THINKING_BUDGET_TOKENS = 1024
+_ANTHROPIC_LEGACY_THINKING_BUDGETS: dict[str, int] = {
+    "minimal": 1024,
+    "low": 1024,
+    "medium": 2048,
+    "high": 4096,
+    "xhigh": 8192,
+    "max": 16384,
+    "ultra": 16384,
+}
+_ANTHROPIC_LEGACY_SAMPLING_API_VERSION = "2023-06-01"
 _OPENAI_TEMPERATURE_SUPPORTED_MODEL_PREFIXES = ("gpt-5-image",)
 _OPENAI_TEMPERATURE_FILTER_PROVIDERS = {"openai", "litellm"}
 
@@ -229,9 +276,7 @@ def _build_gemini_model(
 ) -> Any:
     from strands.models.gemini import GeminiModel
 
-    model_params = _chat_model_params(config, provider=provider)
-    if config.disable_reasoning and is_gemini_disableable_thinking_model(config.model_id):
-        model_params["thinking_config"] = {"thinking_budget": 0}
+    model_params = _gemini_model_params(config)
     endpoint = well_known_endpoint(EndpointKind.GEMINI)
     # Strands builds a genai.Client from these on every call, so the key is the call's own.
     model = GeminiModel(
@@ -322,23 +367,33 @@ def _build_anthropic_model(
     timeout = _positive_request_timeout(config)
     if timeout is not None:
         client_args["timeout"] = timeout
-    # Pass the call-keyed client directly (fixed address so ANTHROPIC_BASE_URL cannot redirect it)
-    # and pin an initial integer max_tokens so Strands neither creates a throwaway env-keyed client
-    # nor emits its unpinned-default UserWarning before we inspect model_info.limits.
-    client = _CallKeyedAnthropic(**client_args)
     initial_max_tokens = _resolve_anthropic_max_tokens(
         config.model_id,
         config.max_output_tokens,
         None,
     )
+    initial_params, needs_legacy_sampling_header = _anthropic_model_params(
+        config,
+        max_tokens=initial_max_tokens,
+    )
+    if needs_legacy_sampling_header:
+        # anthropic 2.x defaults to API version 2026-10-21, which rejects sampling
+        # parameters (temperature); pin 2023-06-01 when sending temperature to <=4.6 models.
+        client_args["default_headers"] = {
+            "anthropic-version": _ANTHROPIC_LEGACY_SAMPLING_API_VERSION
+        }
+    # Pass the call-keyed client directly (fixed address so ANTHROPIC_BASE_URL cannot redirect it)
+    # and pin an initial integer max_tokens so Strands neither creates a throwaway env-keyed client
+    # nor emits its unpinned-default UserWarning before we inspect model_info.limits.
+    client = _CallKeyedAnthropic(**client_args)
     anthropic_kwargs: dict[str, Any] = {
         "model_id": config.model_id,
         "max_tokens": initial_max_tokens,
         "use_native_token_count": False,
         **model_metadata,
     }
-    if config.disable_reasoning:
-        anthropic_kwargs["params"] = {"thinking": {"type": "disabled"}}
+    if initial_params:
+        anthropic_kwargs["params"] = initial_params
     model = AnthropicModel(client=client, **anthropic_kwargs)
     known_limit = getattr(getattr(model.model_info, "limits", None), "max_output_tokens", None)
     resolved_max_tokens = _resolve_anthropic_max_tokens(
@@ -347,8 +402,46 @@ def _build_anthropic_model(
         known_limit,
     )
     if resolved_max_tokens != initial_max_tokens:
-        model.update_config(model_id=config.model_id, max_tokens=resolved_max_tokens)
+        _apply_resolved_anthropic_limits(
+            model=model,
+            config=config,
+            client_factory=_CallKeyedAnthropic,
+            client_args=client_args,
+            resolved_max_tokens=resolved_max_tokens,
+            initial_params=initial_params,
+            needs_legacy_sampling_header=needs_legacy_sampling_header,
+        )
     return bind_model_keys(model, endpoint, _model_keys(config), provider=_provider, model_id=config.model_id)
+
+
+def _apply_resolved_anthropic_limits(
+    *,
+    model: Any,
+    config: StrandsModelFactoryConfig,
+    client_factory: Any,
+    client_args: dict[str, Any],
+    resolved_max_tokens: int,
+    initial_params: dict[str, Any],
+    needs_legacy_sampling_header: bool,
+) -> None:
+    update_kwargs: dict[str, Any] = {
+        "model_id": config.model_id,
+        "max_tokens": resolved_max_tokens,
+    }
+    if (initial_params.get("thinking") or {}).get("type") == "enabled":
+        resolved_params, resolved_needs_legacy = _anthropic_model_params(
+            config,
+            max_tokens=resolved_max_tokens,
+        )
+        if resolved_needs_legacy and not needs_legacy_sampling_header:
+            updated_client_args = {
+                **client_args,
+                "default_headers": {"anthropic-version": _ANTHROPIC_LEGACY_SAMPLING_API_VERSION},
+            }
+            model.client = client_factory(**updated_client_args)
+        if resolved_params != initial_params:
+            update_kwargs["params"] = resolved_params or None
+    model.update_config(**update_kwargs)
 
 
 def _build_litellm_model(
@@ -600,13 +693,256 @@ def uses_openai_reasoning_summary_transport(
     ) and is_openai_reasoning_model(str(model_id or ""))
 
 
+def _gemini_thinking_level_config(
+    model_id: str,
+    normalized: str,
+    effort: str,
+) -> Optional[dict[str, Any]]:
+    if effort == "none":
+        logger.warning(
+            "event=gemini_reasoning_effort_omitted provider=gemini model_id=%s "
+            "requested_effort=%s reason=cannot_disable_thinking",
+            model_id,
+            effort,
+        )
+        return None
+    level = (
+        ("MINIMAL" if "flash" in normalized else "LOW")
+        if effort == "minimal"
+        else _GEMINI_3_THINKING_LEVELS.get(effort)
+    )
+    if level is None:
+        logger.warning(
+            "event=gemini_reasoning_effort_omitted provider=gemini model_id=%s "
+            "requested_effort=%s reason=unrecognized_effort",
+            model_id,
+            effort,
+        )
+        return None
+    if effort in {"xhigh", "max", "ultra"} or (effort == "minimal" and level != "MINIMAL"):
+        logger.debug(
+            "event=gemini_reasoning_effort_mapped provider=gemini model_id=%s "
+            "requested_effort=%s thinking_level=%s",
+            model_id,
+            effort,
+            level,
+        )
+    return {"thinking_level": level}
+
+
+def _gemini_thinking_budget_config(
+    model_id: str,
+    effort: str,
+) -> Optional[dict[str, Any]]:
+    if effort == "none":
+        if is_gemini_disableable_thinking_model(model_id):
+            return {"thinking_budget": 0}
+        logger.warning(
+            "event=gemini_reasoning_effort_omitted provider=gemini model_id=%s "
+            "requested_effort=%s reason=cannot_disable_thinking",
+            model_id,
+            effort,
+        )
+        return None
+    budget = _GEMINI_25_THINKING_BUDGETS.get(effort)
+    if budget is None:
+        logger.warning(
+            "event=gemini_reasoning_effort_omitted provider=gemini model_id=%s "
+            "requested_effort=%s reason=unrecognized_effort",
+            model_id,
+            effort,
+        )
+        return None
+    return {"thinking_budget": budget}
+
+
+def _gemini_thinking_config(
+    model_id: str,
+    reasoning_effort: str,
+) -> Optional[dict[str, Any]]:
+    """Map UA's ``reasoning_effort`` to a valid ``google.genai.types.ThinkingConfig`` dict."""
+    effort = str(reasoning_effort or "").strip().lower()
+    if not effort:
+        return None
+    normalized = _normalize_model_id_tail(model_id)
+    if _GEMINI_THINKING_LEVEL_MODEL_PATTERN.match(normalized):
+        return _gemini_thinking_level_config(model_id, normalized, effort)
+    if _GEMINI_THINKING_BUDGET_MODEL_PATTERN.match(normalized):
+        return _gemini_thinking_budget_config(model_id, effort)
+    logger.debug(
+        "event=gemini_reasoning_effort_omitted provider=gemini model_id=%s "
+        "requested_effort=%s reason=unsupported_model",
+        model_id,
+        effort,
+    )
+    return None
+
+
+def _gemini_model_params(config: StrandsModelFactoryConfig) -> dict[str, Any]:
+    """Return request parameters accepted by ``google.genai.types.GenerateContentConfig``.
+
+    Never includes raw ``reasoning_effort``, which Pydantic rejects on
+    ``GenerateContentConfig`` with ``Extra inputs are not permitted``.
+    """
+    params: dict[str, Any] = {}
+    if config.temperature is not None:
+        params["temperature"] = config.temperature
+    if config.max_output_tokens is not None and int(config.max_output_tokens) > 0:
+        params["max_output_tokens"] = int(config.max_output_tokens)
+    if config.disable_reasoning:
+        if is_gemini_disableable_thinking_model(config.model_id):
+            params["thinking_config"] = {"thinking_budget": 0}
+    elif config.reasoning_effort:
+        thinking_config = _gemini_thinking_config(config.model_id, config.reasoning_effort)
+        if thinking_config is not None:
+            params["thinking_config"] = thinking_config
+    return params
+
+
+def _resolve_anthropic_adaptive_effort(
+    model_id: str,
+    normalized: str,
+    effort: str,
+) -> Optional[str]:
+    """Map UA's ``reasoning_effort`` to Anthropic's ``output_config.effort`` literal."""
+    if effort in {"low", "medium", "high", "max"}:
+        return effort
+    if effort == "minimal":
+        return "low"
+    if effort == "xhigh":
+        if _ANTHROPIC_XHIGH_EFFORT_MODEL_PATTERN.match(normalized):
+            return "xhigh"
+        logger.warning(
+            "event=anthropic_reasoning_effort_mapped provider=anthropic "
+            "model_id=%s requested_effort=%s resolved_effort=high",
+            model_id,
+            effort,
+        )
+        return "high"
+    if effort == "ultra":
+        logger.warning(
+            "event=anthropic_reasoning_effort_mapped provider=anthropic "
+            "model_id=%s requested_effort=%s resolved_effort=max",
+            model_id,
+            effort,
+        )
+        return "max"
+    logger.warning(
+        "event=anthropic_reasoning_effort_omitted provider=anthropic "
+        "model_id=%s requested_effort=%s reason=unrecognized_effort",
+        model_id,
+        effort,
+    )
+    return None
+
+
+def _anthropic_legacy_thinking_params(
+    model_id: str,
+    effort: str,
+    max_tokens: int,
+) -> tuple[dict[str, Any], bool]:
+    budget = _ANTHROPIC_LEGACY_THINKING_BUDGETS.get(effort)
+    if budget is None:
+        logger.warning(
+            "event=anthropic_reasoning_effort_omitted provider=anthropic "
+            "model_id=%s requested_effort=%s reason=unrecognized_effort",
+            model_id,
+            effort,
+        )
+        return {}, False
+    if max_tokens <= _ANTHROPIC_MIN_THINKING_BUDGET_TOKENS:
+        logger.warning(
+            "event=anthropic_reasoning_effort_omitted provider=anthropic "
+            "model_id=%s requested_effort=%s max_tokens=%s "
+            "reason=max_tokens_too_small_for_thinking_budget",
+            model_id,
+            effort,
+            max_tokens,
+        )
+        return {}, False
+    clamped_budget = min(budget, max_tokens - 1)
+    return (
+        {
+            "thinking": {
+                "type": "enabled",
+                "budget_tokens": max(_ANTHROPIC_MIN_THINKING_BUDGET_TOKENS, clamped_budget),
+            }
+        },
+        True,
+    )
+
+
+def _anthropic_reasoning_params(
+    config: StrandsModelFactoryConfig,
+    normalized: str,
+    max_tokens: int,
+) -> tuple[dict[str, Any], bool]:
+    if config.disable_reasoning:
+        return {"thinking": {"type": "disabled"}}, False
+    if not config.reasoning_effort:
+        return {}, False
+    effort = str(config.reasoning_effort).strip().lower()
+    is_adaptive = _ANTHROPIC_ADAPTIVE_THINKING_MODEL_PATTERN.match(normalized) is not None
+    is_legacy_budget = _ANTHROPIC_LEGACY_BUDGET_THINKING_MODEL_PATTERN.match(normalized) is not None
+    if effort == "none":
+        return ({"thinking": {"type": "disabled"}}, False) if (is_adaptive or is_legacy_budget) else ({}, False)
+    if is_adaptive:
+        mapped_effort = _resolve_anthropic_adaptive_effort(config.model_id, normalized, effort)
+        if mapped_effort is None:
+            return {}, False
+        return (
+            {
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "output_config": {"effort": mapped_effort},
+            },
+            True,
+        )
+    if is_legacy_budget:
+        return _anthropic_legacy_thinking_params(config.model_id, effort, max_tokens)
+    logger.debug(
+        "event=anthropic_reasoning_effort_omitted provider=anthropic "
+        "model_id=%s requested_effort=%s reason=unsupported_model",
+        config.model_id,
+        effort,
+    )
+    return {}, False
+
+
+def _anthropic_model_params(
+    config: StrandsModelFactoryConfig,
+    *,
+    max_tokens: int,
+) -> tuple[dict[str, Any], bool]:
+    """Return native Anthropic ``params`` and whether ``temperature`` requires legacy API version 2023-06-01."""
+    normalized = _normalize_model_id_tail(config.model_id)
+    params, thinking_active = _anthropic_reasoning_params(config, normalized, max_tokens)
+    if config.temperature is None:
+        return params, False
+    if thinking_active:
+        logger.warning(
+            "event=model_parameter_omitted provider=anthropic model_id=%s "
+            "parameter=temperature reason=incompatible_with_anthropic_thinking",
+            config.model_id,
+        )
+        return params, False
+    if _ANTHROPIC_NO_SAMPLING_PARAMS_MODEL_PATTERN.match(normalized):
+        logger.warning(
+            "event=model_parameter_omitted provider=anthropic model_id=%s "
+            "parameter=temperature reason=unsupported_anthropic_model",
+            config.model_id,
+        )
+        return params, False
+    params["temperature"] = config.temperature
+    return params, True
+
+
 def _chat_model_params(config: StrandsModelFactoryConfig, *, provider: str) -> dict[str, Any]:
+    if provider == "gemini":
+        return _gemini_model_params(config)
     params: dict[str, Any] = {}
     _add_supported_temperature(params, config, provider=provider)
     if config.max_output_tokens is not None and int(config.max_output_tokens) > 0:
-        if provider == "gemini":
-            token_parameter = "max_output_tokens"
-        elif _uses_max_completion_tokens(config, provider=provider):
+        if _uses_max_completion_tokens(config, provider=provider):
             token_parameter = "max_completion_tokens"
         else:
             token_parameter = "max_tokens"

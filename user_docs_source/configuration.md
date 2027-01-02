@@ -1588,16 +1588,19 @@ can also be overridden per agent type under
 - `llm.prompt_caching.strategy` (default `"auto"`): selects Strands'
   cache-point placement strategy (`"auto"` or `"anthropic"`).
 - `llm.prompt_caching.ttl` (default `"auto"`): sets cache lifetime (`"auto"`,
-  `"5m"`, or `"1h"`). Cache lifetimes apply to Anthropic, Bedrock, and LiteLLM
-  Claude routes; OpenAI and xAI routes use content-derived cache routing keys
-  only. In `"auto"` mode, interactive team-lead turns use `"1h"` and workers,
-  scheduled runs, and maintenance agents use `"5m"`. Note that on Anthropic
-  and Bedrock, a 1-hour cache write costs more per write than a 5-minute write
-  when interactive turns are spaced more than an hour apart; set `ttl: "5m"`
-  or `enabled: false` if that does not fit your usage. If a route rejects
-  `ttl: "1h"`, the runtime falls back to `"5m"` (and omits `ttl` if `"5m"` is
-  also rejected) for that model in the current process and logs
-  `event=prompt_cache_ttl_rejected`.
+  `"5m"`, or `"1h"`). On Anthropic, Bedrock, and LiteLLM Claude routes in
+  `"auto"` mode, interactive team-lead turns use `"1h"` and workers, scheduled
+  runs, and maintenance agents use `"5m"`. On public `openai` routes in
+  `"auto"` mode, interactive non-scheduled team-lead turns also request 24-hour
+  prompt cache retention (`prompt_cache_retention: "24h"`) alongside the
+  content-derived cache routing key, while workers, scheduled runs, maintenance
+  agents, xAI, OpenAI Codex, and LiteLLM Responses routes send only the routing
+  key. Note that on Anthropic and Bedrock, a 1-hour cache write costs more per
+  write than a 5-minute write when interactive turns are spaced more than an
+  hour apart; set `ttl: "5m"` or `enabled: false` if that does not fit your
+  usage. If a route rejects a TTL or retention setting (`"1h"`, `"5m"`, or
+  `"24h"`), the runtime steps down cleanly (omitting the rejected option) for
+  that model in the current process and logs `event=prompt_cache_ttl_rejected`.
 - `llm.prompt_caching.upkeep_reasoning_effort` (default `"low"`): caps
   reasoning effort on background maintenance calls (conversation compaction,
   turn summaries, and `MemReviewAgent` runs) to `"low"` or `"medium"`, or set
@@ -1739,7 +1742,11 @@ conversation history crosses a clarity ceiling:
 - `agent.conversation_compactor.options.warm_compaction_enabled` (default
   `true`): allows interactive compaction to reuse the live turn's cached prompt
   prefix (with no tool execution) when every turn in the compaction batch was
-  part of that prefix.
+  part of that prefix. Warm compaction matches the live turn's reasoning effort
+  when reusing the same provider and model (while cold compaction keeps the
+  `upkeep_reasoning_effort` cap) and disables trailing message cache writes on
+  cache-point routes so the one-off compaction prompt does not incur an extra
+  cache-write surcharge.
 - `agent.conversation_compactor.options.compaction_timeout_seconds` (default
   `45.0`): total time budget across warm and cold LLM compaction before falling
   back to deterministic heuristic compaction.

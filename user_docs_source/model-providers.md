@@ -26,7 +26,14 @@ The selected provider and model are saved with their model-specific controls:
 
 - `reasoning_effort` is an editable provider-specific hint. Common values are
   `low`, `medium`, `high`, and `max`, but the selected provider decides which
-  values it accepts.
+  values it accepts. On native Google AI (`gemini`), `reasoning_effort` maps to
+  `thinking_config` (`thinking_budget` on Gemini 2.5 models and
+  `thinking_level` on Gemini 3+ models) and is omitted on models without
+  thinking support. On native Anthropic (`anthropic`), `reasoning_effort` maps
+  to adaptive thinking with `output_config.effort` on Claude 4.6+ / 5+ models
+  and budget-based extended thinking on Claude 3.7 / 4.0–4.5 models; sampling
+  `temperature` is omitted when extended thinking is active or on Claude 4.7+
+  models that reject sampling parameters.
 - `context_window_tokens` controls prompt budgeting and compaction and must be
   at least 1024 when set.
 - `supports_image_input`, `supports_audio_input`, and

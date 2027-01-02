@@ -1471,3 +1471,254 @@ def test_stream_with_ttl_fallback_steps_down_1h_to_5m_to_none_and_remembers_5m_r
         ttl="5m",
     )
     assert next_cfg == CacheConfig(strategy="auto", ttl=None)
+
+
+def test_openai_interactive_lead_24h_retention_and_rejection_fallback() -> None:
+    """Interactive OpenAI leads resolve 24h prompt_cache_retention with zero warnings and fall back cleanly on rejection."""
+    from custom_agents.prompt_caching import (
+        fallback_cache_config_for_rejected_ttl,
+        is_ttl_rejected,
+    )
+
+    auto = PromptCachingPolicy(enabled=True, strategy="auto", ttl="auto")
+    explicit_5m = PromptCachingPolicy(enabled=True, strategy="auto", ttl="5m")
+    explicit_1h = PromptCachingPolicy(enabled=True, strategy="auto", ttl="1h")
+    cache_key = "ua-0123456789abcdef-fedcba9876543210"
+
+    # Interactive non-scheduled, non-upkeep team leads on public OpenAI get "24h" under ttl="auto".
+    assert resolve_cache_ttl(auto, is_team_lead=True, provider="openai", model_id="gpt-5") == "24h"
+    assert resolve_cache_ttl(auto, is_team_lead=False, provider="openai", model_id="gpt-5") is None
+    assert resolve_cache_ttl(auto, is_team_lead=True, is_scheduled=True, provider="openai", model_id="gpt-5") is None
+    assert resolve_cache_ttl(auto, is_team_lead=True, is_background_upkeep=True, provider="openai", model_id="gpt-5") is None
+    assert resolve_cache_ttl(auto, is_team_lead=True, is_one_shot=True, provider="openai", model_id="gpt-5") is None
+    assert resolve_cache_ttl(explicit_5m, is_team_lead=True, provider="openai", model_id="gpt-5") is None
+    assert resolve_cache_ttl(explicit_1h, is_team_lead=True, provider="openai", model_id="gpt-5") is None
+
+    # Claude routes keep existing 1h / 5m behavior unchanged.
+    assert resolve_cache_ttl(auto, is_team_lead=True, provider="anthropic", model_id="claude-sonnet-4-6") == "1h"
+    assert resolve_cache_ttl(auto, is_team_lead=False, provider="anthropic", model_id="claude-sonnet-4-6") == "5m"
+
+    # Public OpenAI models emit prompt_cache_retention="24h" with zero Strands warnings.
+    for model_id in ("gpt-5", "gpt-4o", "gpt-5.6-luna", "gpt-6.2-astra"):
+        model = build_strands_model(
+            StrandsModelFactoryConfig(
+                provider="openai",
+                model_id=model_id,
+                model_keys=env_model_keys("sk-test"),
+            )
+        )
+        cc = build_cache_config(
+            provider="openai",
+            model_id=model_id,
+            policy=auto,
+            ttl="24h",
+            cache_key=cache_key,
+            model=model,
+        )
+        assert cc == CacheConfig(cache_key=cache_key, ttl="24h")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            req = clone_model_with_cache_config(model, cc)._format_request(  # noqa: SLF001
+                TWO_BLOCK_MESSAGES,
+                tool_specs=SAMPLE_TOOL_SPECS,
+                system_prompt="System instructions.",
+            )
+        assert not caught, f"Unexpected warnings for openai/{model_id}: {[str(w.message) for w in caught]}"
+        assert req["prompt_cache_key"] == cache_key
+        assert req["prompt_cache_retention"] == "24h"
+
+    # Non-public-OpenAI Responses routes never attach ttl="24h".
+    for provider, model_id, mode in (
+        ("xai", "grok-4.5", "chat_completions"),
+        ("xai-oauth", "grok-4.5", "chat_completions"),
+        ("openai-codex", "gpt-5.4", "chat_completions"),
+        ("litellm", "openai/gpt-5.4", "responses"),
+    ):
+        cc = build_cache_config(
+            provider=provider,
+            model_id=model_id,
+            litellm_api_mode=mode,
+            policy=auto,
+            ttl="24h",
+            cache_key=cache_key,
+        )
+        assert cc == CacheConfig(cache_key=cache_key)
+        assert cc.ttl is None
+
+    # Rejection detection and 24h -> None step-down + memoization.
+    class Fake400(Exception):
+        status_code = 400
+
+    class Fake500(Exception):
+        status_code = 500
+
+    assert is_cache_ttl_rejection_error(
+        Fake400("Unsupported parameter: 'prompt_cache_retention' is not supported with this model.")
+    )
+    assert is_cache_ttl_rejection_error(
+        Fake400("Invalid value '24h' for prompt_cache_retention")
+    )
+    assert not is_cache_ttl_rejection_error(
+        Fake500("Internal server error mentioning prompt_cache_retention")
+    )
+    assert fallback_cache_config_for_rejected_ttl(
+        CacheConfig(cache_key=cache_key, ttl="24h")
+    ) == CacheConfig(cache_key=cache_key, ttl=None)
+
+    seen_ttls: list[str | None] = []
+
+    async def rejects_24h(active_cfg: CacheConfig | None):
+        seen_ttls.append(active_cfg.ttl if active_cfg is not None else None)
+        if active_cfg is not None and active_cfg.ttl == "24h":
+            raise Fake400("Unsupported parameter: 'prompt_cache_retention' is not supported with this model.")
+        yield {"contentBlockDelta": {"delta": {"text": "ok"}}}
+
+    events = asyncio.run(
+        _collect_async_gen(
+            stream_with_ttl_fallback(
+                rejects_24h,
+                provider="openai",
+                model_id="gpt-4o-mini",
+                cache_config=CacheConfig(cache_key=cache_key, ttl="24h"),
+            )
+        )
+    )
+    assert len(events) == 1
+    assert seen_ttls == ["24h", None]
+    assert is_ttl_rejected("openai", "gpt-4o-mini", "24h") is True
+    assert resolve_cache_ttl(auto, is_team_lead=True, provider="openai", model_id="gpt-4o-mini") is None
+    assert build_cache_config(
+        provider="openai",
+        model_id="gpt-4o-mini",
+        policy=auto,
+        ttl="24h",
+        cache_key=cache_key,
+    ) == CacheConfig(cache_key=cache_key, ttl=None)
+
+
+async def _collect_async_gen(gen: Any) -> list[Any]:
+    return [item async for item in gen]
+
+
+def test_warm_compaction_cache_config_keeps_prefix_reads_without_trailing_message_write() -> None:
+    """warm_compaction_cache_config keeps tools+system cache points while disabling message cache writes."""
+    from custom_agents.model_keys import KeySource, ResolvedKey, _CALL_KEYS
+    from custom_agents.prompt_caching import warm_compaction_cache_config
+    from custom_messages.endpoints import EndpointKind
+    from model_providers.endpoints import well_known_endpoint
+
+    assert warm_compaction_cache_config(None) is None
+
+    # 1. Anthropic: system & tools keep cache_control, throwaway compaction user message has NO cache_control.
+    anthropic_model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="anthropic",
+            model_id="claude-sonnet-4-6",
+            model_keys=env_model_keys("sk-ant-test"),
+        )
+    )
+    live_cc = CacheConfig(strategy="auto", ttl="1h")
+    warm_cc = warm_compaction_cache_config(live_cc, model=anthropic_model)
+    assert warm_cc == CacheConfig(strategy="auto", ttl="1h", messages_ttl=False)
+    assert live_cc.messages_ttl is None
+
+    compaction_messages = [
+        {"role": "user", "content": [{"text": "Turn 1 request."}]},
+        {"role": "assistant", "content": [{"text": "Turn 1 answer."}]},
+        {"role": "user", "content": [{"text": "COMPACTION REQUEST — DO NOT CALL ANY TOOL."}]},
+    ]
+    anthropic_endpoint = well_known_endpoint(EndpointKind.ANTHROPIC)
+    token = _CALL_KEYS.set(
+        {
+            anthropic_endpoint.address: ResolvedKey(
+                address=anthropic_endpoint.address,
+                value="sk-ant-test",
+                source=KeySource.ENVIRONMENT,
+                env_var="ANTHROPIC_API_KEY",
+            )
+        }
+    )
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            req = clone_model_with_cache_config(anthropic_model, warm_cc).format_request(
+                compaction_messages,
+                tool_specs=SAMPLE_TOOL_SPECS,
+                system_prompt="Layer 1 + Layer 2 system instructions.",
+            )
+    finally:
+        _CALL_KEYS.reset(token)
+
+    assert not caught
+    assert req["tools"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert req["system"][-1]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    for msg in req["messages"]:
+        for block in msg["content"]:
+            assert "cache_control" not in block
+
+    # 2. Bedrock & LiteLLM Claude: tools+system cached, no message cache points, zero warnings.
+    bedrock_model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="bedrock",
+            model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        )
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        breq = clone_model_with_cache_config(
+            bedrock_model, warm_compaction_cache_config(live_cc, model=bedrock_model)
+        ).format_request(
+            compaction_messages,
+            tool_specs=SAMPLE_TOOL_SPECS,
+            system_prompt_content=[{"text": "System instructions."}],
+        )
+    assert not caught
+    assert any("cachePoint" in tool for tool in breq["toolConfig"]["tools"])
+    assert any("cachePoint" in block for block in breq["system"])
+    for msg in breq["messages"]:
+        assert all("cachePoint" not in block for block in msg["content"])
+
+    # 3. OpenAI routing-key-only model (gpt-5) preserves cache_key+ttl without setting messages_ttl (zero warnings).
+    openai_gpt5 = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="openai",
+            model_id="gpt-5",
+            model_keys=env_model_keys("sk-test"),
+        )
+    )
+    openai_cc = CacheConfig(cache_key="ua-0123456789abcdef-fedcba9876543210", ttl="24h")
+    warm_gpt5_cc = warm_compaction_cache_config(openai_cc, model=openai_gpt5)
+    assert warm_gpt5_cc == openai_cc
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        oreq = clone_model_with_cache_config(openai_gpt5, warm_gpt5_cc)._format_request(  # noqa: SLF001
+            compaction_messages,
+            tool_specs=SAMPLE_TOOL_SPECS,
+            system_prompt="System.",
+        )
+    assert not caught
+    assert oreq["prompt_cache_key"] == openai_cc.cache_key
+    assert oreq["prompt_cache_retention"] == "24h"
+
+    # 4. OpenAI cache-point model (gpt-6.2-astra) sets messages_ttl=False with zero warnings.
+    openai_astra = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="openai",
+            model_id="gpt-6.2-astra",
+            model_keys=env_model_keys("sk-test"),
+        )
+    )
+    warm_astra_cc = warm_compaction_cache_config(openai_cc, model=openai_astra)
+    assert warm_astra_cc == CacheConfig(
+        cache_key=openai_cc.cache_key, ttl="24h", messages_ttl=False
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        areq = clone_model_with_cache_config(openai_astra, warm_astra_cc)._format_request(  # noqa: SLF001
+            compaction_messages,
+            tool_specs=SAMPLE_TOOL_SPECS,
+            system_prompt="System.",
+        )
+    assert not caught
+    assert areq["prompt_cache_retention"] == "24h"
+    assert "prompt_cache_options" not in areq

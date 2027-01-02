@@ -56,9 +56,11 @@ logger = logging.getLogger(__name__)
 PROMPT_CACHE_SCOPE_DOMAIN = b"universal-agents/prompt-cache-scope/v1\n"
 PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY = "prompt_cache_dynamic_trailing_blocks"
 _TTL_TOKEN_RE = re.compile(
-    r"\bttl\b|cache_control\.ttl|cachepoint\.ttl|cache_point\.ttl",
+    r"\bttl\b|cache_control\.ttl|cachepoint\.ttl|cache_point\.ttl|prompt_cache_retention",
     re.IGNORECASE,
 )
+_OPENAI_EXTENDED_RETENTION_TTL = "24h"
+_TRACKED_REJECTABLE_TTLS = frozenset({"1h", "5m", _OPENAI_EXTENDED_RETENTION_TTL})
 
 # Instance attributes that Strands models assign on ``self`` after a rejected request
 # so later calls skip the unsupported provider feature. Scoped per-call shallow clones
@@ -304,7 +306,7 @@ def record_ttl_rejected(provider: str | None, model_id: str | None, rejected_ttl
     """Remember that ``(provider, model_id)`` rejected ``rejected_ttl`` in this process."""
 
     key = _normalized_route_key(provider, model_id)
-    if not key[0] or not key[1] or rejected_ttl not in ("1h", "5m"):
+    if not key[0] or not key[1] or rejected_ttl not in _TRACKED_REJECTABLE_TTLS:
         return
     with _TTL_FALLBACK_LOCK:
         entry = _REJECTED_TTL_BY_ROUTE.setdefault(key, set())
@@ -331,6 +333,10 @@ def _step_down_rejected_ttl(
     model_id: str | None,
     ttl: Optional[str],
 ) -> Optional[str]:
+    if ttl == _OPENAI_EXTENDED_RETENTION_TTL and is_ttl_rejected(
+        provider, model_id, _OPENAI_EXTENDED_RETENTION_TTL
+    ):
+        return None
     if ttl == "1h" and is_ttl_rejected(provider, model_id, "1h"):
         ttl = "5m"
     if ttl == "5m" and is_ttl_rejected(provider, model_id, "5m"):
@@ -348,10 +354,24 @@ def resolve_cache_ttl(
     provider: str | None = None,
     model_id: str | None = None,
 ) -> Optional[str]:
-    """Resolve the Claude-style cache TTL (``'5m'`` or ``'1h'``), or ``None`` when omitted/disabled."""
+    """Resolve provider cache TTL (``'5m'``/``'1h'`` for Claude routes, ``'24h'`` for interactive OpenAI leads), or ``None``."""
 
     resolved_policy = prompt_caching_policy_from_mapping(policy)
     if not resolved_policy.enabled or is_one_shot:
+        return None
+    normalized_provider = (
+        normalize_model_provider(provider) if str(provider or "").strip() else ""
+    )
+    if normalized_provider == "openai":
+        if (
+            resolved_policy.ttl == "auto"
+            and is_team_lead
+            and not is_scheduled
+            and not is_background_upkeep
+        ):
+            return _step_down_rejected_ttl(
+                provider, model_id, _OPENAI_EXTENDED_RETENTION_TTL
+            )
         return None
     if resolved_policy.ttl in ("5m", "1h"):
         ttl = resolved_policy.ttl
@@ -412,6 +432,19 @@ def _litellm_route_accepts_cache_key(*, model_id: str, model: Any = None) -> boo
     return True
 
 
+def _openai_routing_cache_config(
+    *,
+    normalized_provider: str,
+    effective_ttl: Optional[str],
+    cache_key: Optional[str],
+) -> Optional[CacheConfig]:
+    if not cache_key:
+        return None
+    if normalized_provider == "openai" and effective_ttl == _OPENAI_EXTENDED_RETENTION_TTL:
+        return CacheConfig(cache_key=cache_key, ttl=effective_ttl)
+    return CacheConfig(cache_key=cache_key)
+
+
 def build_cache_config(
     *,
     provider: str,
@@ -426,10 +459,11 @@ def build_cache_config(
     """Build a provider-appropriate Strands ``CacheConfig`` with zero unsupported-field warnings.
 
     Anthropic, Bedrock, and LiteLLM Claude cache-point routes receive ``strategy``
-    and ``ttl`` (``'5m'`` or ``'1h'``). OpenAI, OpenAI Codex, xAI, OpenAI Chat
-    fallback, LiteLLM Responses, and LiteLLM OpenAI-compatible routes receive only
-    ``cache_key`` (leaving ``ttl=None`` so Strands does not warn about Claude TTL
-    literals on OpenAI routes).
+    and ``ttl`` (``'5m'`` or ``'1h'``). Public OpenAI routes receive ``cache_key``
+    plus ``ttl='24h'`` when ``ttl == '24h'`` (mapping to ``prompt_cache_retention``
+    without warnings). OpenAI Codex, xAI, OpenAI Chat fallback, LiteLLM Responses,
+    and LiteLLM OpenAI-compatible routes receive only ``cache_key`` (leaving
+    ``ttl=None`` so Strands does not warn about Claude TTL literals on OpenAI routes).
     """
 
     resolved_policy = prompt_caching_policy_from_mapping(policy)
@@ -450,9 +484,11 @@ def build_cache_config(
         normalized_provider == "litellm"
         and normalized_api_mode == LITELLM_API_MODE_RESPONSES
     ):
-        if not cache_key:
-            return None
-        return CacheConfig(cache_key=cache_key)
+        return _openai_routing_cache_config(
+            normalized_provider=normalized_provider,
+            effective_ttl=effective_ttl,
+            cache_key=cache_key,
+        )
 
     if normalized_provider == "litellm":
         if _litellm_route_takes_cache_points(
@@ -472,6 +508,35 @@ def build_cache_config(
     if not cache_key:
         return None
     return CacheConfig(cache_key=cache_key)
+
+
+def warm_compaction_cache_config(
+    cache_config: Optional[CacheConfig],
+    *,
+    model: Any = None,
+) -> Optional[CacheConfig]:
+    """Return a warm-compaction ``CacheConfig`` that reads cached prefixes without writing trailing message entries.
+
+    On cache-point routes (Anthropic, Bedrock, LiteLLM Claude, and OpenAI models
+    whose ``model_info`` supports message cache points), disables the trailing
+    message cache write marker (``messages_ttl=False``) while preserving
+    ``strategy``, ``ttl``, and ``cache_key`` for tools and system prompt reads.
+    On routing-key-only routes where Strands warns on ``messages_ttl``, returns
+    a shallow copy preserving ``cache_key`` and ``ttl``.
+    """
+
+    if cache_config is None:
+        return None
+    if cache_config.cache_key is None:
+        return replace(cache_config, messages_ttl=False)
+    prompt_caching_cap = getattr(
+        getattr(getattr(model, "model_info", None), "capabilities", None),
+        "prompt_caching",
+        None,
+    )
+    if prompt_caching_cap == "cache_points":
+        return replace(cache_config, messages_ttl=False)
+    return copy.copy(cache_config)
 
 
 def _warn_missing_scope_key_once(path: Path | None) -> None:
@@ -681,6 +746,7 @@ def is_cache_ttl_rejection_error(exc: BaseException) -> bool:
                 "not allowed",
                 "extra inputs",
                 "1h",
+                "24h",
             )
         )
         if mentions_ttl and (mentions_cache or mentions_rejection):
@@ -691,7 +757,7 @@ def is_cache_ttl_rejection_error(exc: BaseException) -> bool:
 def fallback_cache_config_for_rejected_ttl(
     cache_config: Optional[CacheConfig],
 ) -> Optional[CacheConfig]:
-    """Step down a rejected cache TTL (``'1h' -> '5m'``, ``'5m' -> None``)."""
+    """Step down a rejected cache TTL (``'1h' -> '5m'``, ``'5m' -> None``, ``'24h' -> None``)."""
 
     if cache_config is None or cache_config.ttl is None:
         return None
@@ -707,7 +773,7 @@ async def stream_with_ttl_fallback(
     model_id: str,
     cache_config: Optional[CacheConfig],
 ) -> AsyncGenerator[Any, None]:
-    """Stream events, stepping down rejected cache TTLs (``'1h' -> '5m' -> None``) before output."""
+    """Stream events, stepping down rejected cache TTLs (``'1h' -> '5m' -> None`` or ``'24h' -> None``) before output."""
 
     active_config = cache_config
     while True:
@@ -726,7 +792,7 @@ async def stream_with_ttl_fallback(
             if fallback is None:
                 raise
             rejected_ttl = active_config.ttl if active_config is not None else None
-            if rejected_ttl in ("1h", "5m"):
+            if rejected_ttl in _TRACKED_REJECTABLE_TTLS:
                 record_ttl_rejected(provider, model_id, rejected_ttl)
             logger.warning(
                 "Provider rejected prompt cache TTL; retrying with fallback TTL. "
@@ -824,4 +890,5 @@ __all__ = [
     "resolve_upkeep_reasoning_effort",
     "stream_with_ttl_fallback",
     "sync_learned_model_state",
+    "warm_compaction_cache_config",
 ]
