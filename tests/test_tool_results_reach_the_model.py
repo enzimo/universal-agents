@@ -16,6 +16,8 @@ from strands.models.model import Model
 from strands.tools.mcp.mcp_agent_tool import MCPAgentTool
 
 from custom_agents import access_runtime
+from custom_agents.context_cache_diagnostics import count_offloaded_tool_events
+from custom_agents.filtered_tool_result_context import FilteredToolResultConversationManager
 from custom_agents.sdk.strands.mcp import BrokeredMCPClient
 from custom_agents.token_estimation import count_text_tokens
 from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader, TaskAwareWorkspaceStorage
@@ -142,12 +144,14 @@ CHINESE = "第一步完成。\n" * 4000
 LOG = "\n".join(f"step {number} went fine" for number in range(4000)) + "\nERROR: disk quota exceeded"
 
 
-def _run_offloader(tmp_path: Path, content: list[dict[str, Any]], *, hygiene: bool = False) -> tuple[Any, Any, _Model]:
+def _run_offloader(
+    tmp_path: Path, content: list[dict[str, Any]], *, hygiene: bool = False, status: str = "success", limit: int = 2000
+) -> tuple[Any, Any, _Model]:
     bind_task("task_large_result")
     model = _Model()
     # Plain lines: the noise filters leave them alone, so only the per-call limit applies.
     offloader = TaskAwareToolResultOffloader(
-        max_tokens_per_call=2000,
+        max_tokens_per_call=limit,
         model=model,
         artifact_root=tmp_path / "tool_results",
         inner_loop_context={"enabled": hygiene},
@@ -157,7 +161,7 @@ def _run_offloader(tmp_path: Path, content: list[dict[str, Any]], *, hygiene: bo
         selected_tool=SimpleNamespace(tool_name="build"),
         tool_use={"name": "build", "toolUseId": "call-1", "input": {}},
         invocation_state={"request_state": {}},
-        result={"toolUseId": "call-1", "status": "error", "content": content},
+        result={"toolUseId": "call-1", "status": status, "content": content},
     )
     offloader._after_tool_call(event)
     return offloader, event, model
@@ -185,7 +189,7 @@ def test_a_large_result_that_cannot_be_saved_is_still_limited(
 
     text, kept_image = event.result["content"]
     payload = json.loads(text["text"])
-    assert (event.result["status"], kept_image) == ("error", IMAGE)
+    assert (event.result["status"], kept_image) == ("success", IMAGE)
     assert count_text_tokens(model, text["text"]) <= 2000
     assert payload["preview"].startswith("step 0 went fine")
     assert payload["preview"].endswith("ERROR: disk quota exceeded")
@@ -211,15 +215,22 @@ def test_the_limit_holds_for_text_as_the_model_gets_it(tmp_path: Path, can_save:
     text.encode("utf-8")  # a lone surrogate would make the provider request fail
 
 
-def test_a_block_saved_before_the_failure_keeps_its_pointer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def disk_fills_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The noise filters can still save single blocks; saving the whole result after them fails."""
+
     def disk_full(*_args: Any, **_kwargs: Any) -> Any:
         raise OSError("disk full")
 
     monkeypatch.setattr(TaskAwareWorkspaceStorage, "store_result", disk_full)
-    page = "<!DOCTYPE html><html><body>" + "<div class='row'><span>cell</span></div>" * 900 + "</body></html>"
-    _, event, _ = _run_offloader(tmp_path, [{"text": page}, {"text": LOG}], hygiene=True)
+
+
+PAGE = "<!DOCTYPE html><html><body>" + "<div class='row'><span>cell</span></div>" * 900 + "</body></html>"
+
+
+@pytest.mark.usefixtures("disk_fills_up")
+def test_a_block_saved_before_the_failure_keeps_its_pointer(tmp_path: Path) -> None:
+    _, event, _ = _run_offloader(tmp_path, [{"text": PAGE}, {"text": LOG}], hygiene=True, limit=6000)
 
     unsaved, page_stub = [json.loads(block["text"]) for block in event.result["content"]]
     assert Path(page_stub["artifact_manifest_path"]).is_file()
@@ -237,3 +248,68 @@ def test_a_failed_save_does_not_mark_a_clean_tool_script_as_external(tmp_path: P
 
     _, tainted, sources = inspect_strands_messages_provenance(messages, trust_durable_for_offloaded_scripts=True)
     assert (tainted, list(sources)) == (False, [])
+
+
+@pytest.mark.usefixtures("disk_fills_up")
+@pytest.mark.parametrize("pages", [15, 200])
+def test_the_limit_holds_with_many_blocks_saved_before_the_failure(tmp_path: Path, pages: int) -> None:
+    _, event, model = _run_offloader(tmp_path, [*[{"text": PAGE}] * pages, {"text": LOG}], hygiene=True, limit=9000)
+
+    [text] = [block["text"] for block in event.result["content"]]
+    payload = json.loads(text)
+    assert count_text_tokens(model, text) <= 9000
+    *paths, last = payload["saved_parts"]
+    if pages == 15:
+        paths.append(last)
+        assert len(paths) == pages
+    else:
+        assert last == f"{pages - len(paths)} more saved parts are not listed"
+    assert paths and all(Path(path).is_file() for path in paths)
+    assert "inspect_tool_result_artifact" in payload["mitigation_hints"][-1]
+
+
+@pytest.mark.parametrize("can_save", [True, False])
+def test_a_large_failed_result_holds_only_text(tmp_path: Path, can_save: bool) -> None:
+    """Anthropic refuses a failed result with a picture, now and in every later call of the conversation."""
+
+    if not can_save:
+        (tmp_path / "tool_results").write_text("a file where the folder should be")
+    _, event, _ = _run_offloader(tmp_path, [{"text": LOG}, IMAGE], status="error")
+
+    assert event.result["status"] == "error"
+    assert [list(block) for block in event.result["content"]] == [["text"]]
+
+
+@pytest.mark.usefixtures("disk_fills_up")
+def test_a_picture_never_becomes_preview_text(tmp_path: Path) -> None:
+    _, event, _ = _run_offloader(tmp_path, [*[{"text": PAGE}] * 15, IMAGE], hygiene=True, limit=6000)
+
+    text, picture = event.result["content"]
+    assert picture == IMAGE and json.loads(text["text"])["preview"] == ""
+
+
+def test_a_lost_result_is_counted_and_never_called_saved_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as broken:
+        broken.setattr(TaskAwareWorkspaceStorage, "store_result", lambda *_a, **_k: (_ for _ in ()).throw(OSError("full")))
+        offloader, event, model = _run_offloader(tmp_path, [{"text": LOG}])
+
+    assert count_offloaded_tool_events(event.invocation_state) == 1
+    [lost] = event.invocation_state["request_state"]["tool_result_budget_events"]
+    assert (lost["saved"], lost["error_type"], lost["tool_name"]) == (False, "OSError", "build")
+
+    # Saving works again, and the context must shrink: twice, because the second replaces the first's text.
+    manager = FilteredToolResultConversationManager(model=model, storage=offloader.storage)
+    messages = [
+        {"role": "assistant", "content": [{"toolUse": {"toolUseId": "call-1", "name": "build", "input": {}}}]},
+        {"role": "user", "content": [{"toolResult": event.result}]},
+    ]
+    for _ in range(2):
+        manager._aggressively_reduce_tool_results(
+            SimpleNamespace(model=model), messages, target_tokens=0, skip_tool_result_ids=set(),
+            preserve_recent=False, require_seen=False,
+        )
+        payload = json.loads(messages[1]["content"][0]["toolResult"]["content"][0]["text"])
+        assert payload["message"].startswith("Only the shortened form of this result was saved")
+        assert Path(payload["artifact_manifest_path"]).is_file()
