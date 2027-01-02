@@ -1041,7 +1041,9 @@ Telegram or Discord channel histories.
       question: it goes to the team lead as an ordinary message in the same
       thread. Sending `"recipient": "lead"` does not close a waiting question;
       that question can still be answered by a later message without `recipient`
-      until it expires or its task ends. The field grants no new authority
+      until it expires or its task ends. Like any ordinary message sent while a
+      request is running, it withdraws change reviews that are open for the
+      sender in that thread. The field grants no new authority
       (same bearer sign-in, thread ownership, slash-command restrictions,
       archived/saved Ask refusals, and never decides an Access Inbox request).
       Omitting `recipient` keeps the default behavior.

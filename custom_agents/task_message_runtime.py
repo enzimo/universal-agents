@@ -1152,6 +1152,40 @@ async def _peer_question_already_handled(self: Any, question_id: str) -> bool:
     return False
 
 
+def _claim_parent_for_task_query_turn(
+    task_manager: Any,
+    parent_task_id: str,
+    now_ts: str,
+) -> Optional[TaskInfo]:
+    """Claim ``parent_task_id`` as ``IN_PROGRESS`` on the task lane before running its query-answer turn.
+
+    Must run on ``task_manager.operations_runtime``. Refuses missing, terminal, or
+    cancelled tasks, and moves ``WAITING`` / ``PAUSED`` / ``ACCEPTED`` parents to
+    ``IN_PROGRESS`` (removing any queued priority-steering entry atomically and
+    claiming the main slot only when the task belongs to ``MAIN_LANE``).
+    """
+
+    current: Optional[TaskInfo] = task_manager.get_task_info(parent_task_id)
+    if current is None or task_manager.is_terminal_state(current.state):
+        return None
+    if current.state in {
+        ProgressState.WAITING,
+        ProgressState.PAUSED,
+        ProgressState.ACCEPTED,
+    }:
+        if not task_manager.update_main_task_state(
+            parent_task_id,
+            ProgressState.IN_PROGRESS,
+            now_ts,
+        ):
+            return None
+        refreshed: Optional[TaskInfo] = task_manager.get_task_info(parent_task_id)
+        return refreshed
+    if task_manager.is_execution_cancelled(parent_task_id):
+        return None
+    return current
+
+
 async def _handle_task_query_message(
     self: Any,
     task_query_msg: TaskQuery,
@@ -1830,13 +1864,14 @@ async def _handle_task_query_for_parent(
                     timestamp=now_ts,
                 )
 
-        if parent_task_info.state in {ProgressState.WAITING, ProgressState.PAUSED}:
-            await self.task_manager.operations_runtime.run(
-                self.task_manager.update_main_task_state,
-                parent_task_id,
-                ProgressState.IN_PROGRESS,
-                now_ts,
-            )
+        claimed_parent_info = await self.task_manager.operations_runtime.run(
+            partial(_claim_parent_for_task_query_turn, self.task_manager),
+            parent_task_id,
+            now_ts,
+        )
+        if claimed_parent_info is None:
+            return
+        parent_task_info = claimed_parent_info
 
         shutdown_cancelled = False
         try:
