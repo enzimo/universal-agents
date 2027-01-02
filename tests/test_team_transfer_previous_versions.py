@@ -47,9 +47,12 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # MCP v1 (v0.10.0) exports have a real upgrade/refusal test in test_team_transfer_integrations.
         if name == "mcp":
             allowed.add(1)
-        # Schedules v11 (v0.10.0), v12, and v13 upgrade to v14 (test_team_transfer_schedules).
+        # Objectives v1 exports upgrade to v2 (test_team_transfer_objectives).
+        if name == "objectives":
+            allowed.add(1)
+        # Schedules v11 (v0.10.0), v12, v13, and v14 upgrade to v15 (test_team_transfer_schedules).
         if name == "schedules":
-            allowed.update({11, 12, 13})
+            allowed.update({11, 12, 13, 14})
         # Settings v30 (v0.10.0) through v40 upgrade to v41 (test_team_transfer_settings).
         if name == "settings":
             allowed.update({30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40})

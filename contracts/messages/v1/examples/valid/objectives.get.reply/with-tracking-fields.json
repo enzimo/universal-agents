@@ -1,0 +1,154 @@
+{
+  "protocol": "1.9",
+  "kind": "objectives.get.reply",
+  "message_id": "01928f3a-7b2c-7904-8000-000000000904",
+  "idempotency_key": "objectives.get.reply:K8ghpJAFDVsIcqUwIUuUtSn0yvxHO9afgzJM-MArF-M",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "agent",
+    "id": "lead",
+    "runtime": "lead-host-1"
+  },
+  "subject": "_INBOX.lead-host-1.f97acc24-19ba-709d-b590-27cffadad8bd",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "objective_id": "objective_dependency_watch",
+    "seen_version": "c8635ed6e3b9cab016c0a9b44d6b911babfda020b6f50b40eb819b559554927f",
+    "objective": {
+      "type": "inline",
+      "value": {
+        "objective_id": "objective_dependency_watch",
+        "title": {
+          "type": "inline",
+          "text": "Track recurring dependency checks"
+        },
+        "desired_outcome": {
+          "type": "inline",
+          "text": "Keep the dependency report current and notify the person about actionable changes."
+        },
+        "why": {
+          "type": "inline",
+          "text": "The person needs to notice changes before the next release."
+        },
+        "status": "active",
+        "horizon": "recurring",
+        "priority": "normal",
+        "completion_policy": "recurring_indefinite",
+        "success_criteria": [
+          {
+            "criterion_id": "criterion_sources_verified",
+            "description": {
+              "type": "inline",
+              "text": "The report lists each affected dependency and its advisory source."
+            },
+            "status": "open",
+            "updated_at": "2026-10-22T04:30:00.000Z"
+          }
+        ],
+        "constraints": [],
+        "non_goals": [],
+        "target_date": "2027-03-31",
+        "needs": [
+          {
+            "need_id": "obj_need_feed",
+            "from_objective_id": "objective_advisory_mirror",
+            "what": "Nightly mirrored advisory index",
+            "needed_by": "2026-11-15",
+            "state": "open",
+            "updated_at": "2026-10-22T04:30:00.000Z"
+          }
+        ],
+        "measurements": [
+          {
+            "measurement_id": "obj_meas_p95",
+            "name": "Check duration p95",
+            "unit": "s",
+            "target": "12.5",
+            "better_direction": "lower",
+            "points": [
+              {
+                "date": "2026-10-21",
+                "value": "14.25",
+                "note": "Baseline scan"
+              }
+            ],
+            "updated_at": "2026-10-22T04:30:00.000Z"
+          }
+        ],
+        "proposals": [
+          {
+            "proposal_id": "obj_prop_cadence",
+            "question": "Should advisory checks run daily or twice weekly?",
+            "options": [
+              {
+                "option_id": "opt_daily",
+                "label": "Daily",
+                "cost": "More background runs",
+                "consequence": "Catches advisories within 24 hours"
+              },
+              {
+                "option_id": "opt_twice_weekly",
+                "label": "Twice weekly",
+                "cost": "Lower background usage",
+                "consequence": "Up to three days between checks"
+              }
+            ],
+            "recommended_option_id": "opt_daily",
+            "state": "open",
+            "created_at": "2026-10-22T04:00:00.000Z",
+            "updated_at": "2026-10-22T04:30:00.000Z"
+          }
+        ],
+        "progress_summary": {
+          "type": "inline",
+          "text": "The initial report is saved; the next run will compare new advisories."
+        },
+        "current_focus": {
+          "type": "inline",
+          "text": "Verify the two advisories added since the previous checkpoint."
+        },
+        "owner_agent_id": "manager_scope:team_example:TeamArchitect",
+        "owner_agent_name": "Team lead",
+        "owner_person": "person_7c1",
+        "team_id": "team_example",
+        "owner_named_agent_type": "TeamArchitect",
+        "root_conversation_id": "conversation_dependency_watch",
+        "created_by_task_id": "task_root_7f",
+        "promoted_from_task_id": "task_root_7f",
+        "current_plan_id": "plan_dependency_watch",
+        "plan_ids": [
+          "plan_dependency_watch"
+        ],
+        "related_task_ids": [
+          "task_root_7f"
+        ],
+        "recovery_task_ids": [],
+        "schedule_links": [],
+        "heartbeat_links": [],
+        "event_log": [],
+        "requires_user_confirmation": false,
+        "created_at": "2026-10-21T04:30:00.000Z",
+        "updated_at": "2026-10-22T04:30:00.000Z"
+      }
+    },
+    "markdown": {
+      "type": "inline",
+      "text": "# Track recurring dependency checks\n\nTarget date: 2027-03-31."
+    }
+  },
+  "causation_id": "f97acc24-19ba-709d-b590-27cffadad8bd",
+  "body_digest": "IB82OeCO8pUAsfE3qwylIlYyLJ06Gwd3B7kyUvvn2HQ",
+  "signature": "bYeefsNP4a7Vn5n0v4bRRR_yZ8mKZnoDeLq6Qg_gOAOgj-qwuShnRjE93t0rjh8M2u4BSz0u386rpfDN3HI1DQ"
+}

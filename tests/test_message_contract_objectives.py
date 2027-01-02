@@ -13,8 +13,22 @@ import rfc8785
 from jsonschema import ValidationError as SchemaValidationError
 
 from custom_agents.objective_work_sessions import _proposal_digest
-from custom_messages.enums import ObjectiveHealthDisposition, RequesterType
-from custom_messages.records.objectives import objective_version
+from custom_messages.contracts.common_v1 import format_decimal_string
+from custom_messages.enums import (
+    ObjectiveHealthDisposition,
+    ObjectiveMeasurementDirection,
+    ObjectiveNeedState,
+    ObjectiveProposalState,
+    RequesterType,
+)
+from custom_messages.records.objectives import (
+    ObjectiveMeasurementPoint,
+    ObjectiveMeasurementRecord,
+    ObjectiveNeedRecord,
+    ObjectiveProposalOption,
+    ObjectiveProposalRecord,
+    objective_version,
+)
 from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import FrameRefused, format_timestamp, sign_frame
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
@@ -73,6 +87,8 @@ def record_payload(value: Any, schema_file: str, schema: dict[str, Any]) -> Any:
             return result
         if node.get("pattern") == schemas["common.schema.json"]["$defs"]["timestamp"]["pattern"]:
             return format_timestamp(datetime.fromisoformat(value))
+        if node.get("pattern") == schemas["common.schema.json"]["$defs"]["decimal_string"]["pattern"]:
+            return format_decimal_string(value)
         return value
 
     return mapped(value, schema_file, schema)
@@ -297,6 +313,187 @@ def test_creation_preserves_structured_criteria_and_runtime_defaults(
     })
 
 
+def test_objective_tracking_fields_survive_get_reply_with_decimal_strings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C10: ObjectiveRecord tracking fields (target_date, needs, measurements with decimal strings, proposals)
+    map cleanly through objectives.get.reply under Protocol 1.9 without skipping any runtime fields."""
+
+    use_signed_contexts(monkeypatch)
+    manager = _manager(tmp_path, policy=True)
+    _, objective = _objective(manager)
+
+    def populate_tracking(obj: Any) -> bool:
+        obj.target_date = "2027-06-30"
+        obj.needs = [
+            ObjectiveNeedRecord(
+                need_id="obj_need_api",
+                from_objective_id="objective_upstream",
+                what="Upstream API contract finalized",
+                needed_by="2027-05-15",
+                state=ObjectiveNeedState.OPEN,
+            )
+        ]
+        obj.measurements = [
+            ObjectiveMeasurementRecord(
+                measurement_id="obj_meas_latency",
+                name="P95 Latency",
+                unit="ms",
+                target=100.0,
+                better_direction=ObjectiveMeasurementDirection.LOWER,
+                points=[
+                    ObjectiveMeasurementPoint(date="2027-02-01", value=118.25, note="Baseline"),
+                    ObjectiveMeasurementPoint(date="2027-02-15", value=0.0),
+                    ObjectiveMeasurementPoint(date="2027-03-01", value=-3.5, note="Delta check"),
+                ],
+            )
+        ]
+        opts = [
+            ObjectiveProposalOption(option_id="opt_a", label="Roll out regionally", cost="1 week", consequence="Lower risk"),
+            ObjectiveProposalOption(option_id="opt_b", label="Roll out globally", cost="2 days", consequence="Faster feedback"),
+        ]
+        obj.proposals = [
+            ObjectiveProposalRecord(
+                proposal_id="obj_prop_rollout",
+                question="Which rollout pace should we use?",
+                options=opts,
+                recommended_option_id="opt_a",
+                state=ObjectiveProposalState.OPEN,
+            ),
+            ObjectiveProposalRecord(
+                proposal_id="obj_prop_done",
+                question="Keep legacy exporter?",
+                options=opts,
+                state=ObjectiveProposalState.ANSWERED,
+                chosen_option_id="opt_b",
+                answer_summary="Approved global cutover in chat.",
+            ),
+        ]
+        return True
+
+    updated = manager.objective_coordinator.change_objective(objective.objective_id, populate_tracking)
+    assert updated is not None
+    wire_obj = _checked_record("objectives.get", "objective", updated.model_dump(mode="json"), {
+        "objective_id": updated.objective_id,
+        "seen_version": objective_version(updated),
+        "markdown": {"type": "inline", "text": manager.objective_coordinator.render_objective_markdown(updated.objective_id)},
+    })
+    assert wire_obj["target_date"] == "2027-06-30"
+    assert wire_obj["needs"][0]["from_objective_id"] == "objective_upstream"
+    assert wire_obj["needs"][0]["needed_by"] == "2027-05-15"
+    meas = wire_obj["measurements"][0]
+    assert meas["target"] == "100"
+    assert [pt["value"] for pt in meas["points"]] == ["118.25", "0", "-3.5"]
+    assert [pt["date"] for pt in meas["points"]] == ["2027-02-01", "2027-02-15", "2027-03-01"]
+    assert len(wire_obj["proposals"]) == 2
+    assert wire_obj["proposals"][1]["chosen_option_id"] == "opt_b"
+
+
+def test_record_ids_and_numbers_match_contract_1_9_at_limits() -> None:
+    """C18: Every id and decimal number accepted by Objective tracking records passes Protocol 1.9
+    wire models and JSON schemas at the limits, while invalid ids (spaces, >128 chars) and values
+    with >8 decimals (like 3e-9) are refused at record validation time."""
+
+    from pydantic import TypeAdapter, ValidationError
+
+    from custom_messages.contracts.common_v1 import format_decimal_string
+    from custom_messages.wire.models import CalendarDate, DecimalString, RecordId
+
+    record_id_adapter = TypeAdapter(RecordId)
+    decimal_adapter = TypeAdapter(DecimalString)
+    date_adapter = TypeAdapter(CalendarDate)
+    record_id_validator = validator("common.schema.json#/$defs/record_id")
+    decimal_validator = validator("common.schema.json#/$defs/decimal_string")
+
+    # Invalid ids (spaces, over 128 chars, leading punctuation) are refused before storage.
+    for bad_id in ("Option A", "a" * 129, "_leading", "-leading", "has/slash", "tab\tid"):
+        with pytest.raises(ValidationError):
+            ObjectiveProposalOption(option_id=bad_id, label="A")
+        with pytest.raises(ValidationError):
+            ObjectiveNeedRecord(need_id=bad_id, from_objective_id="obj_1", what="need")
+        with pytest.raises(ValidationError):
+            ObjectiveNeedRecord(need_id="need_1", from_objective_id=bad_id, what="need")
+        with pytest.raises(ValidationError):
+            ObjectiveMeasurementRecord(measurement_id=bad_id, name="Latency")
+        with pytest.raises(ValidationError):
+            ObjectiveProposalRecord(
+                proposal_id=bad_id,
+                question="Pick?",
+                options=[
+                    ObjectiveProposalOption(option_id="opt_a", label="A"),
+                    ObjectiveProposalOption(option_id="opt_b", label="B"),
+                ],
+            )
+
+    # Boundary valid ids (1 char and exact 128 chars with allowed punctuation) pass both record & 1.9 wire.
+    max_id = "A" + ("0._:@-azAZ" * 13)[:127]
+    assert len(max_id) == 128
+    for valid_id in ("a", "9", max_id, "obj_opt:v1.2@team-1"):
+        opt = ObjectiveProposalOption(option_id=valid_id, label="Valid")
+        need = ObjectiveNeedRecord(need_id=valid_id, from_objective_id=valid_id, what="Valid")
+        meas = ObjectiveMeasurementRecord(measurement_id=valid_id, name="Valid")
+        prop = ObjectiveProposalRecord(
+            proposal_id=valid_id,
+            question="Pick?",
+            options=[opt, ObjectiveProposalOption(option_id="other_opt", label="Other")],
+            recommended_option_id=valid_id,
+        )
+        for stored_id in (opt.option_id, need.need_id, need.from_objective_id, meas.measurement_id, prop.proposal_id):
+            assert record_id_adapter.validate_python(stored_id) == stored_id
+            record_id_validator.validate(stored_id)
+
+    # Tiny values with >8 decimals (like 3e-9) and 9-decimal values are refused instead of collapsing to 0.
+    for bad_num in (3e-9, -3e-9, 1e-9, 0.123456789, "3e-9", "1.123456789"):
+        with pytest.raises(ValidationError):
+            ObjectiveMeasurementPoint(date="2027-01-01", value=bad_num)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            ObjectiveMeasurementRecord(name="Small", target=bad_num)  # type: ignore[arg-type]
+
+    # Boundary valid numbers pass both record & 1.9 decimal_string with exact float round-trip.
+    for valid_num in (0, 0.0, -0.0, 1e-8, -1e-8, 0.12345678, -999999.87654321, 1e15, -1e15, 999999999999999.9):
+        pt = ObjectiveMeasurementPoint(date="2028-02-29", value=valid_num)
+        meas = ObjectiveMeasurementRecord(name="Metric", target=valid_num, points=[pt])
+        wire_val = format_decimal_string(pt.value)
+        wire_target = format_decimal_string(meas.target)
+        assert decimal_adapter.validate_python(wire_val) == wire_val
+        assert decimal_adapter.validate_python(wire_target) == wire_target
+        decimal_validator.validate(wire_val)
+        decimal_validator.validate(wire_target)
+        assert float(wire_val) == pt.value
+        assert float(wire_target) == meas.target
+        assert date_adapter.validate_python(pt.date) == "2028-02-29"
+
+
+def test_wire_calendar_date_refuses_impossible_dates_and_accepts_leap_day() -> None:
+    """C19: Generated CalendarDate and full signed wire frames refuse impossible dates like 2026-02-30
+    and accept real leap-day dates like 2028-02-29."""
+
+    from pydantic import TypeAdapter, ValidationError
+
+    from custom_messages.wire.models import CalendarDate
+
+    adapter = TypeAdapter(CalendarDate)
+    for bad_date in ("2026-02-30", "2026-02-29", "2026-04-31", "2027-11-31"):
+        with pytest.raises(ValidationError):
+            adapter.validate_python(bad_date)
+    assert adapter.validate_python("2028-02-29") == "2028-02-29"
+
+    # Full signed objectives.create frame checked through fixtures.verify.
+    bad_frame = fixtures.example_frame("objectives.create", "full")
+    key = fixtures.private_key(bad_frame["issuer"]["key_id"])
+    bad_frame["protocol"] = "1.9"
+    bad_frame["body"] = {**bad_frame["body"], "target_date": "2026-02-30"}
+    bad_signed = sign_frame(bad_frame, key)
+    with pytest.raises(FrameRefused, match="invalid_body"):
+        fixtures.verify(rfc8785.dumps(bad_signed), bad_signed)
+
+    good_frame = fixtures.example_frame("objectives.create", "full")
+    good_frame["protocol"] = "1.9"
+    good_frame["body"] = {**good_frame["body"], "target_date": "2028-02-29"}
+    good_signed = sign_frame(good_frame, key)
+    fixtures.verify(rfc8785.dumps(good_signed), good_signed)
+
+
 def test_profile_propose_catalog_remove_keep_persisted_records_and_ownership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -460,3 +657,153 @@ def test_profile_catalog_retains_latest_fifty_proposals_and_rejects_expired_acce
     with pytest.raises(PermissionError, match="expired"):
         coordinator.require_profile_proposal(expired.proposal_id, proposal_digest=expired.proposal_digest,
                                              owner_canonical_user_id="objective-user")
+
+
+def test_protocol_1_10_newer_minor_is_parsed_numerically_above_1_9() -> None:
+    """C20: Protocol 1.10 is recognized numerically as newer than 1.9 and unknown optional fields are pruned."""
+
+    from custom_messages.wire import kinds as wire_kinds
+    from custom_messages.wire.spec import newer_minor, protocol_minor
+    from tests import message_contract_support as fixtures
+
+    assert wire_kinds.PROTOCOL == "1.9"
+    assert protocol_minor("1.10") == 10
+    assert newer_minor({"protocol": "1.10"}, "1.9") is True
+    assert newer_minor({"protocol": "1.9"}, "1.9") is False
+    assert newer_minor({"protocol": "1.8"}, "1.9") is False
+
+    frame = fixtures.example_frame("objectives.create", "with-target-date")
+    frame["protocol"] = "1.10"
+    frame["future_envelope_hint"] = "ignored-by-1.9"
+    frame["body"]["future_objective_field"] = "ignored-by-1.9"
+    verified = fixtures.verify(fixtures.resign(frame), frame)
+    assert verified.frame.protocol == "1.10"
+    assert verified.body.target_date == "2027-03-31"
+    assert not hasattr(verified.body, "future_objective_field")
+
+
+def test_protocol_1_8_and_1_9_objectives_interoperability() -> None:
+    """A5: 1.8 and 1.9 hosts interoperate cleanly; no 1.9 field became required and 1.8 ignores additive 1.9 fields."""
+
+    import copy
+    from tests import message_contract_support as fixtures
+
+    # 1. A Protocol 1.8 sender omitting all 1.9 optional fields is accepted by a 1.9 host.
+    for kind, example_name in (
+        ("objectives.list.reply", "ok"),
+        ("objectives.get.reply", "ok"),
+        ("objectives.create", "full"),
+        ("objectives.activate_plan", "full"),
+    ):
+        frame = fixtures.example_frame(kind, example_name)
+        frame["protocol"] = "1.8"
+        verified = fixtures.verify(fixtures.resign(frame), frame)
+        assert verified.frame.protocol == "1.8"
+
+    # 2. A Protocol 1.9 objectives.list.reply with every new optional field validates and signs,
+    #    and when a 1.8 receiver prunes unknown 1.9 optional fields per minor-version rules,
+    #    every 1.8 required & known field remains valid.
+    frame_19 = fixtures.example_frame("objectives.list.reply", "ok")
+    assert frame_19["protocol"] == "1.9"
+    obj_item = frame_19["body"]["objectives"][0]
+    obj_item.update(
+        {
+            "satisfied_at": "2027-03-15T12:00:00.000Z",
+            "target_date": "2027-03-31",
+            "next_scheduled_run": "2027-03-16T09:00:00.000Z",
+            "needs": [
+                {
+                    "need_id": "obj_need_1",
+                    "from_objective_id": "obj_dep_1",
+                    "what": "Schema finalized",
+                    "needed_by": "2027-03-20",
+                    "state": "open",
+                    "updated_at": "2027-03-10T10:00:00.000Z",
+                    "target_missing": True,
+                }
+            ],
+            "measurements": [
+                {
+                    "measurement_id": "obj_meas_1",
+                    "name": "Latency p95",
+                    "unit": "ms",
+                    "target": "100",
+                    "better_direction": "lower",
+                    "points": [
+                        {"date": "2027-03-01", "value": "120.5", "note": "Baseline"},
+                        {"date": "2027-03-10", "value": "98.25"},
+                    ],
+                    "updated_at": "2027-03-10T10:00:00.000Z",
+                }
+            ],
+            "proposals": [
+                {
+                    "proposal_id": "obj_prop_1",
+                    "question": "Which rollout plan?",
+                    "options": [
+                        {
+                            "option_id": "opt_a",
+                            "label": "Canary",
+                            "cost": "1 extra day",
+                            "consequence": "Lower blast radius",
+                        },
+                        {
+                            "option_id": "opt_b",
+                            "label": "All at once",
+                            "cost": "None",
+                            "consequence": "Faster",
+                        },
+                    ],
+                    "recommended_option_id": "opt_a",
+                    "state": "open",
+                    "created_at": "2027-03-10T10:00:00.000Z",
+                    "updated_at": "2027-03-10T10:00:00.000Z",
+                }
+            ],
+        }
+    )
+    if obj_item.get("subgoals"):
+        obj_item["subgoals"][0].update(
+            {
+                "order_index": 0,
+                "depends_on_step_ids": ["step_prev"],
+                "expected_start": "2027-03-01",
+                "expected_end": "2027-03-10",
+                "started_at": "2027-03-01T09:00:00.000Z",
+                "ended_at": "2027-03-09T17:00:00.000Z",
+                "created_at": "2027-02-28T12:00:00.000Z",
+                "updated_at": "2027-03-09T17:00:00.000Z",
+            }
+        )
+    verified_19 = fixtures.verify(fixtures.resign(frame_19), frame_19)
+    assert verified_19.body.objectives[0].target_date == "2027-03-31"
+    assert verified_19.body.objectives[0].measurements[0].points[0].value == "120.5"
+    assert verified_19.body.objectives[0].needs[0].target_missing is True
+
+    # Simulate a 1.8 peer pruning 1.9-only optional keys per protocol 1 additive minor-version rule.
+    pruned_18 = copy.deepcopy(frame_19)
+    pruned_18["protocol"] = "1.8"
+    pruned_obj = pruned_18["body"]["objectives"][0]
+    for added_key in (
+        "satisfied_at",
+        "target_date",
+        "next_scheduled_run",
+        "needs",
+        "measurements",
+        "proposals",
+    ):
+        pruned_obj.pop(added_key, None)
+    for sg in pruned_obj.get("subgoals") or ():
+        for added_sg_key in (
+            "order_index",
+            "depends_on_step_ids",
+            "expected_start",
+            "expected_end",
+            "started_at",
+            "ended_at",
+            "created_at",
+            "updated_at",
+        ):
+            sg.pop(added_sg_key, None)
+    verified_pruned = fixtures.verify(fixtures.resign(pruned_18), pruned_18)
+    assert verified_pruned.body.objectives[0].objective_id == obj_item["objective_id"]

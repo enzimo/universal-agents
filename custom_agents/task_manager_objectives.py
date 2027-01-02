@@ -8,26 +8,82 @@ from storage.task_runtime_state import ObjectiveRuntimeState
 from storage.task_runtime_state import PlanRuntimeState
 from storage.task_runtime_state import TaskRuntimeState
 from storage.task_runtime_state import cache_plan_objective, cache_task_objective
+import contextlib
+import hashlib
+import json
 import logging
 from storage.change_ledger import ChangeRefused
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
-from storage.objective_changes import ObjectiveWriter
+from storage.objective_changes import (
+    ObjectiveWriter,
+    planned_objective_plan_step_dates_update,
+)
 from storage.objective_repository import ObjectiveRepository, ObjectiveView
 from storage.objective_work_repository import ObjectiveWorkRepository
-from custom_agents.task_manager_plans import PlanCoordinator
+from custom_agents.task_manager_plans import PlanCoordinator, advance_step_timestamp
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence
 
 from storage.task_records import TaskInfo
 from custom_agents.task_manager_terminalization import run_fail_task_sync
+from custom_messages.contracts.common_v1 import (
+    CALENDAR_DATE_PATTERN,
+    format_decimal_string,
+    require_record_id,
+    validate_calendar_date,
+    validate_date_range,
+    validate_finite_number,
+)
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ObjectiveCompletionPolicy, ObjectiveCriterionStatus, ObjectiveEventType, ObjectiveHorizon, ObjectivePriority, ObjectiveStatus, PlanStatus, ProgressState, RequesterType, TaskActivityStage, TaskActivityType, TaskHistoryImportance, TaskHistorySource, TaskHistoryType
-from custom_messages.records.objectives import ObjectiveEventRecord, ObjectiveHeartbeatLink, ObjectiveRecord, ObjectiveScheduleLink, ObjectiveSuccessCriterion
-from custom_messages.records.plans import PlanRecord
+from custom_messages.contracts.task_v1 import ExecutionPlanItem, Task
+from custom_messages.enums import (
+    ChangeRefusal,
+    MessageMetaType,
+    ObjectiveCompletionPolicy,
+    ObjectiveCriterionStatus,
+    ObjectiveEventType,
+    ObjectiveHorizon,
+    ObjectiveMeasurementDirection,
+    ObjectiveNeedState,
+    ObjectivePriority,
+    ObjectiveProposalState,
+    ObjectiveStatus,
+    PlanStatus,
+    ProgressState,
+    RequesterType,
+    TaskActivityStage,
+    TaskActivityType,
+    TaskHistoryImportance,
+    TaskHistorySource,
+    TaskHistoryType,
+)
+from custom_messages.records.objectives import (
+    MAX_OBJECTIVE_MEASUREMENT_POINTS,
+    MAX_OBJECTIVE_MEASUREMENTS,
+    MAX_OBJECTIVE_NEEDS,
+    MAX_OBJECTIVE_PROPOSALS,
+    ObjectiveEventRecord,
+    ObjectiveHeartbeatLink,
+    ObjectiveMeasurementPoint,
+    ObjectiveMeasurementRecord,
+    ObjectiveNeedRecord,
+    ObjectiveProposalOption,
+    ObjectiveProposalRecord,
+    ObjectiveRecord,
+    ObjectiveScheduleLink,
+    ObjectiveSuccessCriterion,
+)
+from custom_messages.records.plans import PlanRecord, PlanStepRecord
 from id_generation import new_id
+
+class _UnsetSentinel(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET: Any = _UnsetSentinel.UNSET
 
 
 class ObjectiveSaveFailed(RuntimeError):
@@ -44,6 +100,54 @@ class ObjectiveSaveFailed(RuntimeError):
             "Try again later; if it keeps failing, tell the person."
         )
         self.objective_id = objective_id
+
+
+class ObjectiveReadFailed(RuntimeError):
+    """A required Objective read failed during a safety check (such as need cycle detection, F6)."""
+
+
+def _deterministic_tracking_id(
+    prefix: str,
+    *,
+    writer: Optional[ObjectiveWriter],
+    objective_id: str,
+    content: Dict[str, Any],
+    existing_ids: set[str],
+) -> str:
+    """Derive a stable ID from request identity and content when the caller omitted one (F3).
+
+    Identical retries by the same request after a person's ``use_change`` approval produce the
+    exact same ID, field keys, and planned digest. If the derived ID is already present on the
+    stored record (a distinct deliberate duplicate after an earlier commit), falls back to a
+    fresh ID so uniqueness is preserved.
+    """
+    writer_scope = ""
+    if writer is not None:
+        writer_scope = (
+            f"{writer.team_id}:{writer.writer.kind.value}:"
+            f"{writer.writer.request_id or writer.writer.effective_coordination_id}:"
+            f"{writer.writer.person_id}"
+        )
+    canonical = json.dumps(
+        {"prefix": prefix, "writer": writer_scope, "objective_id": objective_id, "content": content},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    candidate = f"{prefix}_{hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]}"
+    if candidate not in existing_ids:
+        return candidate
+    return new_id(prefix)
+
+
+class ObjectiveTrackingRefused(ValueError):
+    """An Objective tracking mutation was refused by validation or domain rules.
+
+    Subclasses ``ValueError`` for callers expecting input refusals, while
+    staying distinct from Pydantic ``ValidationError`` and other store/load
+    errors so ``_commit_change`` keeps wrapping unexpected failures in
+    ``ObjectiveSaveFailed``.
+    """
 
 
 # Statuses a person set that a task-end review keeps, with the review's
@@ -206,7 +310,7 @@ class ObjectiveCoordinator:
                 expected_version=expected_version,
                 writer=writer,
             )
-        except ChangeRefused:
+        except (ChangeRefused, ObjectiveTrackingRefused):
             raise
         except Exception as exc:
             raise self._save_failed(objective_id, exc) from exc
@@ -300,6 +404,22 @@ class ObjectiveCoordinator:
         except Exception as exc:
             self._logger.error("Failed to load objective %s: %s", objective_id, exc)
             return None
+
+    def _read_objective_record_strict(self, objective_id: str) -> Optional[ObjectiveRecord]:
+        """Read one Objective without swallowing storage errors (returns None only when confirmed missing, F6)."""
+        if not objective_id or not self.operations.objectives_enabled() or not self.identity.owner_agent_id:
+            return None
+        try:
+            return self.objective_repository.get_objective(
+                objective_id,
+                owner_agent_id=self.operations.durable_manager_scope_id(),
+            )
+        except Exception as exc:
+            self._logger.error("Failed to read objective %s during safety check: %s", objective_id, exc)
+            raise ObjectiveReadFailed(
+                f"Could not verify Objective dependencies because Objective '{objective_id}' could not be read. "
+                "Try again shortly."
+            ) from exc
 
     def _get_objective_for_plan_id(self, plan_id: Optional[str]) -> Optional[ObjectiveRecord]:
         if not plan_id or not self.operations.objectives_enabled() or not self.identity.owner_agent_id:
@@ -850,6 +970,7 @@ class ObjectiveCoordinator:
         requires_user_confirmation: bool = False,
         current_focus: Optional[str] = None,
         progress_summary: Optional[str] = None,
+        target_date: Optional[str] = None,
         root_conversation_id: Optional[str] = None,
         user_visible: bool = True,
         writer: Optional[ObjectiveWriter] = None,
@@ -863,6 +984,11 @@ class ObjectiveCoordinator:
             raise ValueError("Objective desired_outcome is required.")
         if not why or not why.strip():
             raise ValueError("Objective why is required.")
+        validated_target_date = (
+            validate_calendar_date(target_date, field_name="target_date")
+            if target_date not in (None, "")
+            else None
+        )
         mode = self._coerce_objective_creation_mode(creation_mode)
         if not task_id:
             raise ValueError("Objective creation requires a source task_id.")
@@ -925,6 +1051,7 @@ class ObjectiveCoordinator:
             non_goals=[str(item).strip() for item in (non_goals or []) if str(item).strip()],
             progress_summary=progress_summary.strip() if progress_summary else None,
             current_focus=current_focus.strip() if current_focus else None,
+            target_date=validated_target_date,
             owner_agent_id=self.operations.durable_manager_scope_id(),
             owner_agent_name=self.identity.owner_agent_name,
             # The source task's person, recorded at admission (TaskInfo).
@@ -1876,6 +2003,1965 @@ class ObjectiveCoordinator:
             timestamp=timestamp,
         )
 
+    def _assert_objective_writable_for_tracking(self, objective: ObjectiveRecord) -> None:
+        if objective.status in self._objective_terminal_statuses() | {ObjectiveStatus.DELETING}:
+            raise ObjectiveTrackingRefused(
+                f"Objective {objective.objective_id} is {objective.status.value} and cannot update tracking fields."
+            )
+
+    def _emit_tracking_updated(
+        self,
+        objective: ObjectiveRecord,
+        *,
+        summary: str,
+        task_id: Optional[str],
+        user_visible: bool,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        compact_details: Dict[str, Any] = {
+            "objective_id": objective.objective_id,
+            "title": objective.title,
+            "status": objective.status.value,
+        }
+        if details:
+            compact_details.update(details)
+        self.operations.emit_activity(
+            activity_type=TaskActivityType.OBJECTIVE_UPDATED,
+            stage=TaskActivityStage.RUNNING,
+            task_id=task_id or (objective.related_task_ids[-1] if objective.related_task_ids else None),
+            summary=summary,
+            detail=objective.progress_summary,
+            user_visible=user_visible,
+            details=compact_details,
+        )
+
+    def set_objective_target_date(
+        self,
+        objective_id: str,
+        target_date: Optional[str],
+        *,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[ObjectiveRecord]:
+        """Set or clear an Objective's expected ``target_date`` (YYYY-MM-DD)."""
+        try:
+            normalized = (
+                validate_calendar_date(target_date, field_name="target_date")
+                if target_date not in (None, "")
+                else None
+            )
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+        outcome = {"changed": False}
+
+        def apply(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            if objective.target_date == normalized:
+                return False
+            objective.target_date = normalized
+            self._append_objective_event(
+                objective,
+                ObjectiveEventType.PROGRESS_UPDATED,
+                (
+                    f"Set target date to {normalized}."
+                    if normalized is not None
+                    else "Cleared target date."
+                ),
+                task_id=task_id,
+                plan_id=plan_id or objective.current_plan_id,
+                user_visible=user_visible,
+                details={"tracking_action": "set_target_date", "target_date": normalized},
+            )
+            outcome["changed"] = True
+            return True
+
+        objective = self._commit_change(
+            objective_id, apply, expected_version=expected_version, writer=writer
+        )
+        if objective is None:
+            return None
+        if outcome["changed"]:
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective target date updated: {objective.title}",
+                task_id=task_id,
+                user_visible=user_visible,
+                details={
+                    "tracking_action": "set_target_date",
+                    "target_date": objective.target_date,
+                },
+            )
+        return objective
+
+    def upsert_objective_need(
+        self,
+        objective_id: str,
+        *,
+        from_objective_id: Any = _UNSET,
+        what: Any = _UNSET,
+        needed_by: Any = _UNSET,
+        state: Any = _UNSET,
+        need_id: Optional[str] = None,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, ObjectiveNeedRecord]]:
+        """Create or update a cross-objective dependency, refusing cycles and foreign/missing targets (C07, C27)."""
+        try:
+            clean_need_id = (
+                require_record_id(need_id, field_name="need_id")
+                if need_id not in (None, "")
+                else None
+            )
+            explicit_from_id: Optional[str] = None
+            if from_objective_id is not _UNSET and from_objective_id is not None:
+                if not isinstance(from_objective_id, str) or not from_objective_id.strip():
+                    raise ObjectiveTrackingRefused("from_objective_id must be a non-empty Objective id.")
+                explicit_from_id = require_record_id(from_objective_id, field_name="from_objective_id")
+            explicit_what: Optional[str] = None
+            if what is not _UNSET and what is not None:
+                if not isinstance(what, str) or not what.strip():
+                    raise ObjectiveTrackingRefused("what must be a non-empty string.")
+                explicit_what = what.strip()
+            explicit_state: Optional[ObjectiveNeedState] = None
+            if state is not _UNSET and state is not None:
+                if isinstance(state, ObjectiveNeedState):
+                    explicit_state = state
+                elif isinstance(state, str) and state.strip():
+                    explicit_state = ObjectiveNeedState(state.strip().lower())
+                else:
+                    raise ObjectiveTrackingRefused("state must be 'open' or 'met'.")
+            needed_by_set = False
+            parsed_needed_by: Optional[str] = None
+            if needed_by is not _UNSET and needed_by is not None:
+                needed_by_set = True
+                parsed_needed_by = (
+                    None
+                    if needed_by == ""
+                    else validate_calendar_date(needed_by, field_name="needed_by")
+                )
+        except ObjectiveTrackingRefused:
+            raise
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+
+        if clean_need_id is None:
+            if explicit_from_id is None:
+                raise ObjectiveTrackingRefused("from_objective_id is required when creating a new need.")
+            if explicit_what is None:
+                raise ObjectiveTrackingRefused("what is required when creating a new need.")
+        if explicit_from_id == objective_id:
+            raise ObjectiveTrackingRefused("An Objective cannot depend on itself.")
+
+        pre_obj = self._get_objective_record(objective_id)
+        if pre_obj is None:
+            return None
+        owner_key = pre_obj.owner_canonical_user_id or "team"
+        lock_team_id = pre_obj.team_id or self.identity.team_id or ""
+        lock_cm = (
+            self.objective_repository.objective_lifecycle_lock(
+                lock_team_id, f"needs_graph:{owner_key}"
+            )
+            if lock_team_id
+            else contextlib.nullcontext()
+        )
+
+        saved_holder: dict[str, Any] = {"need": None, "changed": False}
+        with lock_cm:
+            current_obj = self._read_objective_record_strict(objective_id)
+            if current_obj is None:
+                return None
+            self._assert_objective_writable_for_tracking(current_obj)
+            existing_need: Optional[ObjectiveNeedRecord] = None
+            if clean_need_id is not None:
+                existing_need = next(
+                    (item for item in current_obj.needs if item.need_id == clean_need_id),
+                    None,
+                )
+            if existing_need is None:
+                if clean_need_id is not None and (
+                    explicit_from_id is None or explicit_what is None
+                ):
+                    raise ObjectiveTrackingRefused(
+                        f"Need '{clean_need_id}' was not found on Objective {objective_id}; "
+                        "creating a new need requires both from_objective_id and what."
+                    )
+                if explicit_from_id is None:
+                    raise ObjectiveTrackingRefused(
+                        "from_objective_id is required when creating a new need."
+                    )
+                if explicit_what is None:
+                    raise ObjectiveTrackingRefused(
+                        "what is required when creating a new need."
+                    )
+                resolved_from_id = explicit_from_id
+                resolved_what = explicit_what
+                resolved_needed_by = parsed_needed_by if needed_by_set else None
+                resolved_state = explicit_state or ObjectiveNeedState.OPEN
+                check_target_and_cycle = True
+            else:
+                resolved_from_id = (
+                    explicit_from_id
+                    if explicit_from_id is not None
+                    else existing_need.from_objective_id
+                )
+                resolved_what = (
+                    explicit_what if explicit_what is not None else existing_need.what
+                )
+                resolved_needed_by = (
+                    parsed_needed_by if needed_by_set else existing_need.needed_by
+                )
+                resolved_state = (
+                    explicit_state if explicit_state is not None else existing_need.state
+                )
+                check_target_and_cycle = resolved_from_id != existing_need.from_objective_id
+
+            if resolved_from_id == objective_id:
+                raise ObjectiveTrackingRefused("An Objective cannot depend on itself.")
+            resolved_need_id = clean_need_id or _deterministic_tracking_id(
+                "obj_need",
+                writer=writer,
+                objective_id=objective_id,
+                content={
+                    "from_objective_id": resolved_from_id,
+                    "what": resolved_what,
+                    "needed_by": resolved_needed_by,
+                    "state": resolved_state.value,
+                },
+                existing_ids={n.need_id for n in current_obj.needs},
+            )
+            try:
+                candidate_template = ObjectiveNeedRecord(
+                    need_id=resolved_need_id,
+                    from_objective_id=resolved_from_id,
+                    what=resolved_what,
+                    needed_by=resolved_needed_by,
+                    state=resolved_state,
+                )
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
+
+            if check_target_and_cycle:
+                target_obj = self._read_objective_record_strict(resolved_from_id)
+                same_team = (
+                    not current_obj.team_id
+                    or not (target_obj.team_id if target_obj else None)
+                    or (target_obj is not None and target_obj.team_id == current_obj.team_id)
+                )
+                if (
+                    target_obj is None
+                    or target_obj.status in {ObjectiveStatus.DELETING, ObjectiveStatus.DELETED}
+                    or target_obj.owner_canonical_user_id != current_obj.owner_canonical_user_id
+                    or not same_team
+                ):
+                    raise ObjectiveTrackingRefused(
+                        f"Referenced Objective '{resolved_from_id}' was not found or belongs to another owner."
+                    )
+
+                # Traverse needs directly by objective_id with a visited set so neither
+                # closed/satisfied statuses nor list limits can hide a cycle (C07, F6).
+                visited: set[str] = set()
+                stack: list[str] = [resolved_from_id]
+                while stack:
+                    node_id = stack.pop()
+                    if node_id == objective_id:
+                        raise ObjectiveTrackingRefused(
+                            "Adding this need would create a circular dependency between Objectives."
+                        )
+                    if node_id in visited:
+                        continue
+                    visited.add(node_id)
+                    node = (
+                        target_obj
+                        if node_id == resolved_from_id
+                        else self._read_objective_record_strict(node_id)
+                    )
+                    if node is None:
+                        continue
+                    if node.owner_canonical_user_id != current_obj.owner_canonical_user_id:
+                        continue
+                    if current_obj.team_id and node.team_id and node.team_id != current_obj.team_id:
+                        continue
+                    for dep in node.needs or ():
+                        if dep.from_objective_id not in visited:
+                            stack.append(dep.from_objective_id)
+
+            def apply_need(objective: ObjectiveRecord) -> bool:
+                self._assert_objective_writable_for_tracking(objective)
+                now_ts = datetime.now(timezone.utc).isoformat()
+                existing_idx: Optional[int] = None
+                if clean_need_id is not None:
+                    for idx, existing in enumerate(objective.needs):
+                        if existing.need_id == clean_need_id:
+                            existing_idx = idx
+                            break
+                if existing_idx is None and existing_need is not None:
+                    raise ObjectiveTrackingRefused(
+                        f"Need '{clean_need_id}' was not found on Objective {objective_id}."
+                    )
+                try:
+                    new_record = ObjectiveNeedRecord(
+                        need_id=candidate_template.need_id,
+                        from_objective_id=resolved_from_id,
+                        what=candidate_template.what,
+                        needed_by=resolved_needed_by,
+                        state=resolved_state,
+                        updated_at=now_ts,
+                    )
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
+                if existing_idx is not None:
+                    prev = objective.needs[existing_idx]
+                    if (
+                        prev.from_objective_id == new_record.from_objective_id
+                        and prev.what == new_record.what
+                        and prev.needed_by == new_record.needed_by
+                        and prev.state == new_record.state
+                    ):
+                        saved_holder["need"] = prev
+                        return False
+                    objective.needs[existing_idx] = new_record
+                else:
+                    if len(objective.needs) >= MAX_OBJECTIVE_NEEDS:
+                        raise ObjectiveTrackingRefused(
+                            f"An Objective can record at most {MAX_OBJECTIVE_NEEDS} needs."
+                        )
+                    objective.needs.append(new_record)
+                saved_holder["need"] = new_record
+                saved_holder["changed"] = True
+                self._append_objective_event(
+                    objective,
+                    ObjectiveEventType.PROGRESS_UPDATED,
+                    f"Recorded dependency on {resolved_from_id}: {new_record.what}",
+                    task_id=task_id,
+                    plan_id=plan_id or objective.current_plan_id,
+                    user_visible=user_visible,
+                    details={
+                        "tracking_action": "upsert_need",
+                        "need_id": new_record.need_id,
+                        "from_objective_id": resolved_from_id,
+                        "state": new_record.state.value,
+                    },
+                )
+                return True
+
+            objective = self._commit_change(
+                objective_id, apply_need, expected_version=expected_version, writer=writer
+            )
+        if objective is None or saved_holder["need"] is None:
+            return None
+        if saved_holder["changed"]:
+            saved_need = saved_holder["need"]
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective dependency updated: {objective.title}",
+                task_id=task_id,
+                user_visible=user_visible,
+                details={
+                    "tracking_action": "upsert_need",
+                    "need_id": saved_need.need_id,
+                    "from_objective_id": saved_need.from_objective_id,
+                    "state": saved_need.state.value,
+                },
+            )
+        return objective, saved_holder["need"]
+
+    def remove_objective_need(
+        self,
+        objective_id: str,
+        need_id: str,
+        *,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, ObjectiveNeedRecord]]:
+        """Remove a recorded dependency from an Objective by ``need_id``."""
+        try:
+            clean_need_id = require_record_id(need_id, field_name="need_id")
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+        removed_holder: dict[str, Any] = {"need": None}
+
+        def apply_remove(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            for idx, existing in enumerate(objective.needs):
+                if existing.need_id == clean_need_id:
+                    removed_holder["need"] = objective.needs.pop(idx)
+                    self._append_objective_event(
+                        objective,
+                        ObjectiveEventType.PROGRESS_UPDATED,
+                        f"Removed dependency {clean_need_id}.",
+                        task_id=task_id,
+                        plan_id=plan_id or objective.current_plan_id,
+                        user_visible=user_visible,
+                        details={"tracking_action": "remove_need", "need_id": clean_need_id},
+                    )
+                    return True
+            raise ObjectiveTrackingRefused(
+                f"Need '{clean_need_id}' was not found on Objective {objective_id}."
+            )
+
+        objective = self._commit_change(
+            objective_id, apply_remove, expected_version=expected_version, writer=writer
+        )
+        if objective is None or removed_holder["need"] is None:
+            return None
+        removed_need = removed_holder["need"]
+        self._emit_tracking_updated(
+            objective,
+            summary=f"Objective dependency removed: {objective.title}",
+            task_id=task_id,
+            user_visible=user_visible,
+            details={
+                "tracking_action": "remove_need",
+                "need_id": removed_need.need_id,
+            },
+        )
+        return objective, removed_holder["need"]
+
+    def record_objective_measurement(
+        self,
+        objective_id: str,
+        *,
+        measurement_id: Optional[str] = None,
+        name: Optional[str] = None,
+        unit: Optional[str] = None,
+        change_unit: bool = False,
+        target: Any = _UNSET,
+        better_direction: Optional[ObjectiveMeasurementDirection | str] = None,
+        point_date: Optional[str] = None,
+        point_value: Any = None,
+        point_note: Optional[str] = None,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[
+        tuple[
+            ObjectiveRecord,
+            ObjectiveMeasurementRecord,
+            Optional[ObjectiveMeasurementPoint],
+            int,
+        ]
+    ]:
+        """Create/update a measurement series or record a dated point on an Objective (C04, C22, C26, C28)."""
+        try:
+            clean_id = (
+                require_record_id(measurement_id, field_name="measurement_id")
+                if measurement_id not in (None, "")
+                else None
+            )
+            if clean_id is not None:
+                _, sep, suffix = clean_id.rpartition(":")
+                if sep and CALENDAR_DATE_PATTERN.match(suffix):
+                    raise ObjectiveTrackingRefused(
+                        "measurement_id must not end with ':<YYYY-MM-DD>' because that suffix is reserved for measurement point keys."
+                    )
+            clean_name = name.strip() if isinstance(name, str) and name.strip() else None
+            if clean_id is None and clean_name is None:
+                raise ObjectiveTrackingRefused("Provide measurement_id or name.")
+
+            parsed_direction: Optional[ObjectiveMeasurementDirection] = None
+            if better_direction not in (None, ""):
+                parsed_direction = (
+                    better_direction
+                    if isinstance(better_direction, ObjectiveMeasurementDirection)
+                    else ObjectiveMeasurementDirection(str(better_direction).strip().lower())
+                )
+            parsed_target: Any = _UNSET
+            if target is not _UNSET:
+                parsed_target = (
+                    None
+                    if target in (None, "")
+                    else validate_finite_number(target, field_name="target", allow_none=True)
+                )
+            provided_unit: Optional[str] = None
+            if unit is not None:
+                if not isinstance(unit, str):
+                    raise ObjectiveTrackingRefused("unit must be a string")
+                provided_unit = unit.strip()
+
+            new_point: Optional[ObjectiveMeasurementPoint] = None
+            if point_date not in (None, ""):
+                if point_value is None or point_value == "":
+                    raise ObjectiveTrackingRefused(
+                        "point_value is required when point_date is provided."
+                    )
+                new_point = ObjectiveMeasurementPoint(
+                    date=point_date,
+                    value=point_value,
+                    note=point_note,
+                )
+            elif point_value is not None or (
+                point_note is not None and str(point_note).strip() != ""
+            ):
+                raise ObjectiveTrackingRefused(
+                    "point_date is required when recording a point value or note."
+                )
+        except ObjectiveTrackingRefused:
+            raise
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+
+        state_box: dict[str, Any] = {
+            "measurement": None,
+            "points_thinned": 0,
+            "oldest_kept_date": None,
+            "changed": False,
+        }
+
+        def apply_measurement(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            now_ts = datetime.now(timezone.utc).isoformat()
+            existing_idx: Optional[int] = None
+            if clean_id is not None:
+                for idx, item in enumerate(objective.measurements):
+                    if item.measurement_id == clean_id:
+                        existing_idx = idx
+                        break
+            if existing_idx is None and clean_name is not None:
+                # Look up by name inside the write transaction so two concurrent
+                # requests creating the same named metric merge into one series.
+                name_key = clean_name.lower()
+                for idx, item in enumerate(objective.measurements):
+                    if item.name.strip().lower() == name_key:
+                        if clean_id is not None and item.measurement_id != clean_id:
+                            raise ObjectiveTrackingRefused(
+                                f"Measurement named '{item.name}' already exists with id '{item.measurement_id}'; "
+                                "pass that measurement_id or choose a different name."
+                            )
+                        existing_idx = idx
+                        break
+
+            if existing_idx is None:
+                if clean_name is None:
+                    raise ObjectiveTrackingRefused(
+                        f"Measurement '{clean_id}' was not found; provide name to create a new measurement."
+                    )
+                if len(objective.measurements) >= MAX_OBJECTIVE_MEASUREMENTS:
+                    raise ObjectiveTrackingRefused(
+                        f"An Objective can record at most {MAX_OBJECTIVE_MEASUREMENTS} measurements."
+                    )
+                try:
+                    resolved_measurement_id = clean_id or _deterministic_tracking_id(
+                        "obj_meas",
+                        writer=writer,
+                        objective_id=objective_id,
+                        content={"name": clean_name.lower()},
+                        existing_ids={m.measurement_id for m in objective.measurements},
+                    )
+                    created = ObjectiveMeasurementRecord(
+                        measurement_id=resolved_measurement_id,
+                        name=clean_name,
+                        unit=provided_unit or "",
+                        target=None if parsed_target is _UNSET else parsed_target,
+                        better_direction=parsed_direction or ObjectiveMeasurementDirection.HIGHER,
+                        points=[new_point] if new_point is not None else [],
+                        updated_at=now_ts,
+                    )
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
+                objective.measurements.append(created)
+                state_box["measurement"] = created
+                state_box["points_thinned"] = 0
+                state_box["changed"] = True
+                return True
+
+            existing = objective.measurements[existing_idx]
+            if clean_name is not None and clean_name.lower() != existing.name.strip().lower():
+                for other_idx, other in enumerate(objective.measurements):
+                    if other_idx != existing_idx and other.name.strip().lower() == clean_name.lower():
+                        raise ObjectiveTrackingRefused(
+                            f"Another measurement named '{other.name}' already exists on this Objective."
+                        )
+
+            # C22, C28, C32: verify unit inside the write. Labeling a previously
+            # unitless series ('' -> named) adds a missing label without converting
+            # values; changing or clearing an existing named unit is refused whenever
+            # points exist at other dates or an existing target would be relabeled.
+            stored_unit = existing.unit.strip()
+            next_unit = stored_unit
+            if change_unit:
+                if provided_unit is None:
+                    raise ObjectiveTrackingRefused("Pass unit when change_unit=True.")
+                if provided_unit != stored_unit:
+                    if stored_unit:
+                        other_points = [
+                            pt
+                            for pt in existing.points
+                            if new_point is None or pt.date != new_point.date
+                        ]
+                        if other_points:
+                            raise ObjectiveTrackingRefused(
+                                f"Cannot change unit of measurement '{existing.name}' from "
+                                f"'{stored_unit}' to '{provided_unit or '(none)'}' "
+                                f"while {len(other_points)} point(s) exist at other dates; "
+                                "start a new measurement series under a different name for the new unit "
+                                "so older points are not relabeled without conversion."
+                            )
+                        if existing.target is not None and parsed_target is _UNSET:
+                            raise ObjectiveTrackingRefused(
+                                f"Measurement '{existing.name}' has target {format_decimal_string(existing.target)} "
+                                f"in '{stored_unit}'; pass the converted target (or '' / null to clear target) "
+                                f"when changing unit to '{provided_unit or '(none)'}'."
+                            )
+                    next_unit = provided_unit
+            elif new_point is not None:
+                if stored_unit:
+                    if not provided_unit:
+                        raise ObjectiveTrackingRefused(
+                            f"Measurement '{existing.name}' records values in '{stored_unit}'; "
+                            f"pass unit='{stored_unit}' when adding a point, or start a new series "
+                            "under a different name for a different unit."
+                        )
+                    if provided_unit != stored_unit:
+                        raise ObjectiveTrackingRefused(
+                            f"Measurement '{existing.name}' currently uses unit '{stored_unit}', not '{provided_unit}'. "
+                            f"Convert the value to '{stored_unit}', or start a new series under a different name for '{provided_unit}'."
+                        )
+                elif provided_unit:
+                    raise ObjectiveTrackingRefused(
+                        f"Measurement '{existing.name}' currently has no unit, not '{provided_unit}'. "
+                        "Omit unit to keep it unitless, pass change_unit=True to add a unit label, "
+                        "or start a new series under a different name for a unit."
+                    )
+            elif provided_unit is not None and provided_unit != stored_unit:
+                raise ObjectiveTrackingRefused(
+                    f"Measurement '{existing.name}' currently uses unit '{stored_unit or '(none)'}'. "
+                    "Pass change_unit=True (to label a unitless series or when no points exist at other dates) "
+                    "or start a new series under a different name to change units."
+                )
+
+            next_name = (
+                clean_name
+                if (clean_name is not None and clean_name.lower() != existing.name.strip().lower())
+                else existing.name
+            )
+            next_target = existing.target if parsed_target is _UNSET else parsed_target
+            next_direction = parsed_direction if parsed_direction is not None else existing.better_direction
+            next_points = [p.model_copy(deep=True) for p in existing.points]
+            points_thinned = 0
+            oldest_kept_date: Optional[str] = None
+
+            if new_point is not None:
+                replaced = False
+                for p_idx, existing_pt in enumerate(next_points):
+                    if existing_pt.date == new_point.date:
+                        next_points[p_idx] = new_point
+                        replaced = True
+                        break
+                if not replaced:
+                    if len(next_points) >= MAX_OBJECTIVE_MEASUREMENT_POINTS:
+                        next_points.sort(key=lambda pt: pt.date)
+                        oldest_kept = next_points[0].date
+                        if new_point.date < oldest_kept:
+                            raise ObjectiveTrackingRefused(
+                                f"Point date {new_point.date} is older than the "
+                                f"{MAX_OBJECTIVE_MEASUREMENT_POINTS}-point retention window starting {oldest_kept}."
+                            )
+                        next_points.append(new_point)
+                        next_points.sort(key=lambda pt: pt.date)
+                        points_thinned = len(next_points) - MAX_OBJECTIVE_MEASUREMENT_POINTS
+                        next_points = next_points[-MAX_OBJECTIVE_MEASUREMENT_POINTS:]
+                        oldest_kept_date = next_points[0].date
+                    else:
+                        next_points.append(new_point)
+                        next_points.sort(key=lambda pt: pt.date)
+
+            try:
+                updated = ObjectiveMeasurementRecord(
+                    measurement_id=existing.measurement_id,
+                    name=next_name,
+                    unit=next_unit,
+                    target=next_target,
+                    better_direction=next_direction,
+                    points=next_points,
+                    updated_at=now_ts,
+                )
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
+            unchanged = (
+                existing.name == updated.name
+                and existing.unit == updated.unit
+                and existing.target == updated.target
+                and existing.better_direction == updated.better_direction
+                and [(p.date, p.value, p.note) for p in existing.points]
+                == [(p.date, p.value, p.note) for p in updated.points]
+            )
+            if unchanged:
+                state_box["measurement"] = existing
+                return False
+            objective.measurements[existing_idx] = updated
+            state_box["measurement"] = updated
+            state_box["points_thinned"] = points_thinned
+            state_box["oldest_kept_date"] = oldest_kept_date
+            state_box["changed"] = True
+            # C04: Do not append an event_log entry per measurement point; the change ledger records it.
+            return True
+
+        objective = self._commit_change(
+            objective_id, apply_measurement, expected_version=expected_version, writer=writer
+        )
+        if objective is None or state_box["measurement"] is None:
+            return None
+        saved_measurement: ObjectiveMeasurementRecord = state_box["measurement"]
+        points_thinned = int(state_box["points_thinned"] or 0)
+        if points_thinned > 0:
+            self._logger.info(
+                "Thinned oldest Objective measurement points. "
+                "event=objective_measurement_points_thinned objective_id=%s "
+                "measurement_id=%s points_thinned=%s oldest_kept_date=%s",
+                objective_id,
+                saved_measurement.measurement_id,
+                points_thinned,
+                state_box["oldest_kept_date"],
+            )
+        if state_box["changed"]:
+            meas_details: Dict[str, Any] = {
+                "tracking_action": "record_measurement",
+                "measurement_id": saved_measurement.measurement_id,
+                "name": saved_measurement.name,
+                "unit": saved_measurement.unit,
+                "point_count": len(saved_measurement.points),
+            }
+            if new_point is not None:
+                meas_details["point"] = new_point.model_dump(mode="json")
+            if points_thinned > 0:
+                meas_details["points_thinned"] = points_thinned
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective measurement updated: {saved_measurement.name}",
+                task_id=task_id,
+                user_visible=user_visible,
+                details=meas_details,
+            )
+        return objective, saved_measurement, new_point, points_thinned
+
+    def remove_objective_measurement(
+        self,
+        objective_id: str,
+        *,
+        measurement_id: Optional[str] = None,
+        name: Optional[str] = None,
+        point_date: Optional[str] = None,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, ObjectiveMeasurementRecord]]:
+        """Remove a measurement series, or one point by ``point_date`` (F9), by ``measurement_id`` or ``name``."""
+        try:
+            clean_id = (
+                require_record_id(measurement_id, field_name="measurement_id")
+                if measurement_id not in (None, "")
+                else None
+            )
+            clean_point_date = (
+                validate_calendar_date(point_date, field_name="point_date")
+                if point_date not in (None, "")
+                else None
+            )
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
+        if clean_id is None and clean_name is None:
+            raise ObjectiveTrackingRefused("Provide measurement_id or name.")
+        removed_box: dict[str, Any] = {"measurement": None}
+
+        def apply_remove(objective: ObjectiveRecord) -> bool:
+            self._assert_objective_writable_for_tracking(objective)
+            target_idx: Optional[int] = None
+            if clean_id is not None:
+                for idx, item in enumerate(objective.measurements):
+                    if item.measurement_id == clean_id:
+                        target_idx = idx
+                        break
+            elif clean_name is not None:
+                name_key = clean_name.lower()
+                for idx, item in enumerate(objective.measurements):
+                    if item.name.strip().lower() == name_key:
+                        target_idx = idx
+                        break
+            if target_idx is None:
+                label = clean_id or clean_name
+                raise ObjectiveTrackingRefused(
+                    f"Measurement '{label}' was not found on Objective {objective_id}."
+                )
+            if clean_point_date is None:
+                removed_box["measurement"] = objective.measurements.pop(target_idx)
+                return True
+            existing = objective.measurements[target_idx]
+            remaining_points = [
+                pt.model_copy(deep=True) for pt in existing.points if pt.date != clean_point_date
+            ]
+            if len(remaining_points) == len(existing.points):
+                raise ObjectiveTrackingRefused(
+                    f"Measurement '{existing.name}' has no point recorded for date {clean_point_date}."
+                )
+            now_ts = datetime.now(timezone.utc).isoformat()
+            updated = ObjectiveMeasurementRecord(
+                measurement_id=existing.measurement_id,
+                name=existing.name,
+                unit=existing.unit,
+                target=existing.target,
+                better_direction=existing.better_direction,
+                points=remaining_points,
+                updated_at=now_ts,
+            )
+            objective.measurements[target_idx] = updated
+            removed_box["measurement"] = updated
+            return True
+
+        objective = self._commit_change(
+            objective_id, apply_remove, expected_version=expected_version, writer=writer
+        )
+        if objective is None or removed_box["measurement"] is None:
+            return None
+        target_measurement = removed_box["measurement"]
+        remove_details: Dict[str, Any] = {
+            "tracking_action": "remove_measurement",
+            "measurement_id": target_measurement.measurement_id,
+            "name": target_measurement.name,
+        }
+        if clean_point_date is not None:
+            remove_details["removed_point_date"] = clean_point_date
+            remove_details["point_count"] = len(target_measurement.points)
+            remove_summary = f"Objective measurement point removed: {target_measurement.name} ({clean_point_date})"
+        else:
+            remove_details["series_removed"] = True
+            remove_summary = f"Objective measurement removed: {target_measurement.name}"
+        self._emit_tracking_updated(
+            objective,
+            summary=remove_summary,
+            task_id=task_id,
+            user_visible=user_visible,
+            details=remove_details,
+        )
+        return objective, target_measurement
+
+    def upsert_objective_proposal(
+        self,
+        objective_id: str,
+        *,
+        proposal_id: Optional[str] = None,
+        question: Optional[str] = None,
+        options: Optional[List[Any]] = None,
+        recommended_option_id: Any = _UNSET,
+        state: Optional[ObjectiveProposalState | str] = None,
+        chosen_option_id: Any = _UNSET,
+        answer_summary: Any = _UNSET,
+        expected_version: Optional[str] = None,
+        task_id: Optional[str] = None,
+        plan_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, ObjectiveProposalRecord, Optional[str]]]:
+        """Create or update a conversational proposal on an Objective (never an access decision)."""
+        try:
+            clean_proposal_id = (
+                require_record_id(proposal_id, field_name="proposal_id")
+                if proposal_id not in (None, "")
+                else None
+            )
+            parsed_state: Optional[ObjectiveProposalState] = None
+            if state not in (None, ""):
+                parsed_state = (
+                    state
+                    if isinstance(state, ObjectiveProposalState)
+                    else ObjectiveProposalState(str(state).strip().lower())
+                )
+            parsed_options: Optional[List[ObjectiveProposalOption]] = None
+            explicit_option_ids: Optional[List[Optional[str]]] = None
+            if options is not None:
+                parsed_options = []
+                explicit_option_ids = []
+                seen_opt_ids: set[str] = set()
+                for idx, raw_opt in enumerate(options):
+                    if isinstance(raw_opt, ObjectiveProposalOption):
+                        parsed_options.append(raw_opt)
+                        explicit_option_ids.append(raw_opt.option_id)
+                        seen_opt_ids.add(raw_opt.option_id)
+                    elif isinstance(raw_opt, dict):
+                        opt_dict = dict(raw_opt)
+                        raw_opt_id = opt_dict.get("option_id")
+                        has_explicit_id = raw_opt_id not in (None, "")
+                        if not has_explicit_id:
+                            opt_dict["option_id"] = _deterministic_tracking_id(
+                                "obj_opt",
+                                writer=writer,
+                                objective_id=objective_id,
+                                content={
+                                    "proposal_id": clean_proposal_id or "",
+                                    "question": str(question or "").strip(),
+                                    "index": idx,
+                                    "label": str(opt_dict.get("label") or "").strip(),
+                                    "cost": str(opt_dict.get("cost") or "").strip(),
+                                    "consequence": str(opt_dict.get("consequence") or "").strip(),
+                                },
+                                existing_ids=seen_opt_ids,
+                            )
+                        validated_opt = ObjectiveProposalOption.model_validate(opt_dict)
+                        parsed_options.append(validated_opt)
+                        explicit_option_ids.append(
+                            validated_opt.option_id if has_explicit_id else None
+                        )
+                        seen_opt_ids.add(validated_opt.option_id)
+                    else:
+                        raise ObjectiveTrackingRefused(
+                            "Each proposal option must be a JSON object with at least a label."
+                        )
+        except ObjectiveTrackingRefused:
+            raise
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+
+        result_box: dict[str, Any] = {
+            "proposal": None,
+            "pruned_proposal_id": None,
+            "changed": False,
+        }
+
+        def apply_proposal(objective: ObjectiveRecord) -> bool:
+            now_ts = datetime.now(timezone.utc).isoformat()
+            existing_idx: Optional[int] = None
+            if clean_proposal_id is not None:
+                for idx, item in enumerate(objective.proposals):
+                    if item.proposal_id == clean_proposal_id:
+                        existing_idx = idx
+                        break
+
+            # F7: On a closed (terminal) Objective, allow only withdrawing or
+            # answering an existing open proposal so finished work does not leave
+            # unanswered prompts hanging; refuse new proposals or other edits.
+            if objective.status in self._objective_terminal_statuses():
+                can_close_open = (
+                    existing_idx is not None
+                    and objective.proposals[existing_idx].state == ObjectiveProposalState.OPEN
+                    and parsed_state in {ObjectiveProposalState.WITHDRAWN, ObjectiveProposalState.ANSWERED}
+                    and question in (None, "")
+                    and parsed_options is None
+                    and recommended_option_id is _UNSET
+                )
+                if not can_close_open:
+                    self._assert_objective_writable_for_tracking(objective)
+            else:
+                self._assert_objective_writable_for_tracking(objective)
+
+            if existing_idx is None:
+                if clean_proposal_id is not None and (
+                    not question or not str(question).strip() or not parsed_options
+                ):
+                    raise ObjectiveTrackingRefused(
+                        f"Proposal '{clean_proposal_id}' was not found on Objective {objective_id}; "
+                        "creating a new proposal requires both question and options (2 to 4 options)."
+                    )
+                if not question or not str(question).strip():
+                    raise ObjectiveTrackingRefused(
+                        "question is required when creating a new proposal."
+                    )
+                if not parsed_options:
+                    raise ObjectiveTrackingRefused(
+                        "options are required when creating a new proposal (2 to 4 options)."
+                    )
+                next_state = parsed_state or ObjectiveProposalState.OPEN
+                next_rec = (
+                    None
+                    if recommended_option_id is _UNSET or recommended_option_id in (None, "")
+                    else str(recommended_option_id).strip()
+                )
+                next_chosen = (
+                    None
+                    if chosen_option_id is _UNSET or chosen_option_id in (None, "")
+                    else str(chosen_option_id).strip()
+                )
+                next_answer = (
+                    None
+                    if answer_summary is _UNSET or answer_summary in (None, "")
+                    else str(answer_summary).strip()
+                )
+                resolved_proposal_id = clean_proposal_id or _deterministic_tracking_id(
+                    "obj_prop",
+                    writer=writer,
+                    objective_id=objective_id,
+                    content={
+                        "question": str(question).strip(),
+                        "options": [
+                            [o.option_id, o.label, o.cost, o.consequence]
+                            for o in parsed_options
+                        ],
+                        "recommended_option_id": next_rec,
+                        "state": next_state.value,
+                        "chosen_option_id": next_chosen,
+                        "answer_summary": next_answer,
+                    },
+                    existing_ids={p.proposal_id for p in objective.proposals},
+                )
+                try:
+                    created = ObjectiveProposalRecord(
+                        proposal_id=resolved_proposal_id,
+                        question=question,
+                        options=parsed_options,
+                        recommended_option_id=next_rec,
+                        state=next_state,
+                        chosen_option_id=next_chosen,
+                        answer_summary=next_answer,
+                        created_at=now_ts,
+                        updated_at=now_ts,
+                    )
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
+                # F8 + C55: Repeating an open new-proposal call with the same
+                # question returns the existing open proposal silently only when
+                # its options and recommendation also match. Otherwise refuse
+                # and name the open proposal_id so callers pass it to edit it.
+                if clean_proposal_id is None and next_state == ObjectiveProposalState.OPEN:
+                    norm_q = " ".join(str(created.question).strip().lower().split())
+                    for existing_prop in objective.proposals:
+                        if (
+                            existing_prop.state == ObjectiveProposalState.OPEN
+                            and " ".join(str(existing_prop.question).strip().lower().split()) == norm_q
+                        ):
+                            same_options = (
+                                len(existing_prop.options) == len(created.options)
+                                and all(
+                                    (old.label, old.cost, old.consequence)
+                                    == (new.label, new.cost, new.consequence)
+                                    and (
+                                        exp_id is None
+                                        or old.option_id == exp_id
+                                    )
+                                    for old, new, exp_id in zip(
+                                        existing_prop.options,
+                                        created.options,
+                                        explicit_option_ids or [None] * len(created.options),
+                                    )
+                                )
+                            )
+                            same_rec = existing_prop.recommended_option_id == created.recommended_option_id
+                            if same_options and same_rec:
+                                result_box["proposal"] = existing_prop
+                                return False
+                            raise ObjectiveTrackingRefused(
+                                f"An open proposal '{existing_prop.proposal_id}' already asks this question "
+                                "with different options or recommendation. Pass "
+                                f"proposal_id='{existing_prop.proposal_id}' to change that choice."
+                            )
+                if len(objective.proposals) >= MAX_OBJECTIVE_PROPOSALS:
+                    closed = [
+                        p
+                        for p in objective.proposals
+                        if p.state in {ObjectiveProposalState.ANSWERED, ObjectiveProposalState.WITHDRAWN}
+                    ]
+                    if not closed:
+                        raise ObjectiveTrackingRefused(
+                            f"An Objective can have at most {MAX_OBJECTIVE_PROPOSALS} proposals and all "
+                            f"{MAX_OBJECTIVE_PROPOSALS} are open. Answer or withdraw an existing proposal first."
+                        )
+                    oldest_closed = min(
+                        closed, key=lambda p: (p.updated_at, p.created_at, p.proposal_id)
+                    )
+                    objective.proposals = [
+                        p for p in objective.proposals if p.proposal_id != oldest_closed.proposal_id
+                    ]
+                    result_box["pruned_proposal_id"] = oldest_closed.proposal_id
+                objective.proposals.append(created)
+                result_box["proposal"] = created
+                result_box["changed"] = True
+                self._append_objective_event(
+                    objective,
+                    ObjectiveEventType.PROGRESS_UPDATED,
+                    f"Recorded proposal ({created.state.value}): {created.question}",
+                    task_id=task_id,
+                    plan_id=plan_id or objective.current_plan_id,
+                    user_visible=user_visible,
+                    details={
+                        "tracking_action": "upsert_proposal",
+                        "proposal_id": created.proposal_id,
+                        "state": created.state.value,
+                    },
+                )
+                return True
+
+            existing = objective.proposals[existing_idx]
+            next_state = parsed_state if parsed_state is not None else existing.state
+            next_question = question if question not in (None, "") else existing.question
+            next_options = (
+                parsed_options
+                if parsed_options is not None
+                else [opt.model_copy(deep=True) for opt in existing.options]
+            )
+            next_rec = (
+                existing.recommended_option_id
+                if recommended_option_id is _UNSET
+                else (
+                    None
+                    if recommended_option_id in (None, "")
+                    else str(recommended_option_id).strip()
+                )
+            )
+            if next_state in {ObjectiveProposalState.OPEN, ObjectiveProposalState.WITHDRAWN}:
+                if chosen_option_id is not _UNSET and chosen_option_id not in (None, ""):
+                    raise ObjectiveTrackingRefused(
+                        "chosen_option_id is only allowed when proposal state is 'answered'."
+                    )
+                next_chosen = None
+                if next_state == ObjectiveProposalState.OPEN and answer_summary is _UNSET:
+                    next_answer = None
+                elif answer_summary is _UNSET:
+                    next_answer = existing.answer_summary
+                else:
+                    next_answer = (
+                        None if answer_summary in (None, "") else str(answer_summary).strip()
+                    )
+            else:
+                next_chosen = (
+                    existing.chosen_option_id
+                    if chosen_option_id is _UNSET
+                    else (
+                        None
+                        if chosen_option_id in (None, "")
+                        else str(chosen_option_id).strip()
+                    )
+                )
+                next_answer = (
+                    existing.answer_summary
+                    if answer_summary is _UNSET
+                    else (
+                        None if answer_summary in (None, "") else str(answer_summary).strip()
+                    )
+                )
+
+            try:
+                updated = ObjectiveProposalRecord(
+                    proposal_id=existing.proposal_id,
+                    question=next_question,
+                    options=next_options,
+                    recommended_option_id=next_rec,
+                    state=next_state,
+                    chosen_option_id=next_chosen,
+                    answer_summary=next_answer,
+                    created_at=existing.created_at,
+                    updated_at=now_ts,
+                )
+            except ValueError as exc:
+                raise ObjectiveTrackingRefused(str(exc)) from exc
+            unchanged = (
+                existing.question == updated.question
+                and existing.recommended_option_id == updated.recommended_option_id
+                and existing.state == updated.state
+                and existing.chosen_option_id == updated.chosen_option_id
+                and existing.answer_summary == updated.answer_summary
+                and [(o.option_id, o.label, o.cost, o.consequence) for o in existing.options]
+                == [(o.option_id, o.label, o.cost, o.consequence) for o in updated.options]
+            )
+            if unchanged:
+                result_box["proposal"] = existing
+                return False
+            objective.proposals[existing_idx] = updated
+            result_box["proposal"] = updated
+            result_box["changed"] = True
+            self._append_objective_event(
+                objective,
+                ObjectiveEventType.PROGRESS_UPDATED,
+                f"Updated proposal ({updated.state.value}): {updated.question}",
+                task_id=task_id,
+                plan_id=plan_id or objective.current_plan_id,
+                user_visible=user_visible,
+                details={
+                    "tracking_action": "upsert_proposal",
+                    "proposal_id": updated.proposal_id,
+                    "state": updated.state.value,
+                },
+            )
+            return True
+
+        objective = self._commit_change(
+            objective_id, apply_proposal, expected_version=expected_version, writer=writer
+        )
+        if objective is None or result_box["proposal"] is None:
+            return None
+        pruned_id: Optional[str] = result_box["pruned_proposal_id"]
+        if pruned_id:
+            self._logger.info(
+                "Pruned oldest closed Objective proposal to stay within limit. "
+                "event=objective_proposal_pruned objective_id=%s pruned_proposal_id=%s",
+                objective_id,
+                pruned_id,
+            )
+        if result_box["changed"]:
+            saved_proposal = result_box["proposal"]
+            prop_details: Dict[str, Any] = {
+                "tracking_action": "upsert_proposal",
+                "proposal_id": saved_proposal.proposal_id,
+                "state": saved_proposal.state.value,
+            }
+            if saved_proposal.chosen_option_id:
+                prop_details["chosen_option_id"] = saved_proposal.chosen_option_id
+            if pruned_id:
+                prop_details["pruned_proposal_id"] = pruned_id
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective proposal updated: {objective.title}",
+                task_id=task_id,
+                user_visible=user_visible,
+                details=prop_details,
+            )
+        return objective, result_box["proposal"], pruned_id
+
+    @staticmethod
+    def _parse_step_date_args(
+        *,
+        step_id: Optional[str],
+        step_order: Optional[int],
+        expected_start: Optional[str],
+        expected_end: Optional[str],
+        expected_step_updated_at: Optional[str],
+    ) -> tuple[str, Optional[int], Optional[str], Optional[str], Optional[str]]:
+        step_id_clean = str(step_id).strip() if step_id is not None else ""
+        if step_order is not None:
+            if isinstance(step_order, bool) or not isinstance(step_order, int) or step_order < 0:
+                raise ObjectiveTrackingRefused("step_order must be a non-negative integer.")
+        if not step_id_clean and step_order is None:
+            raise ObjectiveTrackingRefused("Provide step_id or step_order to identify which step to update.")
+        if expected_start is None and expected_end is None:
+            raise ObjectiveTrackingRefused(
+                "Provide expected_start, expected_end, or both (pass an empty string to clear a date)."
+            )
+        expected_ts_clean: Optional[str] = None
+        if expected_step_updated_at is not None:
+            if not isinstance(expected_step_updated_at, str):
+                raise ObjectiveTrackingRefused("expected_step_updated_at must be a string timestamp.")
+            stripped_ts = expected_step_updated_at.strip()
+            if stripped_ts:
+                expected_ts_clean = stripped_ts
+        try:
+            parsed_start = (
+                None
+                if expected_start in (None, "")
+                else validate_calendar_date(expected_start, field_name="expected_start")
+            )
+            parsed_end = (
+                None
+                if expected_end in (None, "")
+                else validate_calendar_date(expected_end, field_name="expected_end")
+            )
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+        return step_id_clean, step_order, parsed_start, parsed_end, expected_ts_clean
+
+    @staticmethod
+    def _step_item_summary(
+        target_item: ExecutionPlanItem,
+        target_index: int,
+        items: Sequence[ExecutionPlanItem],
+    ) -> Dict[str, Any]:
+        return {
+            "step": {
+                "step_id": target_item.step_id,
+                "order_index": target_index,
+                "title": target_item.title,
+                "status": target_item.status.value,
+                "expected_start": target_item.expected_start,
+                "expected_end": target_item.expected_end,
+                "started_at": target_item.started_at,
+                "ended_at": target_item.ended_at,
+                "updated_at": target_item.updated_at,
+            },
+            "steps": [
+                {
+                    "step_id": item.step_id,
+                    "order_index": idx,
+                    "title": item.title,
+                    "expected_start": item.expected_start,
+                    "expected_end": item.expected_end,
+                    "updated_at": item.updated_at,
+                }
+                for idx, item in enumerate(items)
+            ],
+        }
+
+    @staticmethod
+    def _resolve_step_date_change(
+        step: PlanStepRecord | ExecutionPlanItem,
+        *,
+        expected_start: Optional[str],
+        expected_end: Optional[str],
+        parsed_start: Optional[str],
+        parsed_end: Optional[str],
+        expected_ts_clean: Optional[str],
+        objective_id: str,
+        plan_id: str,
+    ) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], bool]:
+        """Compute old/new step dates, check range and optimistic step timestamp."""
+        old_start = step.expected_start
+        old_end = step.expected_end
+        new_start = old_start if expected_start is None else parsed_start
+        new_end = old_end if expected_end is None else parsed_end
+        try:
+            validate_date_range(new_start, new_end)
+        except ValueError as exc:
+            raise ObjectiveTrackingRefused(str(exc)) from exc
+        changed = new_start != old_start or new_end != old_end
+        if (
+            changed
+            and expected_ts_clean is not None
+            and str(step.updated_at or "").strip() != expected_ts_clean
+        ):
+            raise ChangeRefused(
+                ChangeRefusal.CHANGED_SINCE_READ,
+                f"Plan step '{step.step_id}' changed since you read it, so nothing was changed. "
+                "Read it again, check that your change still fits, and pass its new step timestamp.",
+                {
+                    "objective_id": objective_id,
+                    "plan_id": plan_id,
+                    "step_id": step.step_id,
+                },
+            )
+        return old_start, old_end, new_start, new_end, changed
+
+    def _append_step_dates_event(
+        self,
+        objective: ObjectiveRecord,
+        *,
+        plan_id: str,
+        step_id: str,
+        step_title: str,
+        old_expected_start: Optional[str],
+        old_expected_end: Optional[str],
+        new_expected_start: Optional[str],
+        new_expected_end: Optional[str],
+        task_id: Optional[str],
+        user_visible: bool,
+    ) -> ObjectiveEventRecord:
+        """Append the Objective event recording a plan step's date update."""
+        return self._append_objective_event(
+            objective,
+            ObjectiveEventType.PROGRESS_UPDATED,
+            (
+                f"Updated plan step '{step_title}' dates to "
+                f"expected_start={new_expected_start or '(none)'}, "
+                f"expected_end={new_expected_end or '(none)'}."
+            ),
+            task_id=task_id,
+            plan_id=plan_id,
+            user_visible=user_visible,
+            details={
+                "tracking_action": "set_step_dates",
+                "plan_id": plan_id,
+                "step_id": step_id,
+                "old_expected_start": old_expected_start,
+                "old_expected_end": old_expected_end,
+                "expected_start": new_expected_start,
+                "expected_end": new_expected_end,
+            },
+        )
+
+    @staticmethod
+    def _apply_plan_store_step_dates(
+        plan: PlanRecord,
+        *,
+        step_id_clean: str,
+        step_order: Optional[int],
+        expected_start: Optional[str],
+        expected_end: Optional[str],
+        parsed_start: Optional[str],
+        parsed_end: Optional[str],
+        expected_ts_clean: Optional[str],
+        objective_id: str,
+    ) -> tuple[PlanRecord, Dict[str, Any]]:
+        """Validate and apply step dates onto a deep copy of ``plan`` in the plan store."""
+        updated_plan = plan.model_copy(deep=True)
+        base_ts = datetime.now(timezone.utc).isoformat()
+        plan_id = updated_plan.plan_id
+
+        if updated_plan.plan_steps:
+            ordered_steps = sorted(updated_plan.plan_steps, key=lambda item: item.order_index)
+            target_step: Optional[PlanStepRecord] = None
+            if step_id_clean:
+                target_step = next(
+                    (step for step in ordered_steps if step.step_id == step_id_clean),
+                    None,
+                )
+                if target_step is None:
+                    raise ObjectiveTrackingRefused(
+                        f"Plan step '{step_id_clean}' was not found on plan '{plan_id}'."
+                    )
+                if step_order is not None and target_step.order_index != step_order:
+                    raise ObjectiveTrackingRefused(
+                        f"step_id '{step_id_clean}' has order_index {target_step.order_index}, not {step_order}."
+                    )
+            else:
+                target_step = next(
+                    (step for step in ordered_steps if step.order_index == step_order),
+                    None,
+                )
+                if target_step is None:
+                    raise ObjectiveTrackingRefused(
+                        f"Plan step at order_index {step_order} was not found on plan '{plan_id}' "
+                        f"(valid range: 0..{len(ordered_steps) - 1})."
+                    )
+            old_start, old_end, new_start, new_end, changed = (
+                ObjectiveCoordinator._resolve_step_date_change(
+                    target_step,
+                    expected_start=expected_start,
+                    expected_end=expected_end,
+                    parsed_start=parsed_start,
+                    parsed_end=parsed_end,
+                    expected_ts_clean=expected_ts_clean,
+                    objective_id=objective_id,
+                    plan_id=plan_id,
+                )
+            )
+            effective_ts = (
+                advance_step_timestamp(base_ts, target_step.updated_at)
+                if changed
+                else target_step.updated_at
+            )
+            if changed:
+                target_step.expected_start = new_start
+                target_step.expected_end = new_end
+                target_step.updated_at = effective_ts
+                updated_plan.updated_at = effective_ts
+            return updated_plan, {
+                "changed": changed,
+                "step_id": target_step.step_id,
+                "step_title": target_step.title,
+                "old_expected_start": old_start,
+                "old_expected_end": old_end,
+                "new_expected_start": target_step.expected_start,
+                "new_expected_end": target_step.expected_end,
+                "summary": {
+                    "step": {
+                        "step_id": target_step.step_id,
+                        "order_index": target_step.order_index,
+                        "title": target_step.title,
+                        "status": target_step.status.value,
+                        "expected_start": target_step.expected_start,
+                        "expected_end": target_step.expected_end,
+                        "started_at": target_step.started_at,
+                        "ended_at": target_step.ended_at,
+                        "updated_at": target_step.updated_at,
+                    },
+                    "steps": [
+                        {
+                            "step_id": s.step_id,
+                            "order_index": s.order_index,
+                            "title": s.title,
+                            "expected_start": s.expected_start,
+                            "expected_end": s.expected_end,
+                            "updated_at": s.updated_at,
+                        }
+                        for s in ordered_steps
+                    ],
+                },
+            }
+
+        if updated_plan.plan_items:
+            target_index: Optional[int] = None
+            if step_id_clean:
+                for idx, item in enumerate(updated_plan.plan_items):
+                    if item.step_id == step_id_clean:
+                        target_index = idx
+                        break
+                if target_index is None:
+                    raise ObjectiveTrackingRefused(
+                        f"Plan item '{step_id_clean}' was not found on plan '{plan_id}'."
+                    )
+                if step_order is not None and target_index != step_order:
+                    raise ObjectiveTrackingRefused(
+                        f"step_id '{step_id_clean}' has order_index {target_index}, not {step_order}."
+                    )
+            else:
+                assert step_order is not None
+                if step_order >= len(updated_plan.plan_items):
+                    raise ObjectiveTrackingRefused(
+                        f"Plan item at order_index {step_order} was not found on plan '{plan_id}' "
+                        f"(valid range: 0..{len(updated_plan.plan_items) - 1})."
+                    )
+                target_index = step_order
+            target_item = updated_plan.plan_items[target_index]
+            old_start, old_end, new_start, new_end, changed = (
+                ObjectiveCoordinator._resolve_step_date_change(
+                    target_item,
+                    expected_start=expected_start,
+                    expected_end=expected_end,
+                    parsed_start=parsed_start,
+                    parsed_end=parsed_end,
+                    expected_ts_clean=expected_ts_clean,
+                    objective_id=objective_id,
+                    plan_id=plan_id,
+                )
+            )
+            effective_ts = (
+                advance_step_timestamp(base_ts, target_item.updated_at)
+                if changed
+                else target_item.updated_at
+            )
+            if changed:
+                target_item.expected_start = new_start
+                target_item.expected_end = new_end
+                target_item.updated_at = effective_ts
+                updated_plan.updated_at = effective_ts
+            return updated_plan, {
+                "changed": changed,
+                "step_id": target_item.step_id,
+                "step_title": target_item.title,
+                "old_expected_start": old_start,
+                "old_expected_end": old_end,
+                "new_expected_start": target_item.expected_start,
+                "new_expected_end": target_item.expected_end,
+                "summary": ObjectiveCoordinator._step_item_summary(
+                    target_item, target_index, updated_plan.plan_items
+                ),
+            }
+
+        raise ObjectiveTrackingRefused(
+            "The Objective's current plan has no steps yet. "
+            "Add steps with update_execution_plan_step or activate_plan_execution first."
+        )
+
+    def _find_live_task_for_plan_item(
+        self,
+        plan: PlanRecord,
+        *,
+        preferred_task_id: Optional[str],
+        step_id_clean: str,
+        step_order: Optional[int],
+    ) -> Optional[tuple[str, ExecutionPlanItem, int, List[ExecutionPlanItem]]]:
+        """Locate the live materializing task whose execution_digest holds this non-activated step."""
+        candidates: List[str] = []
+        for tid in (
+            preferred_task_id
+            if preferred_task_id and self.operations.get_task_plan_id(preferred_task_id) == plan.plan_id
+            else None,
+            plan.source_task_id,
+            plan.root_task_id,
+            *(plan.related_task_ids or ()),
+        ):
+            if tid and tid not in candidates:
+                candidates.append(tid)
+
+        live_materializing: List[tuple[str, List[ExecutionPlanItem]]] = []
+        for tid in candidates:
+            info = self.operations.get_task_info(tid)
+            if info is None:
+                continue
+            if not self.plan_coordinator._task_materializes_plan_state(tid, info, plan):
+                continue
+            digest = getattr(info.task, "execution_digest", None)
+            items = list(digest.plan_items) if digest is not None else []
+            live_materializing.append((tid, items))
+
+        if not live_materializing:
+            return None
+        if all(not items for _, items in live_materializing):
+            if plan.plan_items:
+                return None
+            raise ObjectiveTrackingRefused(
+                "The Objective's current plan has no steps yet. "
+                "Add steps with update_execution_plan_step or activate_plan_execution first."
+            )
+
+        if step_id_clean:
+            for tid, items in live_materializing:
+                for idx, item in enumerate(items):
+                    if item.step_id == step_id_clean:
+                        if step_order is not None and idx != step_order:
+                            raise ObjectiveTrackingRefused(
+                                f"step_id '{step_id_clean}' has order_index {idx}, not {step_order}."
+                            )
+                        return tid, item, idx, items
+            raise ObjectiveTrackingRefused(
+                f"Plan item '{step_id_clean}' was not found on plan '{plan.plan_id}'."
+            )
+
+        assert step_order is not None
+        for tid, items in live_materializing:
+            if items:
+                if step_order >= len(items):
+                    raise ObjectiveTrackingRefused(
+                        f"Plan item at order_index {step_order} was not found on plan '{plan.plan_id}' "
+                        f"(valid range: 0..{len(items) - 1})."
+                    )
+                return tid, items[step_order], step_order, items
+        return None
+
+    def set_objective_plan_step_dates(
+        self,
+        objective_id: str,
+        *,
+        expected_version: str,
+        plan_id: Optional[str] = None,
+        step_id: Optional[str] = None,
+        step_order: Optional[int] = None,
+        expected_start: Optional[str] = None,
+        expected_end: Optional[str] = None,
+        expected_step_updated_at: Optional[str] = None,
+        task_id: Optional[str] = None,
+        user_visible: bool = True,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> Optional[tuple[ObjectiveRecord, PlanRecord, Dict[str, Any]]]:
+        """Update expected dates on a step of an open Objective's plan (C01, C31, F1, F2).
+
+        Non-activated plans keep their steps in the task's own ``execution_digest.plan_items``:
+        request and ledger checks run before the write, and the write goes through
+        ``upsert_execution_plan_item`` (which saves the task's state and copies it to the plan).
+        Activated plans keep their steps in ``PlanRecord.plan_steps`` in the plan store and are
+        updated directly inside the Objective lifecycle lock without touching any task.
+        """
+        if (
+            not objective_id
+            or not self.operations.objectives_enabled()
+            or not self.plan_coordinator.operations.plans_enabled()
+            or not self.identity.owner_agent_id
+        ):
+            return None
+        scope = self.operations.durable_manager_scope_id()
+        if not scope:
+            return None
+        step_id_clean, parsed_order, parsed_start, parsed_end, expected_ts_clean = (
+            self._parse_step_date_args(
+                step_id=step_id,
+                step_order=step_order,
+                expected_start=expected_start,
+                expected_end=expected_end,
+                expected_step_updated_at=expected_step_updated_at,
+            )
+        )
+        explicit_plan_id = (plan_id or "").strip()
+        pre_obj = self._get_objective_record(objective_id)
+        if pre_obj is None:
+            return None
+        lock_team_id = (
+            (writer.team_id if writer is not None and writer.team_id else "")
+            or pre_obj.team_id
+            or self.identity.team_id
+            or ""
+        )
+
+        with self.objective_repository.objective_lifecycle_lock(lock_team_id, objective_id):
+            stored_obj = self._get_objective_record(objective_id)
+            if stored_obj is None:
+                return None
+            self._assert_objective_writable_for_tracking(stored_obj)
+            target_plan_id = explicit_plan_id or (stored_obj.current_plan_id or "")
+            if not target_plan_id:
+                raise ObjectiveTrackingRefused(f"Objective {objective_id} has no current plan.")
+            if (
+                explicit_plan_id
+                and target_plan_id != stored_obj.current_plan_id
+                and target_plan_id not in (stored_obj.plan_ids or ())
+            ):
+                raise ObjectiveTrackingRefused("No plan could be resolved from the supplied context.")
+            stored_plan = self.plan_coordinator.get_plan(target_plan_id)
+            if stored_plan is None:
+                raise ObjectiveTrackingRefused(f"Plan {target_plan_id} was not found.")
+            if stored_plan.status in {PlanStatus.ABANDONED, PlanStatus.CANCELLED}:
+                raise ObjectiveTrackingRefused(
+                    f"Plan {target_plan_id} is {stored_plan.status.value} and cannot update step dates."
+                )
+
+            live_target = (
+                None
+                if stored_plan.plan_steps or self.operations.upsert_execution_plan_item is None
+                else self._find_live_task_for_plan_item(
+                    stored_plan,
+                    preferred_task_id=task_id,
+                    step_id_clean=step_id_clean,
+                    step_order=parsed_order,
+                )
+            )
+
+            if live_target is not None:
+                owner_task_id, target_item, target_index, current_items = live_target
+                old_start, old_end, new_start, new_end, changed = self._resolve_step_date_change(
+                    target_item,
+                    expected_start=expected_start,
+                    expected_end=expected_end,
+                    parsed_start=parsed_start,
+                    parsed_end=parsed_end,
+                    expected_ts_clean=expected_ts_clean,
+                    objective_id=objective_id,
+                    plan_id=stored_plan.plan_id,
+                )
+                if not changed:
+                    try:
+                        checked_obj = self.objective_repository.check_objective_change(
+                            objective_id,
+                            owner_agent_id=scope,
+                            planned=None,
+                            expected_version=expected_version,
+                            writer=writer,
+                        )
+                    except ChangeRefused:
+                        raise
+                    except Exception as exc:
+                        raise self._save_failed(objective_id, exc) from exc
+                    if checked_obj is None:
+                        return None
+                    return (
+                        checked_obj,
+                        stored_plan,
+                        self._step_item_summary(target_item, target_index, current_items),
+                    )
+
+                planned, after_version = planned_objective_plan_step_dates_update(
+                    stored_obj,
+                    plan_id=stored_plan.plan_id,
+                    step_id=target_item.step_id,
+                    step_title=target_item.title,
+                    old_expected_start=old_start,
+                    old_expected_end=old_end,
+                    new_expected_start=new_start,
+                    new_expected_end=new_end,
+                )
+                try:
+                    checked_obj = self.objective_repository.check_objective_change(
+                        objective_id,
+                        owner_agent_id=scope,
+                        planned=planned,
+                        expected_version=expected_version,
+                        writer=writer,
+                    )
+                except ChangeRefused:
+                    raise
+                except Exception as exc:
+                    raise self._save_failed(objective_id, exc) from exc
+                if checked_obj is None:
+                    return None
+
+                try:
+                    updated_item = self.operations.upsert_execution_plan_item(
+                        owner_task_id,
+                        title=target_item.title,
+                        rationale=target_item.rationale,
+                        step_id=target_item.step_id,
+                        status=target_item.status,
+                        status_detail=target_item.status_detail,
+                        resolution_summary=target_item.resolution_summary,
+                        expected_start=expected_start,
+                        expected_end=expected_end,
+                        agent_name=self.identity.owner_agent_name,
+                        agent_id=self.identity.owner_agent_id,
+                    )
+                except ValueError as exc:
+                    raise ObjectiveTrackingRefused(str(exc)) from exc
+                except Exception as exc:
+                    self._logger.error(
+                        "Failed to save non-activated plan step dates via upsert_execution_plan_item. "
+                        "event=objective_step_date_save_failed objective_id=%s plan_id=%s task_id=%s step_id=%s error=%s",
+                        objective_id,
+                        stored_plan.plan_id,
+                        owner_task_id,
+                        target_item.step_id,
+                        exc,
+                    )
+                    raise ObjectiveSaveFailed(objective_id) from exc
+                if updated_item is None:
+                    raise ObjectiveSaveFailed(objective_id)
+
+                def _restore_old_dates() -> None:
+                    try:
+                        restored = self.operations.upsert_execution_plan_item(
+                            owner_task_id,
+                            title=target_item.title,
+                            rationale=target_item.rationale,
+                            step_id=target_item.step_id,
+                            status=target_item.status,
+                            status_detail=target_item.status_detail,
+                            resolution_summary=target_item.resolution_summary,
+                            expected_start=old_start or "",
+                            expected_end=old_end or "",
+                            agent_name=self.identity.owner_agent_name,
+                            agent_id=self.identity.owner_agent_id,
+                        )
+                        if restored is None:
+                            self._logger.error(
+                                "Failed to roll back non-activated plan step dates after recording failure "
+                                "(task unavailable). event=objective_step_date_rollback_failed "
+                                "objective_id=%s plan_id=%s task_id=%s step_id=%s",
+                                objective_id,
+                                stored_plan.plan_id,
+                                owner_task_id,
+                                target_item.step_id,
+                            )
+                    except Exception as rollback_exc:
+                        self._logger.error(
+                            "Failed to roll back non-activated plan step dates after recording failure. "
+                            "event=objective_step_date_rollback_failed objective_id=%s plan_id=%s "
+                            "task_id=%s step_id=%s error=%s",
+                            objective_id,
+                            stored_plan.plan_id,
+                            owner_task_id,
+                            target_item.step_id,
+                            rollback_exc,
+                        )
+
+                def record_item_step_dates(
+                    objective: ObjectiveRecord,
+                    _plan: Optional[PlanRecord],
+                ) -> Optional[tuple[Optional[PlanRecord], Any, str]]:
+                    self._assert_objective_writable_for_tracking(objective)
+                    self._append_step_dates_event(
+                        objective,
+                        plan_id=stored_plan.plan_id,
+                        step_id=updated_item.step_id,
+                        step_title=updated_item.title,
+                        old_expected_start=old_start,
+                        old_expected_end=old_end,
+                        new_expected_start=updated_item.expected_start,
+                        new_expected_end=updated_item.expected_end,
+                        task_id=task_id,
+                        user_visible=user_visible,
+                    )
+                    self._stamp(objective)
+                    return None, planned, after_version
+
+                try:
+                    recorded = self.objective_repository.change_objective_plan(
+                        objective_id,
+                        owner_agent_id=scope,
+                        plan_id=stored_plan.plan_id,
+                        change=record_item_step_dates,
+                        expected_version=expected_version,
+                        writer=writer,
+                    )
+                except (ChangeRefused, ObjectiveTrackingRefused):
+                    _restore_old_dates()
+                    raise
+                except Exception as exc:
+                    _restore_old_dates()
+                    raise self._save_failed(objective_id, exc) from exc
+                if recorded is None:
+                    _restore_old_dates()
+                    return None
+                objective, updated_plan = recorded
+                self._remember_links(objective)
+                owner_info = self.operations.get_task_info(owner_task_id)
+                updated_items = (
+                    list(owner_info.task.execution_digest.plan_items)
+                    if owner_info is not None and owner_info.task.execution_digest is not None
+                    else list(updated_plan.plan_items)
+                )
+                step_summary = self._step_item_summary(updated_item, target_index, updated_items)
+                info_changed = True
+                event_step_id = updated_item.step_id
+                event_start = updated_item.expected_start
+                event_end = updated_item.expected_end
+            else:
+                outcome_box: dict[str, Any] = {"info": None}
+
+                def apply_step_dates(
+                    objective: ObjectiveRecord,
+                    plan: Optional[PlanRecord],
+                ) -> Optional[tuple[Optional[PlanRecord], Any, str]]:
+                    self._assert_objective_writable_for_tracking(objective)
+                    resolved_plan_id = explicit_plan_id or (objective.current_plan_id or "")
+                    if not resolved_plan_id:
+                        raise ObjectiveTrackingRefused(f"Objective {objective_id} has no current plan.")
+                    if (
+                        explicit_plan_id
+                        and resolved_plan_id != objective.current_plan_id
+                        and resolved_plan_id not in (objective.plan_ids or ())
+                    ):
+                        raise ObjectiveTrackingRefused(
+                            "No plan could be resolved from the supplied context."
+                        )
+                    if plan is None:
+                        raise ObjectiveTrackingRefused(f"Plan {resolved_plan_id} was not found.")
+                    if plan.status in {PlanStatus.ABANDONED, PlanStatus.CANCELLED}:
+                        raise ObjectiveTrackingRefused(
+                            f"Plan {resolved_plan_id} is {plan.status.value} and cannot update step dates."
+                        )
+                    updated_plan_copy, info = self._apply_plan_store_step_dates(
+                        plan,
+                        step_id_clean=step_id_clean,
+                        step_order=parsed_order,
+                        expected_start=expected_start,
+                        expected_end=expected_end,
+                        parsed_start=parsed_start,
+                        parsed_end=parsed_end,
+                        expected_ts_clean=expected_ts_clean,
+                        objective_id=objective_id,
+                    )
+                    outcome_box["info"] = info
+                    if not info["changed"]:
+                        return None
+                    planned, after_version = planned_objective_plan_step_dates_update(
+                        objective,
+                        plan_id=updated_plan_copy.plan_id,
+                        step_id=info["step_id"],
+                        step_title=info["step_title"],
+                        old_expected_start=info["old_expected_start"],
+                        old_expected_end=info["old_expected_end"],
+                        new_expected_start=info["new_expected_start"],
+                        new_expected_end=info["new_expected_end"],
+                    )
+                    self._append_step_dates_event(
+                        objective,
+                        plan_id=updated_plan_copy.plan_id,
+                        step_id=info["step_id"],
+                        step_title=info["step_title"],
+                        old_expected_start=info["old_expected_start"],
+                        old_expected_end=info["old_expected_end"],
+                        new_expected_start=info["new_expected_start"],
+                        new_expected_end=info["new_expected_end"],
+                        task_id=task_id,
+                        user_visible=user_visible,
+                    )
+                    self._stamp(objective)
+                    return updated_plan_copy, planned, after_version
+
+                try:
+                    result = self.objective_repository.change_objective_plan(
+                        objective_id,
+                        owner_agent_id=scope,
+                        plan_id=explicit_plan_id or None,
+                        change=apply_step_dates,
+                        expected_version=expected_version,
+                        writer=writer,
+                    )
+                except (ChangeRefused, ObjectiveTrackingRefused):
+                    raise
+                except Exception as exc:
+                    raise self._save_failed(objective_id, exc) from exc
+
+                if result is None or outcome_box["info"] is None:
+                    return None
+                objective, updated_plan = result
+                info = outcome_box["info"]
+                self._remember_links(objective)
+                step_summary = info["summary"]
+                info_changed = bool(info["changed"])
+                event_step_id = info["step_id"]
+                event_start = info["new_expected_start"]
+                event_end = info["new_expected_end"]
+
+        if info_changed:
+            self._emit_tracking_updated(
+                objective,
+                summary=f"Objective plan step dates updated: {objective.title}",
+                task_id=task_id,
+                user_visible=user_visible,
+                details={
+                    "tracking_action": "set_step_dates",
+                    "plan_id": updated_plan.plan_id,
+                    "step_id": event_step_id,
+                    "expected_start": event_start,
+                    "expected_end": event_end,
+                },
+            )
+        return objective, updated_plan, step_summary
+
     def render_objective_markdown(self, objective_id: str, *, max_events: int = 8) -> str:
         objective = self.get_objective(objective_id)
         if objective is None:
@@ -1893,6 +3979,46 @@ class ObjectiveCoordinator:
             f"- **Progress:** {objective.progress_summary or 'N/A'}",
             f"- **Current Plan:** {objective.current_plan_id or 'N/A'}",
         ]
+        if objective.target_date:
+            lines.append(f"- **Target Date:** {objective.target_date}")
+        if objective.needs:
+            lines.append("\n### Needs")
+            for need in objective.needs:
+                due = f" (by {need.needed_by})" if need.needed_by else ""
+                lines.append(
+                    f"- [{need.state.value}] `{need.need_id}` from `{need.from_objective_id}`: {need.what}{due}"
+                )
+        if objective.measurements:
+            lines.append("\n### Measurements")
+            for m in objective.measurements:
+                unit_suffix = f" {m.unit}" if m.unit else ""
+                target_part = (
+                    f", target {format_decimal_string(m.target)}{unit_suffix}"
+                    if m.target is not None
+                    else ""
+                )
+                latest_part = ""
+                if m.points:
+                    latest = m.points[-1]
+                    latest_part = (
+                        f", latest {latest.date}: {format_decimal_string(latest.value)}{unit_suffix} "
+                        f"({len(m.points)} pts)"
+                    )
+                lines.append(
+                    f"- `{m.measurement_id}` {m.name} ({m.better_direction.value} is better{target_part}{latest_part})"
+                )
+        if objective.proposals:
+            lines.append("\n### Proposals")
+            for prop in objective.proposals:
+                opt_labels = ", ".join(opt.label for opt in prop.options)
+                extra = ""
+                if prop.chosen_option_id:
+                    extra = f" | chosen: {prop.chosen_option_id}"
+                elif prop.recommended_option_id:
+                    extra = f" | recommended: {prop.recommended_option_id}"
+                lines.append(
+                    f"- [{prop.state.value}] `{prop.proposal_id}` {prop.question} (options: {opt_labels}{extra})"
+                )
         lines.append("\n### Success Criteria")
         if objective.success_criteria:
             for criterion in objective.success_criteria:

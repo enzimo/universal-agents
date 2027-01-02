@@ -69,6 +69,215 @@
       "type": "string",
       "pattern": "^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z$"
     },
+    "calendar_date": {
+      "description": "An ISO calendar date from 1970 to 9999 (YYYY-MM-DD). Receivers also refuse dates that do not exist, such as 2026-02-30.",
+      "type": "string",
+      "pattern": "^(19[7-9][0-9]|[2-9][0-9]{3})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    },
+    "decimal_string": {
+      "description": "A finite decimal number carried as canonical text without exponent or underscores (up to 16 integer digits and up to 8 fractional digits), so RFC 8785 signing stays exact across languages.",
+      "type": "string",
+      "pattern": "^-?(?:0|[1-9][0-9]{0,15})(?:\\.[0-9]{1,8})?$"
+    },
+    "objective_need": {
+      "description": "A dependency from one Objective on another Objective owned by the same person.",
+      "type": "object",
+      "properties": {
+        "need_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "from_objective_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "what": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "needed_by": {
+          "$ref": "#/$defs/calendar_date"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "met"
+          ]
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "target_missing": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "need_id",
+        "from_objective_id",
+        "what",
+        "state",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "objective_measurement_point": {
+      "description": "One dated observation in an Objective measurement series.",
+      "type": "object",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/calendar_date"
+        },
+        "value": {
+          "$ref": "#/$defs/decimal_string"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      },
+      "required": [
+        "date",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "objective_measurement": {
+      "description": "A bounded numeric measurement series tracked on an Objective.",
+      "type": "object",
+      "properties": {
+        "measurement_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "target": {
+          "$ref": "#/$defs/decimal_string"
+        },
+        "better_direction": {
+          "type": "string",
+          "enum": [
+            "higher",
+            "lower"
+          ]
+        },
+        "points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/objective_measurement_point"
+          },
+          "minItems": 0,
+          "maxItems": 60
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "measurement_id",
+        "name",
+        "unit",
+        "better_direction",
+        "points",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "objective_proposal_option": {
+      "description": "One structured option inside an Objective proposal put to the person.",
+      "type": "object",
+      "properties": {
+        "option_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "cost": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "consequence": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400
+        }
+      },
+      "required": [
+        "option_id",
+        "label",
+        "cost",
+        "consequence"
+      ],
+      "additionalProperties": false
+    },
+    "objective_proposal": {
+      "description": "A conversational choice put to the person on an Objective (answered in chat, never an access decision).",
+      "type": "object",
+      "properties": {
+        "proposal_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/objective_proposal_option"
+          },
+          "minItems": 2,
+          "maxItems": 4
+        },
+        "recommended_option_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "open",
+            "answered",
+            "withdrawn"
+          ]
+        },
+        "chosen_option_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "answer_summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "proposal_id",
+        "question",
+        "options",
+        "state",
+        "created_at",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    },
     "epoch": {
       "type": "integer",
       "minimum": 0,
