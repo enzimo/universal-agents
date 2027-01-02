@@ -27,6 +27,11 @@
 #     must name an optional property in the tool's JSON schema.
 #   pauses_task: true - marks a function that pauses the running task with a
 #     local Strands interrupt, so tool scripts (run_tool_script) never run it.
+#   step_barrier: true / step_barrier_values: [...] - marks a function (or
+#     specific values of an argument-dispatched function) as an ordering barrier
+#     in a model step: ChangesFirstToolExecutor runs calls before the barrier,
+#     then the barrier alone, then calls after it (skipping later calls if the
+#     barrier fails or pauses).
 #
 # owner_scope: platform marks platform objects (settings, access, capabilities,
 # restarts): only administrators hold full on them, and agents may only propose.
@@ -111,11 +116,12 @@ tools:
   - tool_id: fn:files
     provider: files
     display_name: Files
-    description: Read, write and move files in the task's folders and folders shared with its person.
+    description: Read, write, edit and move files in the task's folders and folders shared with its person.
     tool_sets: [agent_runtime]
     functions:
       file_read: read
       file_write: {level: write, record_kind: file}
+      file_edit: {level: write, record_kind: file}
       file_move: {level: write, record_kind: file}
       workspace_file_link: read
     # A person sends a file into another person's folder (decision D15): the
@@ -982,7 +988,7 @@ tools:
     description: Run shell commands (list and search files, run programs and scripts) in the code sandbox. The commands reach the network only with internet access.
     tool_sets: [sandboxed_code]
     functions:
-      shell: write
+      shell: {level: write, step_barrier: true}
 
   - tool_id: code:python
     provider: execution
@@ -1000,9 +1006,11 @@ tools:
           install: write
           run: write
           delete: write
-        # Environments themselves and the code run in them are not ordered
-        # with other changes yet; writing and deleting files are.
+        # Writing and deleting files are tracked as file record changes;
+        # mutating execution actions (create, install, run) act as step barriers
+        # so they never race or reorder around file reads or writes in one step.
         record_kinds: {write_file: file, delete: file, create: none, install: none, run: none}
+        step_barrier_values: [create, install, run]
         key_inputs: [env_name, code, command, packages]
 
   # Decided by the sandbox launcher for every command (decision D14): with it

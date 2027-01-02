@@ -176,6 +176,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
             lambda fn, args: runtime_access(agent).catalog.record_kind(fn, args),
             resolve_name=resolve_group_name,
             pauses_task_of=lambda fn, args: runtime_access(agent).catalog.pauses_task(fn, args),
+            is_barrier_of=lambda fn, args: runtime_access(agent).catalog.is_step_barrier(fn, args),
         ),
         **agent_kwargs,
     )

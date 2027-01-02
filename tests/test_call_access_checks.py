@@ -71,6 +71,7 @@ from custom_messages.enums import AfterActionReportReviewStatus
 from custom_messages.records.reviews import AfterActionReportReviewRecord
 from custom_tools.local_media_context_tool import load_local_media_for_model_context
 from custom_tools.non_interactive_file_tools import (
+    file_edit,
     file_move,
     file_read,
     file_write,
@@ -1861,6 +1862,11 @@ def test_e2e_file_and_publishing_tools_and_bidirectional_folder_parity(
         ("file_read", file_read, {"path": str(inbox_file)}),
         ("file_write", file_write, {"path": str(env.data_dir / "written.txt"), "content": "ok"}),
         (
+            "file_edit",
+            file_edit,
+            {"path": str(env.data_dir / "written.txt"), "old_text": "ok", "new_text": "ok2"},
+        ),
+        (
             "file_move",
             file_move,
             {
@@ -1960,6 +1966,7 @@ def test_structural_folder_planners_and_c12_c13_invariants() -> None:
         "brave_llm_context_artifact",
         "brave_web_search_artifact",
         "capture_web_screenshot",
+        "file_edit",
         "file_move",
         "file_read",
         "file_write",

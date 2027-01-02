@@ -329,7 +329,7 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
     if not isinstance(tool_input, Mapping):
         return {}
     meta: dict[str, Any] = {}
-    if name == "file_write":
+    if name in {"file_write", "file_edit"}:
         raw_path = tool_input.get("path") or tool_input.get("file_path")
         if isinstance(raw_path, str) and raw_path.strip():
             meta["paths"] = [_sanitize_short(raw_path, 240)]

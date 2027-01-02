@@ -1432,6 +1432,7 @@ _FOLDER_CHECK_PLANNERS: dict[str, _PathPlanner] = {
     "brave_llm_context_artifact": _plan_research_artifact_write,
     "brave_web_search_artifact": _plan_research_artifact_write,
     "capture_web_screenshot": _plan_research_artifact_write,
+    "file_edit": _plan_file_write,
     "file_move": _plan_file_move,
     "file_read": _plan_file_read,
     "file_write": _plan_file_write,

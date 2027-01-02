@@ -1,6 +1,6 @@
 """Change-ledger integration for agent-covered file tools (R1c, C05, C15, C17, C20).
 
-Covers ``file_write``, ``file_move``, and ``python_env`` (``write_file`` and
+Covers ``file_write``, ``file_edit``, ``file_move``, and ``python_env`` (``write_file`` and
 ``delete``). Every file is a whole-file record of kind ``file``, keyed by its
 canonical folder target id from ``access_control.folders`` (``users/<folder>/...``,
 ``team/...``, ``agents/...``, ``data/<name>/...``), never by a host path.

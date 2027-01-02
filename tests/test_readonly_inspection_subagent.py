@@ -153,7 +153,7 @@ def test_catalog_provider_and_script_exclusion_invariants() -> None:
     assert script_inputs(CATALOG, "inspect_with_subagent") is None
     assert not (
         READONLY_SUBAGENT_ALLOWED_TOOLS
-        & {"file_write", "file_move", "shell", "python_env", "delegate_to_agent", "call_tool", "run_tool_script", "inspect_with_subagent"}
+        & {"file_write", "file_edit", "file_move", "shell", "python_env", "delegate_to_agent", "call_tool", "run_tool_script", "inspect_with_subagent"}
     )
     doc_first = first_sentence(getattr(inspect_with_subagent, "tool_spec", {}).get("description", ""))
     assert doc_first and len(doc_first) <= MAX_INDEX_SENTENCE_CHARS

@@ -34,7 +34,7 @@ from scripts.measure_tool_context import ROLES, measure, measure_prompts
 # The index setups must cost at most this share of full definitions.
 MAX_SHARE_OF_FULL = 0.5
 # The core every role keeps in full stays small.
-MAX_CORE_TOOLS = {"worker": 22, "system": 23, "team_lead": 34}
+MAX_CORE_TOOLS = {"worker": 23, "system": 24, "team_lead": 34}
 
 # Release/0.10 merge-point system prompt baseline (commit f9524de4): (chars, o200k tokens).
 PROMPT_BASELINE_COMMIT = "f9524de4"
@@ -130,6 +130,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
             "control_task_queue",
             "exa_get_contents",
             "exa_search",
+            "file_edit",
             "file_move",
             "file_read",
             "file_write",
@@ -193,6 +194,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
             "decide_steering",
             "exa_get_contents",
             "exa_search",
+            "file_edit",
             "file_move",
             "file_read",
             "file_write",
@@ -285,6 +287,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
             "control_task_queue",
             "exa_get_contents",
             "exa_search",
+            "file_edit",
             "file_move",
             "file_read",
             "file_write",

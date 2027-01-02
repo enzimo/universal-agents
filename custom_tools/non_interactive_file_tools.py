@@ -8,9 +8,12 @@ files through the agent file library (``custom_tools.file_access``), which
 checks the path for the task and never follows a link.
 """
 
+import difflib
 import json
 import logging
 import os
+import re
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict
 from urllib.parse import quote
@@ -80,13 +83,328 @@ def _path_policy_result(requested_path: str, exc: PathPolicyError) -> Dict[str, 
     return result
 
 
+_EDIT_MATCH_LIMIT = 100
+_CLOSEST_REGION_CANDIDATES = 15
+_CLOSEST_REGION_MAX_DISPLAY_LINES = 30
+_EDIT_TOKEN_RE = re.compile(r"\w+")
+
+_FILE_EDIT_INPUT_SCHEMA: Dict[str, Any] = {
+    "json": {
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Path to the existing UTF-8 text file to edit.",
+            },
+            "edits": {
+                "type": "array",
+                "description": "Ordered list of exact replacements, each with old_text and new_text.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_text": {
+                            "type": "string",
+                            "description": "Exact existing text to replace (must match once).",
+                        },
+                        "new_text": {
+                            "type": "string",
+                            "description": "Replacement text.",
+                        },
+                    },
+                    "required": ["old_text", "new_text"],
+                    "additionalProperties": False,
+                },
+            },
+            "old_text": {
+                "type": "string",
+                "description": "Exact existing text to replace (shorthand for one edit).",
+            },
+            "new_text": {
+                "type": "string",
+                "description": "Replacement text (used with old_text).",
+            },
+        },
+        "required": ["path"],
+    }
+}
+
+
+class _FileEditFailed(ValueError):
+    """Raised when one edit in ``file_edit`` cannot be applied unambiguously."""
+
+
+def _validate_line_bound(name: str, value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer >= 1 (got {value!r}).")
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1 (got {value}).")
+    return value
+
+
+def _normalize_shorthand_edit(old_text: str | None, new_text: str | None) -> list[tuple[str, str]]:
+    if old_text is None or new_text is None:
+        raise _FileEditFailed("Provide edits or both old_text and new_text.")
+    if not isinstance(old_text, str) or not isinstance(new_text, str):
+        raise _FileEditFailed("old_text and new_text must be strings.")
+    if not old_text:
+        raise _FileEditFailed("old_text must be non-empty.")
+    return [(old_text, new_text)]
+
+
+def _normalize_edit_entry(index: int, entry: Any) -> tuple[str, str]:
+    if not isinstance(entry, Mapping):
+        raise _FileEditFailed(f"Edit {index} must be an object with old_text and new_text.")
+    entry_old = entry.get("old_text")
+    entry_new = entry.get("new_text")
+    if not isinstance(entry_old, str) or not isinstance(entry_new, str):
+        raise _FileEditFailed(f"Edit {index} must provide string old_text and new_text.")
+    if not entry_old:
+        raise _FileEditFailed(f"Edit {index} has empty old_text; old_text must be non-empty.")
+    return entry_old, entry_new
+
+
+def _normalize_file_edits(
+    edits: list[dict[str, str]] | dict[str, str] | None,
+    old_text: str | None,
+    new_text: str | None,
+) -> list[tuple[str, str]]:
+    if edits is not None and (old_text is not None or new_text is not None):
+        raise _FileEditFailed("Pass either edits or old_text/new_text, not both.")
+    if edits is None:
+        return _normalize_shorthand_edit(old_text, new_text)
+    if isinstance(edits, Mapping):
+        raw_entries: list[Any] = [edits]
+    elif isinstance(edits, list):
+        raw_entries = edits
+    else:
+        raise _FileEditFailed("edits must be a list of {old_text, new_text} objects.")
+    if not raw_entries:
+        raise _FileEditFailed("edits must contain at least one {old_text, new_text} object.")
+    return [_normalize_edit_entry(index, entry) for index, entry in enumerate(raw_entries, start=1)]
+
+
+def _find_overlapping_positions(
+    haystack: str, needle: str, *, limit: int = _EDIT_MATCH_LIMIT
+) -> tuple[list[int], bool]:
+    """Find overlapping start offsets of ``needle`` in ``haystack`` up to ``limit``."""
+
+    positions: list[int] = []
+    search_from = 0
+    while True:
+        found = haystack.find(needle, search_from)
+        if found == -1:
+            return positions, False
+        positions.append(found)
+        if len(positions) > limit:
+            return positions[:limit], True
+        search_from = found + 1
+
+
+def _region_uses_crlf(content: str, start: int, end: int) -> bool:
+    """Whether the matched span or its enclosing line uses CRLF endings."""
+
+    if "\r\n" in content[start:end]:
+        return True
+    next_nl = content.find("\n", end)
+    if next_nl != -1:
+        return next_nl > 0 and content[next_nl - 1] == "\r"
+    prev_nl = content.rfind("\n", 0, start)
+    return prev_nl > 0 and content[prev_nl - 1] == "\r"
+
+
+def _score_line(line: str, needle_stripped: set[str], needle_tokens: set[str]) -> float:
+    stripped = line.strip().lower()
+    if not stripped:
+        return 0.0
+    score = 3.0 if stripped in needle_stripped else 0.0
+    if not needle_tokens:
+        return score
+    tokens = set(_EDIT_TOKEN_RE.findall(stripped))
+    if not tokens:
+        return score
+    return score + (len(tokens & needle_tokens) / len(tokens))
+
+
+def _pick_spaced_starts(scored_starts: list[tuple[float, int]], window_len: int) -> list[int]:
+    min_gap = max(1, window_len // 2)
+    chosen: list[int] = []
+    for score, start in scored_starts:
+        if score <= 0 and chosen:
+            break
+        if any(abs(start - prev) < min_gap for prev in chosen):
+            continue
+        chosen.append(start)
+        if len(chosen) >= _CLOSEST_REGION_CANDIDATES:
+            break
+    return chosen or [0]
+
+
+def _candidate_window_starts(
+    doc_lines: list[str], needle_lines: list[str], window_len: int
+) -> list[int]:
+    """Pick top candidate window start indices in O(N) via line and token overlap."""
+
+    needle_stripped = {line.strip().lower() for line in needle_lines if line.strip()}
+    needle_tokens = set(_EDIT_TOKEN_RE.findall(" ".join(needle_lines).lower()))
+    line_scores = [_score_line(line, needle_stripped, needle_tokens) for line in doc_lines]
+
+    window_count = max(1, len(doc_lines) - window_len + 1)
+    running = sum(line_scores[:window_len])
+    scored_starts: list[tuple[float, int]] = [(running, 0)]
+    for start in range(1, window_count):
+        running += line_scores[start + window_len - 1] - line_scores[start - 1]
+        scored_starts.append((running, start))
+
+    scored_starts.sort(key=lambda item: (-item[0], item[1]))
+    return _pick_spaced_starts(scored_starts, window_len)
+
+
+def _format_closest_region(content: str, old_text: str) -> str:
+    """Return a bounded numbered snippet around the closest matching lines for a missed edit."""
+
+    doc_lines = content.splitlines()
+    if not doc_lines:
+        return " (file is empty)"
+    needle_lines = old_text.splitlines() or [old_text]
+    window_len = max(1, min(len(needle_lines), len(doc_lines)))
+    needle_raw = "\n".join(needle_lines)
+    needle_norm = "\n".join(line.strip() for line in needle_lines)
+
+    best_start = 0
+    best_score = -1.0
+    for start in _candidate_window_starts(doc_lines, needle_lines, window_len):
+        window = doc_lines[start : start + window_len]
+        raw_ratio = difflib.SequenceMatcher(None, needle_raw, "\n".join(window)).ratio()
+        norm_ratio = difflib.SequenceMatcher(
+            None, needle_norm, "\n".join(line.strip() for line in window)
+        ).ratio()
+        score = max(raw_ratio, norm_ratio)
+        if score > best_score:
+            best_score = score
+            best_start = start
+
+    if best_score <= 0.0:
+        return ""
+    max_body = max(1, _CLOSEST_REGION_MAX_DISPLAY_LINES - 4)
+    ctx_start = max(0, best_start - 2)
+    ctx_end = min(len(doc_lines), best_start + min(window_len, max_body) + 2)
+    numbered = "\n".join(f"{idx + 1}: {doc_lines[idx]}" for idx in range(ctx_start, ctx_end))
+    return f"\nClosest region (lines {ctx_start + 1}-{ctx_end}):\n{numbered}"
+
+
+def _apply_single_edit(
+    content: str,
+    old_text: str,
+    new_text: str,
+    *,
+    edit_index: int,
+    path_display: str,
+) -> tuple[str, int]:
+    """Apply one exact replacement, preserving untouched line endings and CRLF where matched."""
+
+    positions, capped = _find_overlapping_positions(content, old_text)
+    matched_needle = old_text
+    used_crlf_fallback = False
+    if not positions and "\r\n" in content and "\n" in old_text and "\r\n" not in old_text:
+        crlf_old = old_text.replace("\n", "\r\n")
+        positions, capped = _find_overlapping_positions(content, crlf_old)
+        if positions:
+            matched_needle = crlf_old
+            used_crlf_fallback = True
+
+    if not positions:
+        hint = _format_closest_region(content, old_text)
+        raise _FileEditFailed(f"Edit {edit_index} failed: old_text not found in {path_display}.{hint}")
+    if len(positions) > 1:
+        count_label = f"more than {_EDIT_MATCH_LIMIT}" if capped else str(len(positions))
+        sample_lines = ", ".join(str(content.count("\n", 0, pos) + 1) for pos in positions[:5])
+        if len(positions) > 5 or capped:
+            sample_lines = f"{sample_lines}, ..."
+        raise _FileEditFailed(
+            f"Edit {edit_index} failed: old_text matched {count_label} times in {path_display} "
+            f"(lines {sample_lines}); include more surrounding context so it matches once."
+        )
+
+    pos = positions[0]
+    end = pos + len(matched_needle)
+    line_no = content.count("\n", 0, pos) + 1
+    if used_crlf_fallback:
+        replacement = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+    elif "\n" in new_text and "\r\n" not in new_text and _region_uses_crlf(content, pos, end):
+        replacement = new_text.replace("\n", "\r\n")
+    else:
+        replacement = new_text
+    return f"{content[:pos]}{replacement}{content[end:]}", line_no
+
+
+def _format_paged_read(page: file_access.TextLineRange, effective_start: int) -> str:
+    if page.total_lines == 0:
+        return f"Path: {page.location.path}\nlines 0-0 of 0 (file is empty)"
+    if not page.lines:
+        return (
+            f"Path: {page.location.path}\nlines none (requested start_line={effective_start}; "
+            f"file has {page.total_lines} lines)"
+        )
+    first_line = page.lines[0][0]
+    last_line = page.lines[-1][0]
+    numbered = "\n".join(f"{line_no}: {line}" for line_no, line in page.lines)
+    if last_line < page.total_lines:
+        header = (
+            f"Path: {page.location.path}\n"
+            f"lines {first_line}-{last_line} of {page.total_lines}; "
+            f"pass start_line={last_line + 1} to continue"
+        )
+    else:
+        header = f"Path: {page.location.path}\nlines {first_line}-{last_line} of {page.total_lines}"
+    return f"{header}\n\n{numbered}"
+
+
+def _read_paged_file(path: str, start_line: int | None, end_line: int | None) -> Dict[str, Any]:
+    try:
+        validated_start = _validate_line_bound("start_line", start_line)
+        validated_end = _validate_line_bound("end_line", end_line)
+    except ValueError as exc:
+        return _tool_result("error", str(exc))
+
+    effective_start = 1 if validated_start is None else validated_start
+    if validated_end is not None and validated_end < effective_start:
+        return _tool_result(
+            "error",
+            f"end_line ({validated_end}) must be >= start_line ({effective_start}).",
+        )
+
+    try:
+        page = file_access.read_text_lines(
+            path,
+            start_line=effective_start,
+            end_line=validated_end,
+        )
+    except PathPolicyError as exc:
+        return _path_policy_result(path, exc)
+    except FileNotFoundError:
+        return _tool_result("error", f"File not found: {path}")
+    except Exception as exc:
+        return _tool_result("error", f"Failed to read {path}: {exc}")
+    return _tool_result("success", _format_paged_read(page, effective_start))
+
+
 @tool
-def file_read(path: str) -> Dict[str, Any]:
+def file_read(
+    path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> Dict[str, Any]:
     """
-    Read a UTF-8 text file and return its contents.
+    Read a UTF-8 text file (whole file or a 1-indexed inclusive line range).
 
     Use this to inspect source files, templates, configs, or generated output.
+    Pass start_line and/or end_line (1-indexed, inclusive) to read a numbered
+    line range without loading a large file all at once.
     """
+    if start_line is not None or end_line is not None:
+        return _read_paged_file(path, start_line, end_line)
     try:
         location, content = file_access.read_text(path)
     except PathPolicyError as exc:
@@ -95,8 +413,69 @@ def file_read(path: str) -> Dict[str, Any]:
         return _tool_result("error", f"File not found: {path}")
     except Exception as exc:
         return _tool_result("error", f"Failed to read {path}: {exc}")
-
     return _tool_result("success", f"Path: {location.path}\n\n{content}")
+
+
+@tool(inputSchema=_FILE_EDIT_INPUT_SCHEMA)
+def file_edit(
+    path: str,
+    edits: list[dict[str, str]] | dict[str, str] | None = None,
+    old_text: str | None = None,
+    new_text: str | None = None,
+) -> Dict[str, Any]:
+    """
+    Apply targeted exact text replacements to an existing UTF-8 file atomically.
+
+    Prefer this over file_write when changing parts of an existing file. Pass
+    edits=[{"old_text": ..., "new_text": ...}] for one or more ordered edits, or
+    old_text and new_text for a single replacement. Every old_text must match
+    exactly once; if any edit fails, the file is left unchanged.
+    """
+    try:
+        edit_pairs = _normalize_file_edits(edits, old_text, new_text)
+    except _FileEditFailed as exc:
+        return _tool_result("error", str(exc))
+
+    try:
+        location, content = file_access.read_text(path, for_write=True)
+    except PathPolicyError as exc:
+        return _path_policy_result(path, exc)
+    except FileNotFoundError:
+        return _tool_result("error", f"File not found: {path}")
+    except Exception as exc:
+        return _tool_result("error", f"Failed to read {path}: {exc}")
+
+    working = content
+    matched_lines: list[int] = []
+    try:
+        for index, (target_old, target_new) in enumerate(edit_pairs, start=1):
+            working, line_no = _apply_single_edit(
+                working,
+                target_old,
+                target_new,
+                edit_index=index,
+                path_display=str(location.path),
+            )
+            matched_lines.append(line_no)
+    except _FileEditFailed as exc:
+        return _tool_result("error", str(exc))
+
+    try:
+        written_location = checked_write_text(path, working, create_directories=False)
+    except ChangeRefused as refusal:
+        return file_refusal_result(refusal)
+    except PathPolicyError as exc:
+        return _path_policy_result(path, exc)
+    except Exception as exc:
+        return _tool_result("error", f"Failed to write {path}: {exc}")
+
+    bytes_written = len(working.encode("utf-8"))
+    lines_summary = ", ".join(str(line_no) for line_no in matched_lines)
+    return _tool_result(
+        "success",
+        f"Applied {len(edit_pairs)} edit(s) to {written_location.path} "
+        f"(lines {lines_summary}; {bytes_written} bytes)",
+    )
 
 
 @tool

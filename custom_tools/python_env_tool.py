@@ -67,16 +67,54 @@ DEFAULT_CREATE_TIMEOUT_SECONDS = 120
 DEFAULT_INSTALL_TIMEOUT_SECONDS = 900
 DEFAULT_RUN_TIMEOUT_SECONDS = 300
 MAX_TEXT_RESULT_CHARS = 20000
+_TRUNCATION_HEAD_SHARE = 0.4
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _truncate_head_tail(text: str, *, max_chars: int = MAX_TEXT_RESULT_CHARS) -> tuple[str, bool, int, int]:
+    """Bound ``text`` to ``max_chars`` while keeping both start and end with an explicit notice.
+
+    Python tracebacks and test failure summaries sit at the end of stderr/stdout, so
+    a tail-weighted head+tail window preserves diagnostics instead of dropping them.
+    Returns ``(bounded_text, truncated, original_chars, original_bytes)``.
+    """
+
+    orig_chars = len(text)
+    orig_bytes = len(text.encode("utf-8"))
+    if orig_chars <= max_chars:
+        return text, False, orig_chars, orig_bytes
+    if max_chars <= 0:
+        return "", True, orig_chars, orig_bytes
+
+    # Estimate marker width with the upper-bound omitted count so the final string never exceeds max_chars.
+    probe = f"\n... [truncated {orig_chars} chars; total {orig_chars} chars ({orig_bytes} bytes)] ...\n"
+    available = max_chars - len(probe)
+    if available <= 0:
+        compact = f"[truncated; total {orig_chars} chars ({orig_bytes} bytes)]"
+        return compact[:max_chars], True, orig_chars, orig_bytes
+
+    head_chars = int(available * _TRUNCATION_HEAD_SHARE)
+    tail_chars = available - head_chars
+    omitted = orig_chars - head_chars - tail_chars
+    marker = f"\n... [truncated {omitted} chars; total {orig_chars} chars ({orig_bytes} bytes)] ...\n"
+    head = text[:head_chars] if head_chars > 0 else ""
+    tail = text[orig_chars - tail_chars :] if tail_chars > 0 else ""
+    return f"{head}{marker}{tail}", True, orig_chars, orig_bytes
+
+
 def _tool_result(status: str, text: str, *, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    content = [{"text": text[:MAX_TEXT_RESULT_CHARS]}]
+    bounded_text, _truncated, _orig_chars, _orig_bytes = _truncate_head_tail(
+        text, max_chars=MAX_TEXT_RESULT_CHARS
+    )
+    content = [{"text": bounded_text}]
     if payload is not None:
-        content.append({"text": json.dumps(payload, sort_keys=True, default=str)[:MAX_TEXT_RESULT_CHARS]})
+        # Never slice serialized JSON: truncating raw JSON drops trailing keys
+        # (exit_code, output, status) and produces invalid JSON before
+        # TaskAwareToolResultOffloader can parse or offload it.
+        content.append({"text": json.dumps(payload, sort_keys=True, default=str)})
     return {"status": status, "content": content}
 
 
@@ -222,17 +260,32 @@ def _base_manifest(
 
 
 def _command_result_payload(result: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+    output_text, output_truncated, output_chars, output_bytes = _truncate_head_tail(
+        str(result.get("output") or ""), max_chars=MAX_TEXT_RESULT_CHARS
+    )
+    error_text, error_truncated, error_chars, error_bytes = _truncate_head_tail(
+        str(result.get("error") or ""), max_chars=MAX_TEXT_RESULT_CHARS
+    )
+    payload: dict[str, Any] = {
         "command": result.get("command"),
         "executed_command": result.get("executed_command"),
         "exit_code": result.get("exit_code"),
         "status": result.get("status"),
         "warning": result.get("warning"),
-        "output": str(result.get("output") or "")[:MAX_TEXT_RESULT_CHARS],
-        "error": str(result.get("error") or "")[:MAX_TEXT_RESULT_CHARS],
+        "output": output_text,
+        "error": error_text,
         "sandbox": result.get("sandbox"),
         "sandbox_note": result.get("sandbox_note"),
     }
+    if output_truncated:
+        payload["output_truncated"] = True
+        payload["output_original_chars"] = output_chars
+        payload["output_original_bytes"] = output_bytes
+    if error_truncated:
+        payload["error_truncated"] = True
+        payload["error_original_chars"] = error_chars
+        payload["error_original_bytes"] = error_bytes
+    return payload
 
 
 def inspect_python_source(

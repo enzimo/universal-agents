@@ -26,6 +26,7 @@ may create links in the folders it can write; trusted code never follows them.
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import shutil
@@ -85,6 +86,20 @@ class FileLocation:
     @property
     def path(self) -> Path:
         return self.root.joinpath(*self.parts)
+
+
+DEFAULT_PAGED_READ_LINES = 200
+
+
+@dataclass(frozen=True)
+class TextLineRange:
+    """One streamed 1-indexed inclusive line window from a UTF-8 text file."""
+
+    location: FileLocation
+    start_line: int
+    end_line: int
+    total_lines: int
+    lines: tuple[tuple[int, str], ...]
 
 
 def _real_roots(scope: WorkspaceScope) -> tuple[Path, ...]:
@@ -264,17 +279,95 @@ def _safely(location: FileLocation) -> Iterator[None]:
         raise _translated(exc, location) from exc
 
 
-def read_bytes(raw: str | Path, *, max_bytes: int | None = None, agent: Any = None) -> tuple[FileLocation, bytes]:
-    location = locate(raw, agent=agent)
+def read_bytes(
+    raw: str | Path,
+    *,
+    max_bytes: int | None = None,
+    for_write: bool = False,
+    agent: Any = None,
+) -> tuple[FileLocation, bytes]:
+    location = locate(raw, for_write=for_write, agent=agent)
     with _safely(location):
         return location, safe_open.read_bytes(location.root, location.parts, max_bytes=max_bytes)
 
 
 def read_text(
-    raw: str | Path, *, max_bytes: int | None = None, errors: str = "strict", agent: Any = None
+    raw: str | Path,
+    *,
+    max_bytes: int | None = None,
+    errors: str = "strict",
+    for_write: bool = False,
+    agent: Any = None,
 ) -> tuple[FileLocation, str]:
-    location, data = read_bytes(raw, max_bytes=max_bytes, agent=agent)
+    location, data = read_bytes(raw, max_bytes=max_bytes, for_write=for_write, agent=agent)
     return location, data.decode("utf-8", errors=errors)
+
+
+def _validated_line_window(start_line: int, end_line: int | None, default_window: int) -> int:
+    if isinstance(start_line, bool) or start_line < 1:
+        raise ValueError(f"start_line must be >= 1 (got {start_line!r}).")
+    if isinstance(default_window, bool) or default_window < 1:
+        raise ValueError(f"default_window must be >= 1 (got {default_window!r}).")
+    if end_line is None:
+        return start_line + default_window - 1
+    if isinstance(end_line, bool) or end_line < 1:
+        raise ValueError(f"end_line must be >= 1 (got {end_line!r}).")
+    if end_line < start_line:
+        raise ValueError(f"end_line ({end_line}) must be >= start_line ({start_line}).")
+    return end_line
+
+
+def _stream_line_window(
+    text_reader: io.TextIOWrapper,
+    *,
+    start_line: int,
+    effective_end: int,
+) -> tuple[list[tuple[int, str]], int]:
+    collected: list[tuple[int, str]] = []
+    total_lines = 0
+    for line_no, raw_line in enumerate(text_reader, start=1):
+        total_lines = line_no
+        if line_no < start_line:
+            continue
+        if line_no <= effective_end:
+            line_text = raw_line[:-1] if raw_line.endswith("\n") else raw_line
+            collected.append((line_no, line_text))
+            continue
+        total_lines += sum(1 for _ in text_reader)
+        break
+    return collected, total_lines
+
+
+def read_text_lines(
+    raw: str | Path,
+    *,
+    start_line: int = 1,
+    end_line: int | None = None,
+    default_window: int = DEFAULT_PAGED_READ_LINES,
+    errors: str = "strict",
+    agent: Any = None,
+) -> TextLineRange:
+    """Stream a 1-indexed inclusive line range from a UTF-8 file without materializing the whole file."""
+
+    effective_end = _validated_line_window(start_line, end_line, default_window)
+    location = locate(raw, agent=agent)
+    with _safely(location):
+        with safe_open.opened_file(location.root, location.parts) as (fd, _info):
+            with os.fdopen(os.dup(fd), "rb") as raw_reader:
+                with io.TextIOWrapper(
+                    raw_reader, encoding="utf-8", errors=errors, newline=None
+                ) as text_reader:
+                    collected, total_lines = _stream_line_window(
+                        text_reader, start_line=start_line, effective_end=effective_end
+                    )
+    actual_end = collected[-1][0] if collected else 0
+    return TextLineRange(
+        location=location,
+        start_line=start_line,
+        end_line=actual_end,
+        total_lines=total_lines,
+        lines=tuple(collected),
+    )
 
 
 @contextmanager
@@ -543,6 +636,7 @@ def list_directory(
 
 __all__ = [
     "ACCESS_DENIED",
+    "DEFAULT_PAGED_READ_LINES",
     "FILE_TOO_LARGE",
     "FileLocation",
     "LINK_NOT_FOLLOWED",
@@ -551,6 +645,7 @@ __all__ = [
     "PATH_SPELLING_MISMATCH",
     "PATH_SPELLING_UNVERIFIABLE",
     "SEVERAL_HARD_LINKS",
+    "TextLineRange",
     "UNSAFE_PATH",
     "check_readable_paths",
     "copy_to",
@@ -562,6 +657,7 @@ __all__ = [
     "remove_tree",
     "read_bytes",
     "read_text",
+    "read_text_lines",
     "status",
     "writable",
     "write_bytes",
