@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -771,6 +773,44 @@ def test_tests_workflow_fast_keeps_test_files_in_memory_and_uses_several_process
     # Without this, pytest keeps every test's files until the run ends and fills the memory folder.
     assert "tmp_path_retention_policy=failed" in command
     assert int(step["env"]["UA_TEST_PROCESSES"]) > 1
+
+
+@pytest.mark.parametrize("processes", [1, 2])
+def test_ci_shows_several_failures_and_prints_each_before_the_run_ends(tmp_path: Path, processes: int) -> None:
+    script = "\n".join(
+        str(step.get("run") or "") for job in _load_tests_workflow()["jobs"].values() for step in job.get("steps") or []
+    )
+    assert script.count("--maxfail=10") == 3
+    assert not re.search(r"pytest.* -x|run_tests.* -x", script)
+
+    # The last test kills pytest, as a job's time limit does, so no summary is printed.
+    root = Path(__file__).resolve().parents[1]
+    (tmp_path / "test_sample.py").write_text(
+        "import os, signal, time\n"
+        "def test_one():\n    assert 'first problem' == ''\n"
+        "def test_two():\n    assert 'second problem' == ''\n"
+        "def test_stopped():\n"
+        "    time.sleep(1)\n"
+        "    os.kill(int(os.environ['SAMPLE_PYTEST_PID']), signal.SIGKILL)\n"
+        "    time.sleep(1)\n",
+        encoding="utf-8",
+    )
+    start = (
+        "import os, sys, pytest\n"
+        "os.environ['SAMPLE_PYTEST_PID'] = str(os.getpid())\n"
+        "sys.exit(pytest.main(sys.argv[1:]))\n"
+    )
+    command = [sys.executable, "-c", start, "-p", "tests.conftest", "--rootdir", str(tmp_path), "-q", "--tb=short",
+               "-p", "no:cacheprovider", str(tmp_path / "test_sample.py")]
+    if processes > 1:
+        pytest.importorskip("xdist")
+        command += ["-n", str(processes), "--dist", "loadfile"]
+    search_path = os.pathsep.join(filter(None, [str(root), str(root / "tests"), os.environ.get("PYTHONPATH")]))
+    result = subprocess.run(command, cwd=root, env={**os.environ, "PYTHONPATH": search_path, "GITHUB_ACTIONS": "true"},
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == -signal.SIGKILL, result.stdout + result.stderr
+    for problem in ("first problem", "second problem"):
+        assert problem in result.stdout
 
 
 def test_postgres_marker_guard_catches_direct_helper_fixture_and_const_readers(tmp_path: Path) -> None:

@@ -33,9 +33,10 @@ the normal profile's job. Every CI job that builds `ua-cedar-authorizer`
 `UA_REQUIRE_CEDAR=1` so Cedar-backed tests fail rather than silently skip if
 the binary is missing. A successful suite took 50 minutes on the shared
 runner; setup and cleanup brought the job to 63 minutes and exceeded the
-previous one-hour deadline. It stops at the first failure so its traceback is
-reported before a later deadline can hide it, and reports the slowest tests
-after completion.
+previous one-hour deadline. It stops after ten failures (`--maxfail=10`), so one
+run shows more than one problem without running on when everything is broken. In CI
+`tests/conftest.py` prints each failure as it happens, so a later deadline cannot
+hide it. The slowest tests are reported after completion.
 
 Both profiles share their test files between four pytest processes
 (`UA_TEST_PROCESSES`, pytest-xdist). In one process the suite used about one of
@@ -61,8 +62,8 @@ the three PostgreSQL test steps (`ua-telemetry` Rust tests,
 `tests/live_postgres_storage_validation.py`, and `pytest -m postgres`) run
 independently so an earlier failure does not hide later results, and a final
 gate step prints all three outcomes and fails the job if any did not succeed.
-Within the pytest step itself, `-x` stops at the first failure and `--durations=20`
-reports the slowest tests so a later job timeout cannot hide a failure.
+Within the pytest step itself, `--maxfail=10` and the immediate failure output work
+as in the fast job, and `--durations=20` reports the slowest tests.
 
 Jobs that need the development environment install it with
 `scripts/install_ci_python.py`, which uses uv with the same lock files and
