@@ -6,6 +6,7 @@ import logging
 
 import json
 import re
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,13 @@ from config_loader import (
 from custom_agents._ports import MODEL_RUNTIME_REFRESH_PORT
 from custom_agents.model_keys import last_call_used_personal_key
 from custom_agents.person_model_runtime import person_model_active
+from custom_agents.turn_work_notes import (
+    ENDED_BY_ANSWER_HELD,
+    ENDED_BY_OPEN,
+    ENDED_BY_WAIT,
+    TURN_WORK_EVENT,
+)
+from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from ua_kernel.provider_errors import ModelKeyError, classify_provider_error, iter_exception_chain
 from runtime_settings.runtime_paths import agent_layout
 from custom_agents._ports import TURN_CONTEXT_PORT
@@ -53,6 +61,14 @@ _SELECTION_REASON_PROVIDER_FAILOVER = "provider_failover"
 _SELECTION_REASON_CONFIGURED_PRIMARY_CHANGED = "configured_primary_changed"
 # Another turn already switched away from the model this call used.
 _SELECTION_REASON_ALREADY_SWITCHED = "already_switched"
+_FAILOVER_REQUEUE_EVENT = "model_provider_failover_requeue"
+_REQUEUE_STREAK_RESET_ENDED_BY = frozenset(
+    {
+        ENDED_BY_WAIT,
+        ENDED_BY_OPEN,
+        ENDED_BY_ANSWER_HELD,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -597,12 +613,16 @@ def _select_next_candidate(
     current: ModelCandidate,
     state: Dict[str, Any],
     now: datetime,
+    tried_candidates: Optional[Collection[str]] = None,
 ) -> Optional[ModelCandidate]:
+    excluded = {current.key}
+    if tried_candidates:
+        excluded.update(tried_candidates)
     for candidate in candidates:
-        if candidate.key != current.key and not _is_demoted(state, candidate, now):
+        if candidate.key not in excluded and not _is_demoted(state, candidate, now):
             return candidate
     for candidate in candidates:
-        if candidate.key != current.key:
+        if candidate.key not in excluded:
             return candidate
     return None
 
@@ -900,6 +920,7 @@ async def handle_provider_failure(
     error: BaseException,
     task_id: Optional[str],
     tool_calls_started: bool,
+    tried_candidates: Optional[Collection[str]] = None,
 ) -> Optional[ModelFailoverOutcome]:
     if not is_enabled(agent) or not is_failover_eligible_error(agent, error):
         return None
@@ -917,6 +938,17 @@ async def handle_provider_failure(
 
     cfg = _config(agent)
     if _turn_model_outdated(agent):
+        if tried_candidates and _current_candidate(agent).key in tried_candidates:
+            logging.getLogger(__name__).warning(
+                "A model call failed on an outdated model and this turn already tried the agent's "
+                "current model; stopping inline failover. event=model_failover_candidates_exhausted "
+                "agent_id=%s task_id=%s current_model=%s tried_candidates=%s",
+                getattr(agent, "id", None),
+                task_id,
+                _current_candidate(agent).key,
+                sorted(tried_candidates),
+            )
+            return None
         return _already_switched_outcome(agent, cfg, task_id=task_id, tool_calls_started=tool_calls_started)
     now = _now()
     current = _current_candidate(agent)
@@ -945,6 +977,19 @@ async def handle_provider_failure(
         )
         if not current_is_active_selection:
             state.pop("active_lease", None)
+            if tried_candidates and primary.key in tried_candidates:
+                _save_state(agent, state, cfg)
+                logging.getLogger(__name__).warning(
+                    "The updated primary model was already tried and failed on this turn; stopping "
+                    "failover. event=model_failover_candidates_exhausted agent_id=%s task_id=%s "
+                    "current_model=%s tried_candidates=%s candidates=%s",
+                    getattr(agent, "id", None),
+                    task_id,
+                    current.key,
+                    sorted(tried_candidates),
+                    [candidate.key for candidate in candidates],
+                )
+                return None
             target = primary
             target_capabilities = _candidate_capability_kwargs(agent, target)
             _save_state(agent, state, cfg)
@@ -964,10 +1009,24 @@ async def handle_provider_failure(
                 now=now,
             )
             target = _select_next_candidate(
-                candidates, current=current, state=state, now=now
+                candidates,
+                current=current,
+                state=state,
+                now=now,
+                tried_candidates=tried_candidates,
             )
             if target is None:
                 _save_state(agent, state, cfg)
+                logging.getLogger(__name__).warning(
+                    "All configured model failover candidates have already been tried on this turn. "
+                    "event=model_failover_candidates_exhausted agent_id=%s task_id=%s "
+                    "current_model=%s tried_candidates=%s candidates=%s",
+                    getattr(agent, "id", None),
+                    task_id,
+                    current.key,
+                    sorted(tried_candidates or ()),
+                    [candidate.key for candidate in candidates],
+                )
                 return None
             target_capabilities = _candidate_capability_kwargs(agent, target)
             _activate_lease(
@@ -1048,6 +1107,30 @@ def record_model_success(agent: Any, *, task_id: Optional[str]) -> None:
         _save_state(agent, state, cfg)
 
 
+def _failover_requeues_since_last_progress(task_info: Any) -> int:
+    """Count this task's failover requeues since its last completed turn progress."""
+
+    task = getattr(task_info, "task", None)
+    history = getattr(task, "execution_history", None) or ()
+    count = 0
+    for entry in history:
+        if entry_written_by_this_task(entry, events=_FAILOVER_REQUEUE_EVENT):
+            count += 1
+            continue
+        if entry_written_by_this_task(entry, events=TURN_WORK_EVENT):
+            details = (
+                entry.get("details")
+                if isinstance(entry, Mapping)
+                else getattr(entry, "details", None)
+            )
+            if (
+                isinstance(details, Mapping)
+                and details.get("ended_by") in _REQUEUE_STREAK_RESET_ENDED_BY
+            ):
+                count = 0
+    return count
+
+
 async def requeue_task_after_failover(
     agent: Any,
     *,
@@ -1067,6 +1150,26 @@ async def requeue_task_after_failover(
     selection_changed = (
         outcome.selection_reason == _SELECTION_REASON_CONFIGURED_PRIMARY_CHANGED
     )
+    if not selection_changed:
+        cfg = _config(agent)
+        candidates = _candidate_list(agent, cfg)
+        max_requeues = max(1, len(candidates))
+        prior_requeues = _failover_requeues_since_last_progress(task_info)
+        if prior_requeues >= max_requeues:
+            logger = getattr(agent, "logger", None) or logging.getLogger(__name__)
+            logger.warning(
+                "Model failover requeue budget exhausted for task; falling back to normal "
+                "provider failure handling. event=model_failover_requeue_budget_exhausted "
+                "agent_id=%s task_id=%s prior_requeues=%s max_requeues=%s from_model=%s "
+                "to_model=%s",
+                getattr(agent, "id", "unknown"),
+                task_id,
+                prior_requeues,
+                max_requeues,
+                outcome.from_candidate.key,
+                outcome.to_candidate.key,
+            )
+            return False
     recovery_kind = (
         "model-selection change" if selection_changed else "model-provider failover"
     )
@@ -1096,7 +1199,7 @@ async def requeue_task_after_failover(
             "event": (
                 "model_selection_change_requeue"
                 if selection_changed
-                else "model_provider_failover_requeue"
+                else _FAILOVER_REQUEUE_EVENT
             ),
             "selection_reason": outcome.selection_reason,
             "from_provider": outcome.from_candidate.provider,

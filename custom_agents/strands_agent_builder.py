@@ -118,21 +118,22 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         else None
     )
     from custom_agents import model_failover_runtime
+    from custom_agents.model_retry_strategy import UAModelRetryStrategy
 
     agent_signature = inspect.signature(agent_class)
     retry_strategy_config = model_failover_runtime.retry_strategy_config(agent)
     agent_kwargs: Dict[str, Any] = {}
     if "sort_tools" in agent_signature.parameters:
         agent_kwargs["sort_tools"] = True
-    if (
-        retry_strategy_config is not None
-        and "retry_strategy" in agent_signature.parameters
-    ):
-        from strands.event_loop._retry import ModelRetryStrategy
-
-        agent_kwargs["retry_strategy"] = ModelRetryStrategy(
-            **retry_strategy_config
-        )
+    if "retry_strategy" in agent_signature.parameters:
+        if retry_strategy_config is not None:
+            agent_kwargs["retry_strategy"] = UAModelRetryStrategy(
+                max_attempts=retry_strategy_config["max_attempts"],
+                initial_delay=retry_strategy_config["initial_delay"],
+                max_delay=retry_strategy_config["max_delay"],
+            )
+        else:
+            agent_kwargs["retry_strategy"] = UAModelRetryStrategy()
 
     # Strands executes AfterToolCallEvent callbacks in reverse registration order
     # (AfterToolCallEvent.should_reverse_callbacks is True). Registering

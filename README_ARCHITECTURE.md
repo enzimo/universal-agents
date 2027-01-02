@@ -701,7 +701,9 @@ each. They run in parallel on as many workers as the team allows:
   sent to administrators' Inbox by trusted code
   (`custom_agents/worker_pool_reviews.py`).
 - **Provider limits.** A worker whose model provider keeps refusing calls on a
-  delegated task does not ask the person: it pauses the task, retries after a
+  delegated task does not ask the person: it records any tool calls executed
+  during the interrupted turn as a turn work note
+  (`custom_agents/turn_work_notes.py`), pauses the task, retries after a
   growing wait and takes no new work meanwhile, and no workers of its type are
   added. After `provider_limit.max_retries` the task fails with a typed
   `TaskFailureV1` (`provider_limited`), which wakes the requester
@@ -977,10 +979,18 @@ How the lanes run, and what they share (`custom_agents.execution_lanes_runtime`)
   (`custom_agents.skill_catalog_runtime`). Building a lane's Strands agent
   re-reads skill folders only when they changed, and a rebuilt lane agent
   keeps the request's loaded tool groups.
-- Model failover: a turn whose Strands agent is older than the agent's model
-  (another turn switched after the same outage) retries on the current model
-  without recording a failure or switching again
-  (`custom_agents.model_failover_runtime`).
+- Model failover and retries: every Strands agent uses
+  `UAModelRetryStrategy` (`custom_agents/model_retry_strategy.py`), which adds
+  random jitter to exponential backoff delays, honors `Retry-After` /
+  `retry-after-ms` headers (aborting immediately when `Retry-After` exceeds
+  `max_delay`), and aborts retries immediately on exhausted-quota / billing
+  errors so failover or cooldown handling takes over. Inline failover tries
+  each configured candidate at most once per turn (with a hard reinvocation
+  cap in `LLMTurnExecutor._invoke_model`), per-task failover requeues are
+  capped at `max(1, len(candidates))` per failure sequence, and a turn whose
+  Strands agent is older than the agent's model (another turn switched after
+  the same outage) retries on the current model without recording a failure or
+  switching again (`custom_agents.model_failover_runtime`).
 - The scheduler claims due schedules while the main lane is free. While it is
   busy, the team lead still claims the schedules set up in a parallel thread,
   so their runs start on time beside other work (owner, 2026-10-29). The
@@ -2412,7 +2422,12 @@ anything is sent: the tools it called with short input previews and their
 results, and what it sent (`custom_agents/turn_work_notes.py`). A final answer
 the runtime holds back after the turn decided (for example for an access
 workflow's unfinished steps) leaves the task open too; its note, with the held
-answer, is saved once the outbox returns. Every later
+answer, is saved once the outbox returns. Turn restarts also save executed tool
+calls before clearing or requeuing the conversation: mid-turn late guidance
+saves a note (`late_guidance`) and appends a concise work summary to the
+reinvocation prompt, failover requeues save a note (`provider_failover_requeue`)
+before enqueuing the task, and delegated worker provider-limit cooldowns save a
+note (`provider_limit_cooldown`) before pausing for retry. Every later
 turn of the task shows this as "Work already done in this task", says the
 task is continuing and labels its request accordingly. Rationale: without it a
 resumed turn saw only the original request and did the work again; a scheduled

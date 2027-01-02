@@ -139,15 +139,22 @@ from custom_messages.enums import (
 from reply_routing_trace import is_reply_routing_trace_enabled
 from custom_agents.turn_work_notes import (
     ENDED_BY_ANSWER_HELD,
+    ENDED_BY_FAILOVER_REQUEUE,
+    ENDED_BY_LATE_GUIDANCE,
     ENDED_BY_OPEN,
     ENDED_BY_TOOL_LIMIT,
     ENDED_BY_WAIT,
     decision_starts_wait,
     leaves_task_open,
     note_details,
+    render_restart_work_summary,
     sent_items,
     tool_calls_from_messages,
 )
+
+# Defensive hard upper bound on inline Strands reinvocations in one turn so no
+# recovery or guidance path can ever spin indefinitely.
+MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN = 20
 
 
 async def _apply_objective_work_invocation_limits(
@@ -894,6 +901,11 @@ class _TurnState:
     # attempts reuse them, but each attempt includes them only when its own
     # model takes images: an inline failover can change the model.
     direct_images: tuple[list[ContentBlock], list[dict[str, Any]]] | None = None
+    # Provider/model keys already tried and failed during this turn so inline
+    # model failover tries each configured candidate at most once.
+    failover_tried_candidates: set[str] = field(default_factory=set)
+    # Provider/model key used for the most recent model invocation in this turn.
+    last_call_model_key: str | None = None
 
 
 class LLMTurnExecutor:
@@ -2314,8 +2326,27 @@ class LLMTurnExecutor:
     ) -> bool:
         """Apply a configured fallback and report whether the turn should retry inline."""
 
+        tried_candidates: Optional[frozenset[str]] = None
+        if turn_state is not None:
+            tried_set = getattr(turn_state, "failover_tried_candidates", None)
+            if tried_set is None:
+                tried_set = set()
+                turn_state.failover_tried_candidates = tried_set
+            failed_key = getattr(turn_state, "last_call_model_key", None)
+            if not failed_key:
+                provider = getattr(self.settings, "model_provider", None)
+                model_id = getattr(self.settings, "model_id", None)
+                if provider and model_id:
+                    failed_key = f"{provider}/{model_id}"
+            if failed_key:
+                tried_set.add(failed_key)
+            tried_candidates = frozenset(tried_set)
+
         outcome = await self.effects.handle_provider_failure(
-            error=error, task_id=task_id, tool_calls_started=tool_calls_started
+            error=error,
+            task_id=task_id,
+            tool_calls_started=tool_calls_started,
+            tried_candidates=tried_candidates,
         )
         if outcome is None:
             return False
@@ -2364,6 +2395,25 @@ class LLMTurnExecutor:
         if is_peer_answer:
             # Never requeue or alter the worker's own local task for a colleague's peer question.
             return False
+
+        # Save executed tool calls BEFORE requeuing at the front of the queue so
+        # the resumed turn knows what already ran and does not repeat side effects.
+        work_turn = turn_state
+        if work_turn is None:
+            work_turn = _TurnState(
+                msg_content=msg_content,
+                msg_header=msg_header,
+                msg_meta=msg_meta,
+            )
+            work_turn.active_task_id = task_id
+            work_turn.turn_decision_tool_name = ""
+        elif getattr(work_turn, "active_task_id", None) is None and task_id:
+            work_turn.active_task_id = task_id
+        await self._record_turn_work(
+            work_turn,
+            decision=None,
+            ended_by=ENDED_BY_FAILOVER_REQUEUE,
+        )
 
         if await self.effects.requeue_task_after_failover(
             task_id=task_id, outcome=outcome, error=error
@@ -3301,8 +3351,31 @@ class LLMTurnExecutor:
             turn.strands_invocation_attempt = 0
             turn.reasoning_summary_repair_attempted = False
             turn.stall_retry_attempted = False
+            turn.failover_tried_candidates = set()
+            turn.last_call_model_key = None
             turn.invocation_started = time.monotonic()
+            loop_iterations = 0
             while True:
+                if (
+                    turn.strands_invocation_attempt
+                    >= MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN
+                    or loop_iterations >= MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN
+                ):
+                    self.logger.error(
+                        "[%s] Reached hard model invocation attempt cap in a single turn. "
+                        "event=strands_invocation_attempt_limit_reached task_id=%s attempts=%s "
+                        "loop_iterations=%s limit=%s",
+                        self.settings.id,
+                        turn.active_task_id or "unknown",
+                        turn.strands_invocation_attempt,
+                        loop_iterations,
+                        MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN,
+                    )
+                    raise RuntimeError(
+                        "Exceeded maximum model invocation attempts "
+                        f"({MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN}) in a single turn."
+                    )
+                loop_iterations += 1
                 try:
                     model = self._require_model()
                     layer2_in_system = is_prompt_cache_middleware_registered(model)
@@ -3429,6 +3502,11 @@ class LLMTurnExecutor:
                     )
                     call_provider = self.settings.model_provider
                     call_model_id = self.settings.model_id
+                    turn.last_call_model_key = (
+                        f"{call_provider}/{call_model_id}"
+                        if call_provider and call_model_id
+                        else None
+                    )
                     call_result: Any = None
                     call_outcome = "completed"
                     call_error_kind: Optional[str] = None
@@ -3589,9 +3667,18 @@ class LLMTurnExecutor:
             self.settings.id,
             turn.active_task_id or "unknown",
         )
+        work_details = await self._record_turn_work(
+            turn,
+            decision=None,
+            ended_by=ENDED_BY_LATE_GUIDANCE,
+        )
+        suffix_parts = [late_guidance_instruction(late_guidance)]
+        work_summary = render_restart_work_summary(work_details) if work_details else ""
+        if work_summary:
+            suffix_parts.append(work_summary)
         turn.assembly = self._append_provider_prompt_suffix(
             turn.assembly,
-            text=late_guidance_instruction(late_guidance),
+            text="\n\n".join(suffix_parts),
             name="late_requester_steering",
             source="task_steering_runtime.consume_pending_proactive_guidance_message",
         )
@@ -3614,7 +3701,11 @@ class LLMTurnExecutor:
             # Only safety-filtered / refused stops may trigger a configured
             # fallback model; other unfinished stops (such as max_tokens) never
             # enter provider recovery or text-based error classification.
-            if classify_provider_error(invoke_error).content_filtered:
+            if (
+                classify_provider_error(invoke_error).content_filtered
+                and turn.strands_invocation_attempt + 1
+                < MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN
+            ):
                 tool_calls_started = self._model_failover_tool_activity_started(
                     turn.tool_call_limit_handler
                 )
@@ -3631,6 +3722,18 @@ class LLMTurnExecutor:
                     turn.provider_retry_attempt = 0
                     turn.strands_invocation_attempt += 1
                     return None
+            raise invoke_error
+        if turn.strands_invocation_attempt + 1 >= MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN:
+            self.logger.warning(
+                "[%s] Reached hard model invocation attempt cap during recovery; propagating failure. "
+                "event=strands_invocation_attempt_limit_reached task_id=%s attempts=%s limit=%s error_type=%s",
+                self.settings.id,
+                turn.active_task_id or "unknown",
+                turn.strands_invocation_attempt + 1,
+                MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN,
+                type(invoke_error).__name__,
+            )
+            _raise_provider_timeout_failure(invoke_error)
             raise invoke_error
         if (
             not turn.reasoning_summary_repair_attempted
@@ -4049,7 +4152,7 @@ class LLMTurnExecutor:
         ended_by: Optional[str] = None,
         strands_agent: Any = None,
         answer_held: bool = False,
-    ) -> None:
+    ) -> Optional[dict[str, Any]]:
         """Save what this turn did when it leaves its task open (``turn_work_notes``).
 
         Only a task request's own turn: answering a question about another
@@ -4061,25 +4164,29 @@ class LLMTurnExecutor:
         """
 
         content = turn.msg_content
-        task_id = turn.active_task_id
+        task_id = getattr(turn, "active_task_id", None)
         if not (
             task_id
             and isinstance(content, Task)
             and content.task_type == MessageMetaType.REQUEST
         ):
-            return
+            return None
+        if not (hasattr(self, "model") and hasattr(self, "tasks")):
+            return None
         if decision is not None and not answer_held and not leaves_task_open(decision):
-            return
+            return None
         started_wait = decision is not None and decision_starts_wait(decision)
         model = self.model() if strands_agent is None else strands_agent
+        decision_tool_name = getattr(turn, "turn_decision_tool_name", "") or ""
+        exclude_names = (decision_tool_name,) if decision_tool_name else ()
         tool_calls = tool_calls_from_messages(
             list(getattr(model, "messages", None) or []),
-            exclude_tool_names=(turn.turn_decision_tool_name,),
-            resolve_name=self.resolve_tool_name,
+            exclude_tool_names=exclude_names,
+            resolve_name=getattr(self, "resolve_tool_name", None),
         )
         sent = sent_items(decision) if decision is not None else []
         if not tool_calls and not sent:
-            return
+            return None
         details = note_details(
             tool_calls=tool_calls,
             sent=sent,
@@ -4103,7 +4210,7 @@ class LLMTurnExecutor:
                 self.settings.id,
                 task_id,
             )
-            return
+            return details
         if entry is None:
             self.logger.warning(
                 "Could not save what a turn did before its task waited; its next turn may repeat work. "
@@ -4111,7 +4218,7 @@ class LLMTurnExecutor:
                 self.settings.id,
                 task_id,
             )
-            return
+            return details
         self.logger.info(
             "Saved what a turn did before its task waited. event=turn_work_note_saved "
             "agent_id=%s task_id=%s ended_by=%s started_wait=%s tool_calls=%s sent=%s",
@@ -4122,6 +4229,7 @@ class LLMTurnExecutor:
             len(tool_calls),
             len(sent),
         )
+        return details
 
     async def _complete_turn(self, turn: _TurnState) -> ContentType:
         if turn.work_session is not None:

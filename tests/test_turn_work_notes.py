@@ -306,3 +306,145 @@ def test_bubbled_empty_entry_id_turn_note_does_not_count_or_duplicate(tmp_path, 
         and "subtask_id=sub_empty_id" in record.getMessage()
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_reinvoke_for_late_guidance_records_work_note_and_refreshes_prompt(tmp_path):
+    from dataclasses import replace
+
+    from custom_agents.context_engine import AssembledContext
+    from custom_agents.turn_work_notes import ENDED_BY_LATE_GUIDANCE
+
+    manager = _worker_task_manager(tmp_path)
+    messages = list(_tool_messages())
+    executor = _executor(manager, messages)
+    reset_events: list[str] = []
+
+    def reset_conversation() -> None:
+        reset_events.append("reset")
+        messages.clear()
+
+    async def consume_guidance(_task_id: str | None) -> str:
+        return "Also update the team index page."
+
+    executor.effects = replace(
+        executor.effects,
+        consume_pending_proactive_guidance_message=consume_guidance,
+        reset_llm_conversation=reset_conversation,
+        refresh_skills_plugins=lambda: None,
+    )
+    executor._take_optional_strands_snapshot = lambda: None  # type: ignore[method-assign]
+
+    turn = _turn(manager)
+    turn.strands_invocation_attempt = 0
+    turn.assembly = AssembledContext(
+        sections=[],
+        prompt="Initial prompt body",
+        char_count=len("Initial prompt body"),
+        estimated_tokens=5,
+        source_lengths=[],
+    )
+    turn.full_prompt = turn.assembly.prompt
+
+    reinvoked = await executor._reinvoke_for_late_guidance(turn)
+
+    assert reinvoked is True
+    assert reset_events == ["reset"]
+    assert messages == []
+    # Work note was persisted BEFORE the conversation was cleared.
+    notes = turn_work_notes(manager.get_task("run_1"))
+    assert len(notes) == 1
+    assert notes[0].details["ended_by"] == ENDED_BY_LATE_GUIDANCE
+    assert notes[0].details["started_wait"] is False
+    assert [call["tool"] for call in notes[0].details["tool_calls"]] == [
+        "knowledge_write",
+        "knowledge_write",
+    ]
+    assert manager.count_started_waits("run_1") == 0
+    # Reinvocation prompt includes both the guidance and the completed-tool summary.
+    assert "Also update the team index page." in turn.full_prompt
+    assert "called `knowledge_write` (success)" in turn.full_prompt
+    assert "called `knowledge_write` (error)" in turn.full_prompt
+
+
+@pytest.mark.asyncio
+async def test_recover_after_provider_failure_records_work_note_before_requeue(tmp_path):
+    from dataclasses import replace
+
+    from custom_agents.model_failover_runtime import (
+        ModelCandidate,
+        ModelFailoverOutcome,
+        ProviderFailoverRequeued,
+    )
+    from custom_agents.turn_work_notes import ENDED_BY_FAILOVER_REQUEUE
+
+    manager = _worker_task_manager(tmp_path)
+    executor = _executor(manager, _tool_messages())
+    call_order: list[str] = []
+
+    orig_record_turn_work = manager.record_turn_work
+
+    def tracked_record_turn_work(*args, **kwargs):
+        call_order.append("record_turn_work")
+        return orig_record_turn_work(*args, **kwargs)
+
+    requeue_outcome = ModelFailoverOutcome(
+        from_candidate=ModelCandidate("openai", "primary-model"),
+        to_candidate=ModelCandidate("anthropic", "fallback-model"),
+        notice="Switched to fallback-model",
+        retry_inline=False,
+        requeue_required=True,
+    )
+
+    async def fake_handle_failure(**_kwargs):
+        return requeue_outcome
+
+    async def tracked_requeue(**_kwargs):
+        call_order.append("requeue_task_after_failover")
+        return True
+
+    executor.tasks = replace(executor.tasks, record_turn_work=tracked_record_turn_work)
+    executor.effects = replace(
+        executor.effects,
+        handle_provider_failure=fake_handle_failure,
+        requeue_task_after_failover=tracked_requeue,
+        should_notify_user=lambda: False,
+    )
+    executor._notify_user_of_model_failover = lambda **_kwargs: asyncio.sleep(0)  # type: ignore[method-assign]
+    executor.read_settings = lambda: SimpleNamespace(
+        id="worker",
+        name="worker",
+        model_provider="openai",
+        model_id="primary-model",
+    )
+
+    turn = _turn(manager)
+    turn.invocation_started = 0.0
+    info = manager.get_task_info("run_1")
+
+    with pytest.raises(ProviderFailoverRequeued):
+        await executor._recover_after_provider_failure(
+            error=RuntimeError("429 overloaded"),
+            task_id="run_1",
+            tool_calls_started=True,
+            msg_content=info.task,
+            msg_header=info.header,
+            msg_meta=info.meta,
+            tool_call_limit_handler=None,
+            turn_state=turn,
+        )
+
+    assert call_order == ["record_turn_work", "requeue_task_after_failover"]
+    notes = turn_work_notes(manager.get_task("run_1"))
+    assert len(notes) == 1
+    assert notes[0].details["ended_by"] == ENDED_BY_FAILOVER_REQUEUE
+    assert notes[0].details["started_wait"] is False
+    assert [call["tool"] for call in notes[0].details["tool_calls"]] == [
+        "knowledge_write",
+        "knowledge_write",
+    ]
+    assert manager.count_started_waits("run_1") == 0
+    # Resumed turn's prompt shows the completed work before the failover requeue.
+    resumed = _prompt(manager)
+    assert EARLIER_TURN_WORK_HEADING in resumed
+    assert "called `knowledge_write` (success)" in resumed

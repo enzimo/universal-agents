@@ -60,6 +60,9 @@ ENDED_BY_WAIT = "waiting"
 ENDED_BY_OPEN = "task_still_open"
 ENDED_BY_TOOL_LIMIT = "tool_call_limit"
 ENDED_BY_ANSWER_HELD = "answer_held"
+ENDED_BY_LATE_GUIDANCE = "late_guidance"
+ENDED_BY_FAILOVER_REQUEUE = "provider_failover_requeue"
+ENDED_BY_PROVIDER_COOLDOWN = "provider_limit_cooldown"
 
 # Bounds that keep notes and their prompt section small.
 MAX_TOOL_CALLS_PER_NOTE = 40
@@ -838,6 +841,9 @@ def note_summary(details: Mapping[str, Any]) -> str:
         ENDED_BY_WAIT: "then waited",
         ENDED_BY_TOOL_LIMIT: "then paused at its tool-call budget",
         ENDED_BY_ANSWER_HELD: "then gave a final answer that was held back",
+        ENDED_BY_LATE_GUIDANCE: "then restarted for mid-turn guidance",
+        ENDED_BY_FAILOVER_REQUEUE: "then requeued after a provider failover",
+        ENDED_BY_PROVIDER_COOLDOWN: "then paused for a provider-limit cooldown",
     }.get(str(details.get("ended_by")), "and left the task open")
     return f"Turn called {count} tool(s), sent {len(sent)} message(s), {ending}."
 
@@ -891,11 +897,35 @@ def _render_note(number: int, entry: TaskHistoryEntry) -> str:
     return "\n".join(lines)
 
 
+def render_restart_work_summary(details: Mapping[str, Any]) -> str:
+    """Concise inline summary of tool calls already run before an in-turn restart."""
+
+    tool_calls = list(details.get("tool_calls") or [])
+    hidden = int(details.get("tool_calls_not_shown") or 0)
+    if not tool_calls and not hidden:
+        return ""
+    lines = [
+        "Work already completed in the just-finished model call before this restart "
+        "(do not repeat completed side effects unless the new guidance asks for it):"
+    ]
+    for call in tool_calls:
+        lines.append(f"- called `{call.get('tool')}` ({call.get('status')}): {call.get('input')}")
+    if hidden:
+        lines.append(f"- and {hidden} more tool call(s)")
+    rendered = "\n".join(lines)
+    if len(rendered) > MAX_SECTION_CHARS:
+        rendered = rendered[: MAX_SECTION_CHARS - 1] + "…"
+    return rendered
+
+
 __all__ = [
     "CONTINUATION_NOTE",
     "EARLIER_TURN_WORK_HEADING",
     "ENDED_BY_ANSWER_HELD",
+    "ENDED_BY_FAILOVER_REQUEUE",
+    "ENDED_BY_LATE_GUIDANCE",
     "ENDED_BY_OPEN",
+    "ENDED_BY_PROVIDER_COOLDOWN",
     "ENDED_BY_TOOL_LIMIT",
     "ENDED_BY_WAIT",
     "TURN_WORK_EVENT",
@@ -910,6 +940,7 @@ __all__ = [
     "note_details",
     "note_summary",
     "render_earlier_turn_work",
+    "render_restart_work_summary",
     "sent_items",
     "tool_calls_from_messages",
     "turn_work_notes",

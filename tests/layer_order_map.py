@@ -339,6 +339,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.model_choice": "DP5",
     "custom_agents.model_failover_runtime": "DP2t",
     "custom_agents.model_keys": "DP2t",
+    "custom_agents.model_retry_strategy": "DP2t",
     "custom_agents.model_runtime_profile": "DP2t",
     "custom_agents.model_settings_view": "DP2t",
     "custom_agents.model_stream_watchdog": "DP2t",

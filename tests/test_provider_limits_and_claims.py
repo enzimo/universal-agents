@@ -106,6 +106,125 @@ async def test_retries_used_up_fail_the_task_with_a_typed_reason(tmp_path):
     assert states == []
 
 
+@pytest.mark.asyncio
+async def test_provider_limit_cooldown_records_executed_tool_calls_before_pausing(tmp_path):
+    from custom_agents.turn_work_notes import (
+        ENDED_BY_PROVIDER_COOLDOWN,
+        TURN_WORK_EVENT,
+        turn_work_notes,
+    )
+    from custom_agents.task_manager import TaskManager
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "work.db")}})
+    manager = TaskManager(storage_settings=storage)
+    manager.set_owner_identity("worker_1", "Worker", "team_t", "WebResearchAgent")
+    task = Task(
+        task_id="sub_1",
+        parent_task_id="parent_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Fetch and write report",
+    )
+    manager.add_task(
+        task,
+        MessageHeader(from_agent_id="lead"),
+        MessageMeta(),
+        owner_person_id="person_1",
+    )
+    manager.update_main_task_state("sub_1", ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
+    task_info = manager.get_task_info("sub_1")
+    assert task_info is not None
+
+    strands_messages = [
+        {"role": "user", "content": [{"text": "prompt"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"toolUse": {"toolUseId": "tc_1", "name": "file_write", "input": {"path": "report.md"}}}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"toolResult": {"toolUseId": "tc_1", "status": "success", "content": [{"text": "written"}]}}
+            ],
+        },
+    ]
+    agent = SimpleNamespace(
+        id="worker_1",
+        name="Worker",
+        team_id="team_t",
+        named_agent_type="WebResearchAgent",
+        model_provider="litellm",
+        model_id="model-x",
+        task_manager=manager,
+        logger=logging.getLogger("provider-test"),
+        strands_runtime=SimpleNamespace(strands_agent=SimpleNamespace(messages=strands_messages)),
+        pending_work=AgentPendingWorkState(
+            provider_cooldown_until=None,
+            provider_cooldown=None,
+        ),
+        schedule_provider_cooldown_retry=AsyncMock(),
+    )
+
+    with pytest.raises(ProviderCooldownScheduled):
+        await handle_delegated_provider_limit(agent, task_info=task_info, error=_Overloaded("rate limited"))
+
+    saved_notes = turn_work_notes(manager.get_task("sub_1"))
+    assert len(saved_notes) == 1
+    assert saved_notes[0].details["event"] == TURN_WORK_EVENT
+    assert saved_notes[0].details["ended_by"] == ENDED_BY_PROVIDER_COOLDOWN
+    assert saved_notes[0].details["started_wait"] is False
+    assert [c["tool"] for c in saved_notes[0].details["tool_calls"]] == ["file_write"]
+    assert manager.count_started_waits("sub_1") == 0
+    assert "called `file_write` (success)" in manager.render_earlier_turn_work_markdown("sub_1")
+
+
+@pytest.mark.asyncio
+async def test_provider_limit_cooldown_skips_duplicate_note_when_failover_already_recorded_it(tmp_path):
+    from custom_agents.turn_work_notes import (
+        ENDED_BY_FAILOVER_REQUEUE,
+        TURN_WORK_EVENT,
+        note_details,
+    )
+
+    agent, task_info, _states, entries, _storage = _worker(tmp_path)
+    task_info.task.execution_history.append(
+        TaskHistoryEntry(
+            summary="recorded before failover",
+            details=note_details(
+                tool_calls=[{"tool": "file_write", "input": "report.md", "status": "success"}],
+                sent=[],
+                started_wait=False,
+                ended_by=ENDED_BY_FAILOVER_REQUEUE,
+            ),
+        )
+    )
+    agent.strands_runtime = SimpleNamespace(
+        strands_agent=SimpleNamespace(
+            messages=[
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"toolUse": {"toolUseId": "tc_1", "name": "file_write", "input": {"path": "report.md"}}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"toolResult": {"toolUseId": "tc_1", "status": "success", "content": [{"text": "ok"}]}}
+                    ],
+                },
+            ]
+        )
+    )
+
+    with pytest.raises(ProviderCooldownScheduled):
+        await handle_delegated_provider_limit(agent, task_info=task_info, error=_Overloaded("rate limited"))
+
+    assert [e.get("event") for e in entries] == [PROVIDER_LIMIT_COOLDOWN_EVENT]
+    assert not any(e.get("event") == TURN_WORK_EVENT for e in entries)
+
+
 # -- claims on the requester ---------------------------------------------------------
 
 
