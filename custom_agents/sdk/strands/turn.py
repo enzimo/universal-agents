@@ -81,6 +81,7 @@ from ua_kernel.ports.observation import (
     ContextDebugDumpPluginProtocol,
 )
 from ua_kernel.provider_errors import (
+    ModelStreamTimeoutError,
     ProviderConnectivityError,
     ProviderTimeoutError,
     classify_provider_error,
@@ -878,6 +879,7 @@ class _TurnState:
     pending_failed_call_telemetry: dict[str, Any] | None = None
     strands_invocation_attempt: int = field(init=False)
     reasoning_summary_repair_attempted: bool = field(init=False)
+    stall_retry_attempted: bool = False
     # The turn's stop for its tool commands, from set_active_execution_context.
     tool_stop: ToolStopHandle | None = None
     # What the turn read for itself at its start (TurnStartNotes). The outbox
@@ -3298,6 +3300,7 @@ class LLMTurnExecutor:
             turn.provider_retry_attempt = 0
             turn.strands_invocation_attempt = 0
             turn.reasoning_summary_repair_attempted = False
+            turn.stall_retry_attempted = False
             turn.invocation_started = time.monotonic()
             while True:
                 try:
@@ -3608,8 +3611,26 @@ class LLMTurnExecutor:
             # invocation at once, so the turn is not run again inline.
             raise invoke_error
         if isinstance(invoke_error, ModelReplyUnfinished):
-            # The provider answered, so it is not at fault; the tool names in
-            # this error's text must not be read as a provider failure.
+            # Only safety-filtered / refused stops may trigger a configured
+            # fallback model; other unfinished stops (such as max_tokens) never
+            # enter provider recovery or text-based error classification.
+            if classify_provider_error(invoke_error).content_filtered:
+                tool_calls_started = self._model_failover_tool_activity_started(
+                    turn.tool_call_limit_handler
+                )
+                if await self._recover_after_provider_failure(
+                    error=invoke_error,
+                    task_id=turn.active_task_id,
+                    tool_calls_started=tool_calls_started,
+                    msg_content=turn.msg_content,
+                    msg_header=turn.msg_header,
+                    msg_meta=turn.msg_meta,
+                    tool_call_limit_handler=turn.tool_call_limit_handler,
+                    turn_state=turn,
+                ):
+                    turn.provider_retry_attempt = 0
+                    turn.strands_invocation_attempt += 1
+                    return None
             raise invoke_error
         if (
             not turn.reasoning_summary_repair_attempted
@@ -3767,8 +3788,58 @@ class LLMTurnExecutor:
             turn.provider_retry_attempt = 0
             turn.strands_invocation_attempt += 1
             return None
+        if self._retry_stalled_model_call(
+            turn, invoke_error, tool_calls_started=tool_calls_started
+        ):
+            return None
         _raise_provider_timeout_failure(invoke_error)
         raise invoke_error
+
+    def _retry_stalled_model_call(
+        self,
+        turn: _TurnState,
+        invoke_error: Exception,
+        *,
+        tool_calls_started: bool,
+    ) -> bool:
+        """Retry a stalled or mid-stream-dropped model call once before failing when no tools started."""
+        if turn.stall_retry_attempted or tool_calls_started:
+            return False
+        classified = classify_provider_error(invoke_error)
+        if (
+            classified.model_key
+            or classified.key_rejected
+            or classified.billing_exhausted
+            or classified.connectivity
+            or classified.content_filtered
+        ):
+            return False
+        if not (
+            isinstance(invoke_error, ModelStreamTimeoutError)
+            or classified.timeout
+            or classified.connection_dropped
+        ):
+            return False
+        turn.stall_retry_attempted = True
+        self._flush_pending_failed_call_telemetry(turn)
+        self.logger.warning(
+            "[%s] Retrying stalled or dropped model call once before failing. "
+            "event=model_call_stall_retry task_id=%s provider=%s model_id=%s error_type=%s",
+            self.settings.id,
+            turn.active_task_id or "unknown",
+            self.settings.model_provider,
+            self.settings.model_id,
+            type(invoke_error).__name__,
+        )
+        self.effects.reset_llm_conversation()
+        self.effects.refresh_skills_plugins()
+        self._take_optional_strands_snapshot()
+        if turn.tool_call_limit_handler is not None:
+            turn.tool_call_limit_handler.cancel_callback = getattr(
+                self.model(), "cancel", None
+            )
+        turn.strands_invocation_attempt += 1
+        return True
 
     def decode_result(
         self, *, result: AgentResult, msg_content: ContentType, msg_meta: MessageMeta
