@@ -79,7 +79,8 @@ even when `gateway.users.enabled` is false; in a bot DM, when
 is false) is refused. DMs and group DMs between other people through a
 user-installed app are not treated as a bot DM and must satisfy
 `allowed_channel_ids`. Refused slash commands receive an ephemeral reply and
-are logged with `newuser_target=...`; see the `Allowlists and Slash Commands`
-section of the Discord channel guide (`channels/discord.md`) for the full
-rules. Changing those channel allowlists is a static adapter config change and
-may require restart or config reload.
+are logged with `newuser_target=...`; see
+[Allowlists and Slash Commands](../channels/discord.md#allowlists-and-slash-commands)
+in the Discord channel guide for the full rules. Changing those channel
+allowlists is a static adapter config change and may require restart or config
+reload.

@@ -9,8 +9,8 @@ All users open the same `/webchat` page. Do not create per-user URLs and do not
 put a token or invitation code in a URL.
 
 Authenticated Web Chat supports the browser-relevant `/user` forms:
-`help`, `status`, `list`, `enable`, `disable`, `remove`, `role`, `token`,
-`invite`, and `code`.
+`help`, `status`, `list`, `enable`, `disable`, `remove`, `restore`, `role`,
+`team-keys`, `token`, `invite`, and `code`.
 The signed Web Chat session determines who runs the command; a browser request
 cannot supply or impersonate another canonical user.
 

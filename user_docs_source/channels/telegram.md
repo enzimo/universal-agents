@@ -30,7 +30,7 @@ For groups and supergroups, add allowed group chat ids and optional topic
 scoping:
 
 ```bash
---telegram-group-policy mention_only
+--telegram-group-policy mention
 --telegram-topic-scoped-sessions
 ```
 
@@ -85,8 +85,8 @@ Limits:
 
 ## Offline Policy
 
-`telegram.manager_offline_policy` controls behavior when the gateway is up but
-the manager route is unavailable.
+`interactive_apps.plugins.builtin.telegram.settings.manager_offline_policy`
+controls behavior when the gateway is up but the manager route is unavailable.
 
 The default `pause_telegram_polling` policy:
 
