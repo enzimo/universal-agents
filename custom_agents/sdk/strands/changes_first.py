@@ -66,10 +66,28 @@ NOT_RUN_TEXT = (
 
 RecordKindOf = Callable[[str, Mapping[str, Any]], ChangeRecordKind | None]
 PausesTaskOf = Callable[[str, Mapping[str, Any]], bool]
+BarrierOf = Callable[[str, Mapping[str, Any]], bool]
 
 
 class ChangesFirstToolExecutor(ConcurrentToolExecutor):
-    """Record changes first, then other calls in parallel, then task-pausing calls one at a time (C22, C28)."""
+    """Order each model step around barriers, running changes first, others in parallel, and pausing calls serially (C22, C28).
+
+    When a step contains no barriers (or ``is_barrier_of`` is ``None``), the
+    whole step forms one segment: record changes run serially -> other calls
+    run in parallel -> task-pausing calls run serially.
+
+    When a step contains one or more barriers (for example ``shell`` or
+    ``python_env`` ``create``/``install``/``run``), the step is split into
+    ordered segments separated by each barrier so relative call order across
+    barriers is never reordered or raced:
+    - Each segment runs its own ``changes`` serially, then its ``others`` in
+      parallel, then its ``pausing`` calls serially (so a pausing call placed
+      before a barrier still pauses before the barrier runs).
+    - Each barrier then runs alone.
+    - If any change, pausing call, or barrier fails or pauses (or if a parallel
+      ``other`` call pauses), every remaining call in the step (later segments,
+      barriers, and pausing calls) receives ``NOT_RUN_TEXT`` without starting.
+    """
 
     def __init__(
         self,
@@ -77,11 +95,36 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         *,
         resolve_name: NameResolver | None = None,
         pauses_task_of: PausesTaskOf | None = None,
+        is_barrier_of: BarrierOf | None = None,
     ) -> None:
         super().__init__()
         self._record_kind_of = record_kind_of
         self._resolve_name = resolve_name
         self._pauses_task_of = pauses_task_of
+        self._is_barrier_of = is_barrier_of
+
+    def _is_barrier(self, tool_use: ToolUse) -> bool:
+        if self._is_barrier_of is None:
+            return False
+        resolved = resolve_tool_use(tool_use, resolve_name=self._resolve_name)
+        return bool(resolved.name and self._is_barrier_of(resolved.name, resolved.inputs or {}))
+
+    def _split_segments(self, tool_uses: list[ToolUse]) -> list[tuple[list[ToolUse], ToolUse | None]]:
+        """Split ``tool_uses`` into ordered ``(segment, trailing_barrier)`` stages."""
+
+        if self._is_barrier_of is None:
+            return [(list(tool_uses), None)]
+        stages: list[tuple[list[ToolUse], ToolUse | None]] = []
+        current: list[ToolUse] = []
+        for tool_use in tool_uses:
+            if self._is_barrier(tool_use):
+                stages.append((current, tool_use))
+                current = []
+            else:
+                current.append(tool_use)
+        if current or not stages:
+            stages.append((current, None))
+        return stages
 
     def _split_groups(self, tool_uses: list[ToolUse]) -> tuple[list[ToolUse], list[ToolUse], list[ToolUse]]:
         """Partition a step into ``(record_changes, other_calls, pausing_calls)`` (C28)."""
@@ -112,6 +155,96 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         changes, others, pausing = self._split_groups(tool_uses)
         return changes, others + pausing
 
+    async def _run_serial_group(
+        self,
+        agent: "Agent",
+        calls: list[ToolUse],
+        after_group: list[ToolUse],
+        tool_results: list[ToolResult],
+        trace: tuple[Any, ...],
+        stopped_flag: list[bool],
+    ) -> AsyncGenerator[TypedEvent, None]:
+        """Run ``calls`` one at a time; on failure or pause, skip remaining calls and ``after_group``."""
+
+        for index, tool_use in enumerate(calls):
+            paused = False
+            async for event in ToolExecutor._stream_with_trace(agent, tool_use, tool_results, *trace):
+                paused = paused or isinstance(event, ToolInterruptEvent)
+                yield event
+            if paused or not _succeeded(tool_results, tool_use):
+                for skipped in _skip(
+                    agent,
+                    tool_use,
+                    paused,
+                    calls[index + 1 :] + after_group,
+                    tool_results,
+                    resolve_name=self._resolve_name,
+                ):
+                    yield skipped
+                stopped_flag[0] = True
+                return
+
+    async def _run_parallel_others(
+        self,
+        agent: "Agent",
+        others: list[ToolUse],
+        after_others: list[ToolUse],
+        tool_results: list[ToolResult],
+        trace: tuple[Any, ...],
+        stopped_flag: list[bool],
+    ) -> AsyncGenerator[TypedEvent, None]:
+        """Run non-change, non-pausing calls in parallel; skip ``after_others`` if any pauses."""
+
+        if not others:
+            return
+        others_paused = False
+        async for event in super()._execute(agent, others, tool_results, *trace):
+            others_paused = others_paused or isinstance(event, ToolInterruptEvent)
+            yield event
+        if not others_paused or not after_others:
+            return
+        for skipped in _skip(
+            agent,
+            others[-1],
+            True,
+            after_others,
+            tool_results,
+            resolve_name=self._resolve_name,
+        ):
+            yield skipped
+        stopped_flag[0] = True
+
+    async def _execute_stage(
+        self,
+        agent: "Agent",
+        segment: list[ToolUse],
+        barrier: ToolUse | None,
+        after_barrier: list[ToolUse],
+        tool_results: list[ToolResult],
+        trace: tuple[Any, ...],
+        stopped_flag: list[bool],
+    ) -> AsyncGenerator[TypedEvent, None]:
+        """Execute one segment (changes -> parallel others -> pausing) and its trailing barrier."""
+
+        after_segment = ([barrier] if barrier is not None else []) + after_barrier
+        changes, others, pausing = self._split_groups(segment)
+        phases = (
+            self._run_serial_group(agent, changes, others + pausing + after_segment, tool_results, trace, stopped_flag),
+            self._run_parallel_others(agent, others, pausing + after_segment, tool_results, trace, stopped_flag),
+            self._run_serial_group(agent, pausing, after_segment, tool_results, trace, stopped_flag),
+        )
+        for phase in phases:
+            async for event in phase:
+                yield event
+            if stopped_flag[0]:
+                return
+        if barrier is None:
+            return
+        async for event in self._run_serial_group(
+            agent, [barrier], after_barrier, tool_results, trace, stopped_flag
+        ):
+            yield event
+
     @override
     async def _execute(
         self,
@@ -124,59 +257,29 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         structured_output_context: "StructuredOutputContext | None" = None,
     ) -> AsyncGenerator[TypedEvent, None]:
         first_result = len(tool_results)
-        changes, others, pausing = self._split_groups(tool_uses)
         trace = (cycle_trace, cycle_span, invocation_state, structured_output_context)
-        for index, tool_use in enumerate(changes):
-            paused = False
-            async for event in ToolExecutor._stream_with_trace(agent, tool_use, tool_results, *trace):
-                paused = paused or isinstance(event, ToolInterruptEvent)
+        stages = self._split_segments(tool_uses)
+        stopped = [False]
+
+        for stage_index, (segment, barrier) in enumerate(stages):
+            after_barrier = _flatten_stages(stages[stage_index + 1 :])
+            async for event in self._execute_stage(
+                agent, segment, barrier, after_barrier, tool_results, trace, stopped
+            ):
                 yield event
-            if paused or not _succeeded(tool_results, tool_use):
-                for skipped in _skip(
-                    agent,
-                    tool_use,
-                    paused,
-                    changes[index + 1 :] + others + pausing,
-                    tool_results,
-                    resolve_name=self._resolve_name,
-                ):
-                    yield skipped
-                others = []
-                pausing = []
+            if stopped[0]:
                 break
-        if others:
-            others_paused = False
-            async for event in super()._execute(agent, others, tool_results, *trace):
-                others_paused = others_paused or isinstance(event, ToolInterruptEvent)
-                yield event
-            if others_paused and pausing:
-                for skipped in _skip(
-                    agent,
-                    others[-1],
-                    True,
-                    pausing,
-                    tool_results,
-                    resolve_name=self._resolve_name,
-                ):
-                    yield skipped
-                pausing = []
-        for index, tool_use in enumerate(pausing):
-            paused = False
-            async for event in ToolExecutor._stream_with_trace(agent, tool_use, tool_results, *trace):
-                paused = paused or isinstance(event, ToolInterruptEvent)
-                yield event
-            if paused or not _succeeded(tool_results, tool_use):
-                for skipped in _skip(
-                    agent,
-                    tool_use,
-                    paused,
-                    pausing[index + 1 :],
-                    tool_results,
-                    resolve_name=self._resolve_name,
-                ):
-                    yield skipped
-                break
+
         _keep_call_order(tool_results, first_result, tool_uses)
+
+
+def _flatten_stages(stages: list[tuple[list[ToolUse], ToolUse | None]]) -> list[ToolUse]:
+    flattened: list[ToolUse] = []
+    for segment, barrier in stages:
+        flattened.extend(segment)
+        if barrier is not None:
+            flattened.append(barrier)
+    return flattened
 
 
 def _display_name(tool_use: ToolUse, *, resolve_name: NameResolver | None = None) -> str:
@@ -230,4 +333,4 @@ def _keep_call_order(tool_results: list[ToolResult], first_result: int, tool_use
     )
 
 
-__all__ = ["NOT_RUN_TEXT", "ChangesFirstToolExecutor", "PausesTaskOf", "RecordKindOf"]
+__all__ = ["NOT_RUN_TEXT", "BarrierOf", "ChangesFirstToolExecutor", "PausesTaskOf", "RecordKindOf"]

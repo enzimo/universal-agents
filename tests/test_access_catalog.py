@@ -78,10 +78,15 @@ def test_always_shown_and_key_inputs_metadata_match_real_tool_schemas(catalog):
         ("      note_read: {level: read, always_shown: 'yes'}\n", "always_shown must be a boolean"),
         ("      note_read: {level: read, always_shown: 1}\n", "always_shown must be a boolean"),
         ("      note_read: {level: read, pauses_task: 'true'}\n", "pauses_task must be a boolean"),
+        ("      note_read: {level: read, step_barrier: 'true'}\n", "step_barrier must be a boolean"),
         ("      note_read: {level: read, key_inputs: fact_text}\n", "key_inputs must be a non-empty list"),
         ("      note_read: {level: read, key_inputs: []}\n", "key_inputs must be a non-empty list"),
         ("      note_read: {level: read, key_inputs: [a, a]}\n", "duplicate key_inputs entry"),
         ("      note_read: {level: read, key_inputs: ['  ']}\n", "non-empty strings without padding"),
+        (
+            "      note_op:\n        argument: action\n        values: {read: read, run: write}\n        step_barrier_values: [nope]\n",
+            "step_barrier_values for values it does not take",
+        ),
     ],
 )
 def test_the_loader_refuses_invalid_function_presentation_metadata(tmp_path, functions_yaml, message):
@@ -89,6 +94,23 @@ def test_the_loader_refuses_invalid_function_presentation_metadata(tmp_path, fun
 
     with pytest.raises(CatalogError, match=message):
         _function_tool_catalog(tmp_path, functions_yaml)
+
+
+def test_file_edit_and_step_barrier_catalog_metadata(catalog):
+    from custom_messages.enums import ChangeRecordKind
+
+    resolved = catalog.resolve_function("file_edit")
+    assert (resolved.tool_id, resolved.level) == ("fn:files", WRITE)
+    assert catalog.record_kind("file_edit") is ChangeRecordKind.FILE
+    assert catalog.is_step_barrier("file_edit") is False
+    assert catalog.is_step_barrier("file_read") is False
+    assert catalog.is_step_barrier("file_write") is False
+
+    assert catalog.is_step_barrier("shell") is True
+    for action in ("create", "install", "run", "CREATE"):
+        assert catalog.is_step_barrier("python_env", {"action": action}) is True, action
+    for action in ("list", "inspect", "write_file", "delete"):
+        assert catalog.is_step_barrier("python_env", {"action": action}) is False, action
 
 
 def test_validate_refuses_function_marked_both_not_offered_and_always_shown(tmp_path):

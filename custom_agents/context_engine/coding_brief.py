@@ -7,7 +7,7 @@ outcomes for coding turns without spawning any OS subprocesses:
   the verified ``WorkspaceScope``.
 - Changed files collected primarily from the current task's recorded file
   writes/moves in ``task.execution_history`` (``turn_work_before_wait`` tool
-  calls for ``file_write``, ``file_move``, and ``python_env`` writes).
+  calls for ``file_write``, ``file_edit``, ``file_move``, and ``python_env`` writes).
 - Recent verification command and result extracted from ``turn_work_before_wait``
   ``shell`` / ``python_env`` tool call records or structured
   ``verification_command`` history details, redacted defensively before render
@@ -49,7 +49,7 @@ _LOGGER = logging.getLogger(__name__)
 DEFAULT_CODING_BRIEF_MAX_TOKENS = 240
 MAX_VERIFICATION_ITEMS = 2
 
-_FILE_MUTATION_TOOLS = frozenset({"file_write", "file_move", "python_env"})
+_FILE_MUTATION_TOOLS = frozenset({"file_write", "file_edit", "file_move", "python_env"})
 _PATH_FIELD_RE = re.compile(
     r"""["'](?:path|file_path|destination|dest|target_path)["']\s*:\s*["']([^"'\n]{1,240})["']"""
 )

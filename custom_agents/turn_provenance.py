@@ -194,6 +194,7 @@ TRUSTED_INTERNAL_TOOLS: frozenset[str] = frozenset(
         "long_wait",
         "file_read",
         "file_write",
+        "file_edit",
         "file_move",
         "workspace_file_link",
         "inspect_user_attachment",

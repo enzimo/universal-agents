@@ -157,6 +157,11 @@ class FunctionBinding:
     pauses_task: bool = False
     # For argument-dispatched functions, specific argument values that pause the task.
     pauses_task_values: frozenset[str] = field(default_factory=frozenset)
+    # Whether this function acts as an ordering barrier in a model step
+    # (runs alone in its relative position, custom_agents.sdk.strands.changes_first).
+    step_barrier: bool = False
+    # For argument-dispatched functions, specific argument values that act as a step barrier.
+    step_barrier_values: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -182,9 +187,12 @@ def _level(value: Any, *, where: str) -> AccessLevel:
 # ``record_kind: none``: the operation changes something, but no record whose
 # changes run first in a model step.
 NO_RECORD_KIND = "none"
-_COMMON_FUNCTION_KEYS = frozenset({"always_shown", "key_inputs", "pauses_task"})
+_COMMON_FUNCTION_KEYS = frozenset({"always_shown", "key_inputs", "pauses_task", "step_barrier"})
 _FIXED_FUNCTION_KEYS = frozenset({"level", "record_kind"}) | _COMMON_FUNCTION_KEYS
-_ARGUMENT_FUNCTION_KEYS = frozenset({"argument", "values", "record_kinds", "pauses_task_values"}) | _COMMON_FUNCTION_KEYS
+_ARGUMENT_FUNCTION_KEYS = (
+    frozenset({"argument", "values", "record_kinds", "pauses_task_values", "step_barrier_values"})
+    | _COMMON_FUNCTION_KEYS
+)
 
 
 def _record_kind(value: Any, *, where: str) -> ChangeRecordKind | None:
@@ -232,13 +240,39 @@ def _key_inputs(spec: Mapping[str, Any], *, where: str) -> tuple[str, ...]:
     return tuple(cleaned)
 
 
+def _argument_value_set(
+    spec: Mapping[str, Any],
+    key: str,
+    valid_values: Iterable[str],
+    *,
+    where: str,
+) -> frozenset[str]:
+    raw_vals = spec.get(key)
+    if raw_vals is None:
+        return frozenset()
+    if not isinstance(raw_vals, list):
+        raise CatalogError(f"{where}: {key} must be a list of strings")
+    seen: set[str] = set()
+    for item in raw_vals:
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            raise CatalogError(f"{where}: {key} entries must be non-empty strings, not {item!r}")
+        low = item.lower()
+        if low in seen:
+            raise CatalogError(f"{where}: duplicate {key} entry {item!r}")
+        seen.add(low)
+    unknown = sorted(seen - {v.lower() for v in valid_values})
+    if unknown:
+        raise CatalogError(f"{where}: {key} for values it does not take: {unknown}")
+    return frozenset(seen)
+
+
 def _function_binding(
     tool_id: str, function: str, spec: Any
 ) -> tuple[FunctionBinding, dict[str, ChangeRecordKind | None]]:
     """One function's binding, and the record kinds its operations declare (None for ``none``).
 
-    A function is ``function: level``, ``function: {level, record_kind, always_shown, key_inputs, pauses_task}``, or
-    ``function: {argument, values, record_kinds, always_shown, key_inputs, pauses_task}`` with a level per argument
+    A function is ``function: level``, ``function: {level, record_kind, always_shown, key_inputs, pauses_task, step_barrier}``, or
+    ``function: {argument, values, record_kinds, always_shown, key_inputs, pauses_task, step_barrier}`` with a level per argument
     value and a record kind per changing value.
     """
 
@@ -247,6 +281,7 @@ def _function_binding(
         return FunctionBinding(tool_id, function, level=_level(spec, where=where)), {}
     always_shown = _bool_flag(spec, "always_shown", where=where)
     pauses_task = _bool_flag(spec, "pauses_task", where=where)
+    step_barrier = _bool_flag(spec, "step_barrier", where=where)
     key_inputs = _key_inputs(spec, where=where)
     if "argument" not in spec:
         _check_keys(spec, _FIXED_FUNCTION_KEYS, {"level"}, where=where)
@@ -258,6 +293,7 @@ def _function_binding(
                 always_shown=always_shown,
                 key_inputs=key_inputs,
                 pauses_task=pauses_task,
+                step_barrier=step_barrier,
             )
             return binding, {}
         kind = _record_kind(spec["record_kind"], where=where)
@@ -269,6 +305,7 @@ def _function_binding(
             always_shown=always_shown,
             key_inputs=key_inputs,
             pauses_task=pauses_task,
+            step_barrier=step_barrier,
         )
         return binding, {function: kind}
     _check_keys(spec, _ARGUMENT_FUNCTION_KEYS, {"argument", "values"}, where=where)
@@ -277,25 +314,8 @@ def _function_binding(
     unknown = sorted(set(kinds) - set(values))
     if unknown:
         raise CatalogError(f"{where}: record kinds for values it does not take: {unknown}")
-    raw_pause_vals = spec.get("pauses_task_values")
-    pauses_task_values: frozenset[str] = frozenset()
-    if raw_pause_vals is not None:
-        if not isinstance(raw_pause_vals, list):
-            raise CatalogError(f"{where}: pauses_task_values must be a list of strings")
-        parsed_pause: list[str] = []
-        seen_pause: set[str] = set()
-        for item in raw_pause_vals:
-            if not isinstance(item, str) or not item.strip() or item != item.strip():
-                raise CatalogError(f"{where}: pauses_task_values entries must be non-empty strings, not {item!r}")
-            low = item.lower()
-            if low in seen_pause:
-                raise CatalogError(f"{where}: duplicate pauses_task_values entry {item!r}")
-            seen_pause.add(low)
-            parsed_pause.append(low)
-        unknown_pause = sorted(seen_pause - {v.lower() for v in values})
-        if unknown_pause:
-            raise CatalogError(f"{where}: pauses_task_values for values it does not take: {unknown_pause}")
-        pauses_task_values = frozenset(parsed_pause)
+    pauses_task_values = _argument_value_set(spec, "pauses_task_values", values, where=where)
+    step_barrier_values = _argument_value_set(spec, "step_barrier_values", values, where=where)
     binding = FunctionBinding(
         tool_id,
         function,
@@ -306,6 +326,8 @@ def _function_binding(
         key_inputs=key_inputs,
         pauses_task=pauses_task,
         pauses_task_values=pauses_task_values,
+        step_barrier=step_barrier,
+        step_barrier_values=step_barrier_values,
     )
     return binding, {f"{function}.{value}": kind for value, kind in kinds.items()}
 
@@ -825,6 +847,19 @@ class ToolCatalog:
         if binding.argument is not None and binding.pauses_task_values:
             value = str((arguments or {}).get(binding.argument) or "").strip().lower()
             return value in binding.pauses_task_values
+        return False
+
+    def is_step_barrier(self, function: str, arguments: Mapping[str, Any] | None = None) -> bool:
+        """Whether a function call acts as an ordering barrier in a model step."""
+
+        binding = self.functions.get(function)
+        if binding is None:
+            return False
+        if binding.step_barrier:
+            return True
+        if binding.argument is not None and binding.step_barrier_values:
+            value = str((arguments or {}).get(binding.argument) or "").strip().lower()
+            return value in binding.step_barrier_values
         return False
 
     def resolve_http(self, method: str, url: str) -> OperationResolutionV1:

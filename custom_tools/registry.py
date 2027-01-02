@@ -14,6 +14,7 @@ from custom_tools.calculator import calculator
 from custom_tools.exa_tools import exa_get_contents, exa_search
 from custom_tools.local_media_context_tool import load_local_media_for_model_context
 from custom_tools.non_interactive_file_tools import (
+    file_edit,
     file_move,
     file_read,
     file_write,
@@ -76,7 +77,7 @@ from custom_tools.web_research_artifact_tools import (
 )
 from custom_tools.web_service_tools import capture_web_screenshot, searxng
 
-FILES_PROVIDER = ToolProvider("files", (file_read, file_write, file_move, workspace_file_link))
+FILES_PROVIDER = ToolProvider("files", (file_read, file_write, file_edit, file_move, workspace_file_link))
 CALCULATOR_PROVIDER = ToolProvider("calculator", (calculator,))
 LOCAL_CONTEXT_PROVIDER = ToolProvider(
     "local_context",

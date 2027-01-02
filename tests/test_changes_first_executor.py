@@ -325,3 +325,244 @@ def test_json_string_inputs_in_call_tool_still_classify_record_changes() -> None
     changes, others = executor._split(uses)
     assert [u["toolUseId"] for u in changes] == ["c2"]
     assert [u["toolUseId"] for u in others] == ["c1"]
+
+
+# -- Step barriers (shell and mutating python_env actions) --------------------
+
+
+def test_barrier_runs_shell_before_file_read_and_skips_read_on_failure_or_pause() -> None:
+    events: list[str] = []
+
+    @tool
+    async def shell(command: str) -> Any:
+        """Simulated shell barrier."""
+        events.append(f"shell:start:{command}")
+        await asyncio.sleep(0.02)
+        events.append(f"shell:end:{command}")
+        if command == "fail":
+            return {"status": "error", "content": [{"text": "command failed"}]}
+        return "ok"
+
+    @tool(context=True)
+    def shell_pause(tool_context: ToolContext) -> str:
+        """Simulated pausing shell barrier."""
+        events.append("shell_pause:start")
+        answer = tool_context.interrupt("shell-approval", reason={"why": "unconfined"})
+        events.append(f"shell_pause:{answer}")
+        return "ran after approval"
+
+    @tool
+    async def file_read(path: str) -> str:
+        """Simulated file read."""
+        events.append(f"file_read:{path}")
+        return f"contents of {path}"
+
+    catalog = builtin_tool_catalog()
+
+    # 1. [shell, file_read] runs shell completely before file_read starts.
+    agent = Agent(
+        model=ScriptedModel([("shell", {"command": "gen"}), ("file_read", {"path": "out.txt"})]),
+        tools=[shell, file_read],
+        callback_handler=None,
+        tool_executor=ChangesFirstToolExecutor(
+            catalog.record_kind,
+            pauses_task_of=catalog.pauses_task,
+            is_barrier_of=catalog.is_step_barrier,
+        ),
+    )
+    asyncio.run(agent.invoke_async("go"))
+    assert events == ["shell:start:gen", "shell:end:gen", "file_read:out.txt"]
+    assert [r["toolUseId"] for r in step_results(agent)] == ["call-0", "call-1"]
+
+    # 2. Failed shell skips subsequent file_read with NOT_RUN_TEXT.
+    events.clear()
+    agent_fail = Agent(
+        model=ScriptedModel([("shell", {"command": "fail"}), ("file_read", {"path": "out.txt"})]),
+        tools=[shell, file_read],
+        callback_handler=None,
+        tool_executor=ChangesFirstToolExecutor(
+            catalog.record_kind,
+            pauses_task_of=catalog.pauses_task,
+            is_barrier_of=catalog.is_step_barrier,
+        ),
+    )
+    asyncio.run(agent_fail.invoke_async("go"))
+    assert events == ["shell:start:fail", "shell:end:fail"]
+    results = step_results(agent_fail)
+    assert results[0]["status"] == "error" and not not_run(results[0])
+    assert not_run(results[1])
+
+    # 3. Paused barrier skips subsequent file_read and keeps it skipped on resume.
+    events.clear()
+    agent_pause = Agent(
+        model=ScriptedModel([("shell_pause", {}), ("file_read", {"path": "out.txt"})]),
+        tools=[shell_pause, file_read],
+        callback_handler=None,
+        tool_executor=ChangesFirstToolExecutor(
+            catalog.record_kind,
+            pauses_task_of=catalog.pauses_task,
+            is_barrier_of=lambda fn, _args: fn == "shell_pause",
+        ),
+    )
+    paused = asyncio.run(agent_pause.invoke_async("go"))
+    assert paused.stop_reason == "interrupt"
+    assert events == ["shell_pause:start"]
+    pending = agent_pause._interrupt_state.pending_tool_execution
+    assert {r["toolUseId"] for r in pending.completed_tool_results} == {"call-1"}
+    interrupt = paused.interrupts[0]
+    asyncio.run(agent_pause.invoke_async([{"interruptResponse": {"interruptId": interrupt.id, "response": "ok"}}]))
+    assert events == ["shell_pause:start", "shell_pause:start", "shell_pause:ok"]
+    res_map = {r["toolUseId"]: r for r in step_results(agent_pause)}
+    assert res_map["call-0"]["status"] == "success"
+    assert not_run(res_map["call-1"])
+
+
+def test_barrier_prevents_file_write_and_python_env_write_file_reordering() -> None:
+    events: list[str] = []
+
+    @tool
+    def shell(command: str) -> str:
+        """Simulated shell."""
+        events.append(f"shell:{command}")
+        return "ok"
+
+    @tool
+    def file_write(path: str, content: str) -> str:
+        """Simulated file write."""
+        events.append(f"file_write:{path}")
+        return "written"
+
+    @tool
+    def python_env(action: str, env_name: str = "demo", path: str = "src/main.py", content: str = "") -> str:
+        """Simulated python_env."""
+        events.append(f"python_env:{action}")
+        return "ok"
+
+    catalog = builtin_tool_catalog()
+
+    # 1. [shell, file_write] runs shell BEFORE file_write (never reordered).
+    agent = Agent(
+        model=ScriptedModel(
+            [
+                ("shell", {"command": "git checkout -b feat"}),
+                ("file_write", {"path": "a.py", "content": "x = 1\n"}),
+            ]
+        ),
+        tools=[shell, file_write],
+        callback_handler=None,
+        tool_executor=ChangesFirstToolExecutor(
+            catalog.record_kind,
+            pauses_task_of=catalog.pauses_task,
+            is_barrier_of=catalog.is_step_barrier,
+        ),
+    )
+    asyncio.run(agent.invoke_async("go"))
+    assert events == ["shell:git checkout -b feat", "file_write:a.py"]
+
+    # 2. [python_env(create), python_env(write_file)] runs create BEFORE write_file.
+    events.clear()
+    agent_py = Agent(
+        model=ScriptedModel(
+            [
+                ("python_env", {"action": "create", "env_name": "demo"}),
+                ("python_env", {"action": "write_file", "env_name": "demo", "path": "src/main.py", "content": "print(1)"}),
+            ]
+        ),
+        tools=[python_env],
+        callback_handler=None,
+        tool_executor=ChangesFirstToolExecutor(
+            catalog.record_kind,
+            pauses_task_of=catalog.pauses_task,
+            is_barrier_of=catalog.is_step_barrier,
+        ),
+    )
+    asyncio.run(agent_py.invoke_async("go"))
+    assert events == ["python_env:create", "python_env:write_file"]
+
+    # 3. call_tool-wrapped shell barrier also preserves order before file_write.
+    events.clear()
+    tools_by_name = {"shell": shell, "file_write": file_write}
+    agent_wrapped = Agent(
+        model=ScriptedModel(
+            [
+                ("call_tool", {"name": "shell", "inputs": {"command": "mkdir -p out"}}),
+                ("file_write", {"path": "out/a.py", "content": "x = 1\n"}),
+            ]
+        ),
+        tools=[shell, file_write],
+        callback_handler=None,
+        hooks=[_UnwrapForTestHook(tools_by_name)],
+        tool_executor=ChangesFirstToolExecutor(
+            catalog.record_kind,
+            pauses_task_of=catalog.pauses_task,
+            is_barrier_of=catalog.is_step_barrier,
+        ),
+    )
+    asyncio.run(agent_wrapped.invoke_async("go"))
+    assert events == ["shell:mkdir -p out", "file_write:out/a.py"]
+
+
+def test_file_reads_without_barriers_still_run_in_parallel() -> None:
+    both_entered = asyncio.Event()
+    entered = 0
+
+    @tool
+    async def file_read(path: str) -> str:
+        """Simulated async file read that proves concurrent execution via rendezvous."""
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        return f"read:{path}"
+
+    catalog = builtin_tool_catalog()
+    agent = Agent(
+        model=ScriptedModel([("file_read", {"path": "a.txt"}), ("file_read", {"path": "b.txt"})]),
+        tools=[file_read],
+        callback_handler=None,
+        tool_executor=ChangesFirstToolExecutor(
+            catalog.record_kind,
+            pauses_task_of=catalog.pauses_task,
+            is_barrier_of=catalog.is_step_barrier,
+        ),
+    )
+    asyncio.run(agent.invoke_async("go"))
+    results = step_results(agent)
+    assert [r["status"] for r in results] == ["success", "success"]
+    assert both_entered.is_set()
+
+
+def test_pausing_call_before_barrier_pauses_and_skips_barrier() -> None:
+    events: list[str] = []
+
+    @tool(context=True)
+    def wait(minutes: int, tool_context: ToolContext) -> str:
+        """Simulated pausing wait."""
+        events.append(f"wait:{minutes}")
+        tool_context.interrupt("wait-timer", reason={"minutes": minutes})
+        return "waited"
+
+    @tool
+    def shell(command: str) -> str:
+        """Simulated shell."""
+        events.append(f"shell:{command}")
+        return "ok"
+
+    catalog = builtin_tool_catalog()
+    agent = Agent(
+        model=ScriptedModel([("wait", {"minutes": 1}), ("shell", {"command": "echo hi"})]),
+        tools=[wait, shell],
+        callback_handler=None,
+        tool_executor=ChangesFirstToolExecutor(
+            catalog.record_kind,
+            pauses_task_of=catalog.pauses_task,
+            is_barrier_of=catalog.is_step_barrier,
+        ),
+    )
+    paused = asyncio.run(agent.invoke_async("go"))
+    assert paused.stop_reason == "interrupt"
+    assert events == ["wait:1"]
+    pending = agent._interrupt_state.pending_tool_execution
+    assert [r["toolUseId"] for r in pending.completed_tool_results] == ["call-1"]
+    assert not_run(pending.completed_tool_results[0])

@@ -912,7 +912,7 @@ shares the main lane, one turn at a time.
 Overlapping changes are checked
 across all six change-ledger record kinds: personal knowledge pages, pinned
 memory facts, schedules, Objectives, heartbeat items, and workspace files
-(`file_write` / `file_move`). Team knowledge pages stay outside the change
+(`file_write` / `file_edit` / `file_move`). Team knowledge pages stay outside the change
 ledger (governed by contribution review) while still enforcing optimistic
 version checks (`changed_since_read`) and live coordination claims (`record_busy`).
 Before letting a second request overwrite another
@@ -2060,7 +2060,7 @@ which of a person's requests or scheduled runs changed which record, in one orde
 by every covered store and tool: personal knowledge pages, memory facts (both banks),
 schedules (`storage/schedule_changes.py`), objectives (`storage/objective_changes.py`),
 heartbeat items (`storage/heartbeat_changes.py`), workspace files changed through the
-agent file tools (`file_write` and `file_move`, with `keep_original=True` for copies, in
+agent file tools (`file_write`, `file_edit`, and `file_move`, with `keep_original=True` for copies, in
 `custom_tools/non_interactive_file_tools.py` via `custom_tools/file_change_ledger.py`
 under `team/`, `agents/`, `users/<person>/`, and `data/<name>/`), and Python environment
 files written or deleted through `custom_tools/python_env_tool.py` (via
