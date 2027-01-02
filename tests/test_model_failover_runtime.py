@@ -369,3 +369,256 @@ async def test_two_turns_failing_on_one_outage_switch_the_model_once(tmp_path: P
     turns_left = state["active_lease"]["turns_remaining"]
     model_failover_runtime.record_model_success(agent, task_id="task_2")
     assert _read_state(agent)["active_lease"]["turns_remaining"] == turns_left
+
+
+@pytest.mark.asyncio
+async def test_handle_provider_failure_tries_each_candidate_at_most_once_even_when_all_demoted(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = FakeAgent(
+        instance_root=tmp_path,
+        llm_failover=_failover_config(
+            tmp_path,
+            demotion={
+                "failure_threshold": 1,
+                "failure_window_seconds": 3600,
+                "demotion_seconds": 86400,
+            },
+            fallbacks=[{"provider": "openai", "model_id": "fallback/model"}],
+        ),
+        task_manager=FakeTaskManager(),
+    )
+    tried: set[str] = set()
+
+    # Primary fails -> demoted, switches to fallback.
+    tried.add(f"{agent.model_provider}/{agent.model_id}")
+    first = await model_failover_runtime.handle_provider_failure(
+        agent,
+        error=RuntimeError("rate limit on primary"),
+        task_id="task_1",
+        tool_calls_started=False,
+        tried_candidates=frozenset(tried),
+    )
+    assert first is not None
+    assert first.to_candidate.key == "openai/fallback/model"
+
+    # Fallback fails -> now both candidates are demoted AND tried; must stop (return None).
+    tried.add(f"{agent.model_provider}/{agent.model_id}")
+    with caplog.at_level(logging.WARNING):
+        second = await model_failover_runtime.handle_provider_failure(
+            agent,
+            error=RuntimeError("rate limit on fallback"),
+            task_id="task_1",
+            tool_calls_started=False,
+            tried_candidates=frozenset(tried),
+        )
+    assert second is None
+    assert "event=model_failover_candidates_exhausted" in caplog.text
+    assert [applied[:2] for applied in agent.applied] == [("openai", "fallback/model")]
+
+
+@pytest.mark.asyncio
+async def test_invoke_model_terminates_after_exhausting_failover_candidates_and_caps_loop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from collections import deque
+    from dataclasses import replace
+
+    from custom_agents.sdk.strands.turn import MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from tests.test_runtime_owner_boundaries import build_turn_owner
+
+    agent = FakeAgent(
+        instance_root=tmp_path,
+        llm_failover=_failover_config(
+            tmp_path,
+            demotion={
+                "failure_threshold": 1,
+                "failure_window_seconds": 3600,
+                "demotion_seconds": 86400,
+            },
+            fallbacks=[{"provider": "openai", "model_id": "fallback/model"}],
+        ),
+        task_manager=FakeTaskManager(),
+    )
+    invoked_models: list[str] = []
+
+    async def always_rate_limited(prompt, **kwargs):
+        _ = (prompt, kwargs)
+        invoked_models.append(f"{agent.model_provider}/{agent.model_id}")
+        raise RuntimeError("rate limit from provider")
+
+    executor, _ = build_turn_owner(
+        invoke=always_rate_limited,
+        guidance=deque([""]),
+        committed=[],
+        cleared=[],
+    )
+    base_settings = executor.read_settings()
+    executor.read_settings = lambda: replace(
+        base_settings,
+        model_provider=agent.model_provider,
+        model_id=agent.model_id,
+    )
+    executor.effects = replace(
+        executor.effects,
+        should_notify_user=lambda: False,
+        handle_provider_failure=lambda **kwargs: model_failover_runtime.handle_provider_failure(
+            agent, **kwargs
+        ),
+    )
+    executor.tasks = replace(
+        executor.tasks,
+        get_task_info=lambda _task_id: None,
+    )
+    task = Task(
+        task_id="task_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Run bounded failover",
+    )
+
+    with pytest.raises(RuntimeError, match="rate limit from provider"):
+        await executor.process_llm_interaction(task, MessageHeader(), MessageMeta())
+
+    # Each candidate (primary + fallback) was tried exactly once, then the error propagated.
+    assert invoked_models == ["litellm/primary/model", "openai/fallback/model"]
+
+    # Defensive upper bound stops even an unbounded mocked failover handler.
+    loop_calls = 0
+
+    async def always_fail(prompt, **kwargs):
+        nonlocal loop_calls
+        _ = (prompt, kwargs)
+        loop_calls += 1
+        raise RuntimeError("persistent provider outage")
+
+    infinite_outcome = model_failover_runtime.ModelFailoverOutcome(
+        from_candidate=model_failover_runtime.ModelCandidate("litellm", "primary/model"),
+        to_candidate=model_failover_runtime.ModelCandidate("openai", "fallback/model"),
+        notice="Switching",
+        retry_inline=True,
+        requeue_required=False,
+    )
+
+    async def unbounded_failover(**_kwargs: Any):
+        return infinite_outcome
+
+    bounded_executor, _ = build_turn_owner(
+        invoke=always_fail,
+        guidance=deque([""]),
+        committed=[],
+        cleared=[],
+    )
+    bounded_executor.effects = replace(
+        bounded_executor.effects,
+        should_notify_user=lambda: False,
+        handle_provider_failure=unbounded_failover,
+    )
+    bounded_executor.tasks = replace(
+        bounded_executor.tasks,
+        get_task_info=lambda _task_id: None,
+    )
+
+    with caplog.at_level(logging.WARNING), pytest.raises(
+        RuntimeError, match="persistent provider outage"
+    ):
+        await bounded_executor.process_llm_interaction(task, MessageHeader(), MessageMeta())
+
+    assert loop_calls == MAX_STRANDS_INVOCATION_ATTEMPTS_PER_TURN
+    assert "event=strands_invocation_attempt_limit_reached" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_requeue_task_after_failover_caps_requeues_and_resets_after_completed_turn(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from custom_agents.turn_work_notes import ENDED_BY_WAIT, TURN_WORK_EVENT, note_details
+    from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, TaskHistoryEntry
+    from custom_messages.enums import TaskHistoryType
+
+    task_manager = FakeTaskManager()
+    history_entries: list[TaskHistoryEntry] = []
+    task_manager.info.task.execution_history = history_entries
+
+    orig_append = task_manager.append_history_entry
+
+    def append_and_record(task_id: str, message: str, **kwargs: Any) -> None:
+        orig_append(task_id, message, **kwargs)
+        history_entries.append(
+            TaskHistoryEntry(
+                summary=message,
+                entry_type=kwargs.get("entry_type", TaskHistoryType.ERROR_EVENT),
+                details=kwargs.get("details"),
+            )
+        )
+
+    task_manager.append_history_entry = append_and_record  # type: ignore[method-assign]
+
+    # Two configured candidates (primary + 1 fallback) => requeue budget of 2.
+    agent = FakeAgent(
+        instance_root=tmp_path,
+        llm_failover=_failover_config(
+            tmp_path,
+            fallbacks=[{"provider": "openai", "model_id": "fallback/model"}],
+        ),
+        task_manager=task_manager,
+    )
+    outcome = model_failover_runtime.ModelFailoverOutcome(
+        from_candidate=model_failover_runtime.ModelCandidate("litellm", "primary/model"),
+        to_candidate=model_failover_runtime.ModelCandidate("openai", "fallback/model"),
+        notice="Switching",
+        retry_inline=False,
+        requeue_required=True,
+    )
+    error = RuntimeError("provider overloaded after tool call")
+
+    # A bubbled subtask requeue event must NOT count toward this task's budget.
+    history_entries.append(
+        TaskHistoryEntry(
+            summary="child requeue",
+            entry_type=TaskHistoryType.SUBTASK_EVENT,
+            details={
+                "event": "model_provider_failover_requeue",
+                BUBBLED_ENTRY_ID_KEY: "child_1",
+            },
+        )
+    )
+
+    assert await model_failover_runtime.requeue_task_after_failover(
+        agent, task_id="task_1", outcome=outcome, error=error
+    )
+    assert await model_failover_runtime.requeue_task_after_failover(
+        agent, task_id="task_1", outcome=outcome, error=error
+    )
+
+    # Third consecutive requeue exceeds len(candidates)=2 and stops requeuing.
+    with caplog.at_level(logging.WARNING):
+        allowed = await model_failover_runtime.requeue_task_after_failover(
+            agent, task_id="task_1", outcome=outcome, error=error
+        )
+    assert allowed is False
+    assert len(task_manager.enqueued) == 2
+    assert "event=model_failover_requeue_budget_exhausted" in caplog.text
+
+    # After a normal completed turn that waited, a new outage gets a fresh requeue budget.
+    history_entries.append(
+        TaskHistoryEntry(
+            summary="completed turn",
+            entry_type=TaskHistoryType.TASK_EVENT,
+            details={
+                **note_details(
+                    tool_calls=[],
+                    sent=["delegated subtask"],
+                    started_wait=True,
+                    ended_by=ENDED_BY_WAIT,
+                ),
+                "event": TURN_WORK_EVENT,
+            },
+        )
+    )
+    assert await model_failover_runtime.requeue_task_after_failover(
+        agent, task_id="task_1", outcome=outcome, error=error
+    )
+    assert len(task_manager.enqueued) == 3

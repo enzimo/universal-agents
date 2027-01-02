@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Optional, Protocol
 
@@ -301,7 +302,12 @@ class GetTaskInfoOperation(Protocol):
 
 class HandleProviderFailureOperation(Protocol):
     def __call__(
-        self, *, error: BaseException, task_id: Optional[str], tool_calls_started: bool
+        self,
+        *,
+        error: BaseException,
+        task_id: Optional[str],
+        tool_calls_started: bool,
+        tried_candidates: Optional[Collection[str]] = ...,
     ) -> Optional[ModelFailoverOutcome]: ...
 
 
