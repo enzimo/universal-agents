@@ -6550,6 +6550,18 @@ tracking) so forged markers cannot shield sibling or oversized blocks, and
 `artifact_manifest_path` only when it resolves to a `manifest.json` file under
 `storage.artifact_root` whose `tool_use_id` matches the block (saving the
 block's raw text to a new artifact otherwise).
+The preview of an oversized result keeps its start and its end, because errors
+and totals are often in the last lines, and images and documents stay in the
+result, except in a failed one, where Anthropic accepts only text. When saving
+fails (`event=tool_result_save_failed`), the per-call limit still holds: the
+model gets a longer preview and is told that the rest cannot be read back.
+Blocks the ingestion step had already saved stay when they fit beside that
+preview; otherwise the model gets only their paths (`saved_parts`). The loss is
+in the task's history like any other replaced result, and a later context
+reduction says that only the shortened form was saved.
+Model providers are sent only a result's `content`, so an MCP answer that holds
+only `structuredContent` gets that data added as text where the agent receives
+it (`custom_agents.sdk.strands.mcp.BrokeredMCPClient`).
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
 (`custom_agents/saved_output_retention.py`). Their readers never retry or make up a

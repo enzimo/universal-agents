@@ -83,7 +83,8 @@ class MCPToolResultV1(MCPBrokerMessageV1):
     """MCP-native result; Strands projection remains in the agent adapter."""
 
     content: tuple[dict[str, MCPJsonValue], ...]
-    structured_content: Optional[dict[str, MCPJsonValue]] = Field(
+    # Any JSON value, as MCP allows since its 2026-07-28 version; ``None`` means there is none.
+    structured_content: MCPJsonValue = Field(
         default=None,
         alias="structuredContent",
     )
