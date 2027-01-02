@@ -8,10 +8,14 @@ from assistant_gateway.translation import ChannelOutboundMessage
 
 def preview_text(text: str, *, limit: int = 80) -> str:
     """Normalize whitespace and truncate text for structured adapter logs."""
+    if limit <= 0:
+        return ""
     normalized = " ".join(str(text or "").split())
     if len(normalized) <= limit:
         return normalized
-    return normalized[: max(0, limit - 3)] + "..."
+    if limit <= 3:
+        return normalized[:limit]
+    return normalized[: limit - 3] + "..."
 
 
 def project_text_delivery(

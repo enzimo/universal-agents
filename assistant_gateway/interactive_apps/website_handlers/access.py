@@ -27,9 +27,14 @@ from assistant_gateway.interactive_apps.website_support import (
     WebChatSession,
     _WEB_CHAT_SESSION_COOKIE,
     _WEB_CHAT_SESSION_TTL_SECONDS,
+    allowed_request_origins,
+    enforce_same_origin_if_present,
+    normalized_origin,
 )
 from .off_loop import off_loop, take_checked_person
 from .operations import WebsiteAccessHandlersOperations
+
+MAX_WEB_CHAT_SESSIONS = 4096
 
 
 class WebsiteAccessHandlers:
@@ -52,8 +57,16 @@ class WebsiteAccessHandlers:
         self.runtime = runtime
 
     async def _handle_web_chat_auth(self, request: web.Request) -> web.Response:
+        enforce_same_origin_if_present(
+            request,
+            self.environment,
+            error_text="Cross-origin sign-in requests are not allowed.",
+        )
         payload = await self._json_payload(request)
-        token = str(payload.get("token") or "").strip()
+        raw_token = payload.get("token")
+        if raw_token is not None and not isinstance(raw_token, str):
+            raise web.HTTPBadRequest(text="token must be a string.")
+        token = str(raw_token or "").strip()
         identity = self.application.identity.authenticate_web_chat_token(token)
         if identity is None:
             raise web.HTTPUnauthorized(
@@ -98,7 +111,7 @@ class WebsiteAccessHandlers:
             session_token,
             max_age=_WEB_CHAT_SESSION_TTL_SECONDS,
             httponly=True,
-            secure=self._web_chat_cookie_secure(),
+            secure=self._web_chat_cookie_secure(request),
             samesite="Strict",
             path="/",
         )
@@ -118,6 +131,11 @@ class WebsiteAccessHandlers:
         self,
         request: web.Request,
     ) -> web.Response:
+        enforce_same_origin_if_present(
+            request,
+            self.environment,
+            error_text="Cross-origin enrollment requests are not allowed.",
+        )
         session_token = self._web_chat_session_token(request)
         session = self._require_web_chat_session(
             request,
@@ -147,6 +165,12 @@ class WebsiteAccessHandlers:
             raise web.HTTPConflict(
                 text=("The pending permanent token could not be generated or replaced.")
             )
+        if self._web_chat_sessions.get(session_token) is not session:
+            self._revoke_pending_enrollment_token(
+                canonical_user_id=session.canonical_user_id,
+                token_id=issued.token_id,
+            )
+            raise web.HTTPUnauthorized(text="Web Chat session is invalid or expired.")
         updated_session = replace(
             session,
             pending_token_id=issued.token_id,
@@ -167,6 +191,11 @@ class WebsiteAccessHandlers:
         self,
         request: web.Request,
     ) -> web.Response:
+        enforce_same_origin_if_present(
+            request,
+            self.environment,
+            error_text="Cross-origin enrollment requests are not allowed.",
+        )
         session_token = self._web_chat_session_token(request)
         session = self._require_web_chat_session(
             request,
@@ -196,11 +225,14 @@ class WebsiteAccessHandlers:
             raise web.HTTPConflict(
                 text=("The pending permanent token expired or could not be activated.")
             )
+        if self._web_chat_sessions.get(session_token) is not session:
+            raise web.HTTPUnauthorized(text="Web Chat session is invalid or expired.")
         updated_session = replace(
             session,
             credential_kind="user_token",
             enrollment_required=False,
             pending_token_id=None,
+            permission_csrf_token=secrets.token_urlsafe(32),
         )
         self._web_chat_sessions[session_token] = updated_session
         response = web.json_response(self._web_chat_session_payload(updated_session))
@@ -208,11 +240,16 @@ class WebsiteAccessHandlers:
         return response
 
     async def _handle_web_chat_logout(self, request: web.Request) -> web.Response:
+        enforce_same_origin_if_present(
+            request,
+            self.environment,
+            error_text="Cross-origin logout requests are not allowed.",
+        )
         session_token = self._web_chat_session_token(request)
         if session_token:
             session = self._web_chat_sessions.pop(session_token, None)
             if session and session.canonical_user_id and session.pending_token_id:
-                self.application.identity.revoke_pending_web_user_enrollment_token(
+                self._revoke_pending_enrollment_token(
                     canonical_user_id=session.canonical_user_id,
                     token_id=session.pending_token_id,
                 )
@@ -221,15 +258,34 @@ class WebsiteAccessHandlers:
         response.del_cookie(
             _WEB_CHAT_SESSION_COOKIE,
             path="/",
-            secure=self._web_chat_cookie_secure(),
+            secure=self._web_chat_cookie_secure(request),
             httponly=True,
             samesite="Strict",
         )
         return response
 
-    def _web_chat_cookie_secure(self) -> bool:
+    def _web_chat_cookie_secure(self, request: web.Request | None = None) -> bool:
         public_origin = str(self.environment.public_origin or "").strip()
-        return urlparse(public_origin).scheme.lower() == "https"
+        if urlparse(public_origin).scheme.lower() == "https":
+            return True
+        base_url = str(self.environment.base_url or "").strip()
+        if urlparse(base_url).scheme.lower() == "https":
+            return True
+        return request is not None and str(request.scheme or "").lower() == "https"
+
+    def _revoke_pending_enrollment_token(
+        self,
+        *,
+        canonical_user_id: str,
+        token_id: str,
+    ) -> None:
+        revoke = getattr(
+            self.application.identity,
+            "revoke_pending_web_user_enrollment_token",
+            None,
+        )
+        if callable(revoke):
+            revoke(canonical_user_id=canonical_user_id, token_id=token_id)
 
     async def _handle_web_chat_session_context(self, request: web.Request) -> web.Response:
         """Create or resolve the browser's thread as a gateway session before a Settings change.
@@ -241,7 +297,10 @@ class WebsiteAccessHandlers:
 
         web_session = self._require_permission_write_authority(request)
         payload = await self._json_payload(request)
-        session_key = str(payload.get("session_key") or "").strip()
+        raw_session_key = payload.get("session_key")
+        if raw_session_key is not None and not isinstance(raw_session_key, str):
+            raise web.HTTPBadRequest(text="session_key must be a string.")
+        session_key = str(raw_session_key or "").strip()
         if not session_key:
             raise web.HTTPBadRequest(text="session_key is required.")
         if not web_session.canonical_user_id:
@@ -300,10 +359,7 @@ class WebsiteAccessHandlers:
 
     @staticmethod
     def _normalized_origin(value: str) -> str:
-        parsed = urlparse(str(value or "").strip())
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return ""
-        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        return normalized_origin(value, strict_header=False)
 
     def _require_permission_write_authority(
         self,
@@ -312,13 +368,11 @@ class WebsiteAccessHandlers:
         """Bind a browser mutation to its cookie, origin, and in-memory CSRF token."""
 
         session = self._require_permission_browser_session(request)
-        origin = self._normalized_origin(str(request.headers.get("Origin") or ""))
-        configured_origins = {
-            self._normalized_origin(self.environment.base_url),
-            self._normalized_origin(str(self.environment.public_origin or "")),
-            self._normalized_origin(f"{request.scheme}://{request.host}"),
-        }
-        configured_origins.discard("")
+        origin = normalized_origin(
+            str(request.headers.get("Origin") or ""),
+            strict_header=True,
+        )
+        configured_origins = allowed_request_origins(request, self.environment)
         if not origin or origin not in configured_origins:
             raise web.HTTPForbidden(
                 text="This page cannot submit access decisions. Reopen the signed-in Web Chat page."
@@ -416,6 +470,14 @@ class WebsiteAccessHandlers:
         enrollment_label: str = "",
     ) -> tuple[str, int]:
         self._prune_web_chat_sessions()
+        while len(self._web_chat_sessions) >= MAX_WEB_CHAT_SESSIONS:
+            oldest_token = next(iter(self._web_chat_sessions))
+            evicted = self._web_chat_sessions.pop(oldest_token, None)
+            if evicted and evicted.canonical_user_id and evicted.pending_token_id:
+                self._revoke_pending_enrollment_token(
+                    canonical_user_id=evicted.canonical_user_id,
+                    token_id=evicted.pending_token_id,
+                )
         session_token = secrets.token_urlsafe(32)
         expires_at = int(time.time()) + _WEB_CHAT_SESSION_TTL_SECONDS
         self._web_chat_sessions[session_token] = WebChatSession(

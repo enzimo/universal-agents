@@ -2,6 +2,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from urllib.parse import urlsplit
 from ua_kernel.instance_layout import InstanceLayout
 from dataclasses import dataclass
 from pathlib import Path
@@ -200,12 +201,16 @@ def parse_knowledge_asset_request(
 ) -> tuple[tuple[str, ...], str] | None:
     """Validate a ``/knowledge-assets/`` path against traversal and extension allowlist."""
 
+    if not isinstance(asset_path, str):
+        return None
     raw_only = str(raw_path or "").split("?", 1)[0].lower()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_only):
+        return None
     if any(token in raw_only for token in _KNOWLEDGE_RAW_PATH_FORBIDDEN):
         return None
     if not asset_path or asset_path.startswith("/") or asset_path.endswith("/"):
         return None
-    if "\\" in asset_path or "\x00" in asset_path:
+    if "\\" in asset_path or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in asset_path):
         return None
     parts = tuple(asset_path.split("/"))
     if any(part in {"", ".", ".."} for part in parts):
@@ -215,6 +220,68 @@ def parse_knowledge_asset_request(
     if content_type is None:
         return None
     return parts, content_type
+
+
+def _has_control_or_whitespace(text: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def normalized_origin(value: str, *, strict_header: bool = False) -> str:
+    """Normalize an http(s) origin; ``strict_header=True`` enforces RFC 6454 origin syntax."""
+
+    if not isinstance(value, str):
+        return ""
+    raw = value if strict_header else value.strip()
+    if not raw or _has_control_or_whitespace(raw):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    has_userinfo = parsed.username is not None or parsed.password is not None
+    has_extra_parts = strict_header and bool(parsed.path or parsed.query or parsed.fragment)
+    if scheme not in {"http", "https"} or not host or has_userinfo or has_extra_parts:
+        return ""
+    formatted_host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{formatted_host}" + (f":{port}" if port is not None else "")
+
+
+def allowed_request_origins(
+    request: web.Request,
+    environment: InternalWebsiteHostEnvironment,
+) -> set[str]:
+    """Same-origin set allowed for browser requests to this website instance."""
+
+    origins = {
+        normalized_origin(str(environment.base_url or "")),
+        normalized_origin(str(environment.public_origin or "")),
+        normalized_origin(f"{request.scheme}://{request.host}"),
+    }
+    origins.discard("")
+    return origins
+
+
+def enforce_same_origin_if_present(
+    request: web.Request,
+    environment: InternalWebsiteHostEnvironment,
+    *,
+    error_text: str = "Cross-origin browser requests are not allowed for this action.",
+) -> None:
+    """Reject cross-origin or cross-site browser requests when Origin or Fetch Metadata is sent."""
+
+    if "Origin" in request.headers:
+        origin = normalized_origin(
+            str(request.headers.get("Origin") or ""),
+            strict_header=True,
+        )
+        if not origin or origin not in allowed_request_origins(request, environment):
+            raise web.HTTPForbidden(text=error_text)
+    fetch_site = str(request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if fetch_site and fetch_site != "same-origin":
+        raise web.HTTPForbidden(text=error_text)
 
 DOCKER_COMPOSE_SETUP_PATH = REPO_ROOT / "docker-compose-setup.html"
 

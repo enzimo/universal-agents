@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 
 from assistant_gateway.interactive_apps.base import BaseInteractiveApp
 from assistant_gateway.interactive_apps.contracts import (
@@ -18,6 +19,9 @@ from runtime_settings.interactive_app_identifiers import (
     normalize_distribution_name,
     normalize_interactive_app_plugin_id,
 )
+
+
+_CHANNEL_NAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
 
 
 class InteractiveAppRegistrationError(ValueError):
@@ -95,6 +99,11 @@ class InteractiveAppRegistry:
                 f"Optional interactive app plugin {descriptor.plugin_id!r} entry-point name "
                 "does not match its plugin id."
             )
+        if not isinstance(provenance.entry_point_value, str) or not provenance.entry_point_value.strip():
+            raise InteractiveAppRegistrationError(
+                f"Optional interactive app plugin {descriptor.plugin_id!r} has no valid "
+                "entry-point target value."
+            )
         try:
             actual_distribution = normalize_distribution_name(
                 provenance.distribution_name
@@ -167,6 +176,12 @@ class InteractiveAppRegistry:
             raise InteractiveAppRegistrationError(
                 f"Interactive app plugin id {descriptor.plugin_id!r} is not canonical; "
                 f"use {normalized_plugin_id!r}."
+            )
+        if not _CHANNEL_NAME_PATTERN.fullmatch(descriptor.channel_name):
+            raise InteractiveAppRegistrationError(
+                f"Interactive app channel name {descriptor.channel_name!r} must be "
+                "1-64 lowercase ASCII letters, digits, underscores, or hyphens, "
+                "starting and ending with a letter or digit."
             )
         if descriptor.plugin_api_version != INTERACTIVE_APP_PLUGIN_API_VERSION:
             raise InteractiveAppRegistrationError(

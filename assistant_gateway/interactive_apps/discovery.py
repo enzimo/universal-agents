@@ -18,6 +18,7 @@ from assistant_gateway.interactive_apps.contracts import (
 from runtime_settings.interactive_app_identifiers import (
     INTERACTIVE_APP_ENTRY_POINT_GROUP,
     normalize_distribution_name,
+    normalize_interactive_app_plugin_id,
 )
 from assistant_gateway.interactive_apps.registry import InteractiveAppRegistry
 
@@ -57,6 +58,183 @@ def _installed_entry_points(*, group: str) -> Iterable[_EntryPoint]:
     return cast(Iterable[_EntryPoint], metadata.entry_points(group=group))
 
 
+def _validate_selection_identity(
+    registry: InteractiveAppRegistry,
+    selection: InteractiveAppPackageSelection,
+    allowed_optional: dict[str, str],
+) -> tuple[str, str] | None:
+    try:
+        normalized_plugin_id = normalize_interactive_app_plugin_id(selection.plugin_id)
+    except ValueError as exc:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
+            f"Invalid configured plugin id: {exc}",
+        )
+        return None
+    try:
+        normalized_distribution = normalize_distribution_name(
+            selection.distribution_name
+        )
+    except ValueError as exc:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.PROVENANCE_MISMATCH,
+            f"Invalid configured distribution name: {exc}",
+        )
+        return None
+
+    # Enforce allowlist and duplicate checks BEFORE calling entry_point.load()
+    # so unallowlisted or shadowing packages never execute import-time code.
+    allowed_distribution = allowed_optional.get(normalized_plugin_id)
+    if allowed_distribution is None:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.PROVENANCE_MISMATCH,
+            f"Plugin {normalized_plugin_id!r} is not allowlisted in this registry; "
+            "its entry point was not loaded.",
+        )
+        return None
+    if allowed_distribution != normalized_distribution:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.PROVENANCE_MISMATCH,
+            "Configured distribution does not match registry allowlist: "
+            f"configured {normalized_distribution!r}, allowlisted "
+            f"{allowed_distribution!r}. The entry point was not loaded.",
+        )
+        return None
+    if registry.descriptor_for_plugin(normalized_plugin_id) is not None:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
+            f"Plugin {normalized_plugin_id!r} is already registered; "
+            "the optional entry point was not loaded.",
+        )
+        return None
+    return normalized_plugin_id, normalized_distribution
+
+
+def _select_verified_entry_point(
+    registry: InteractiveAppRegistry,
+    selection: InteractiveAppPackageSelection,
+    *,
+    normalized_plugin_id: str,
+    normalized_distribution: str,
+    by_name: dict[str, list[_EntryPoint]],
+) -> tuple[_EntryPoint, InteractiveAppPackageProvenance] | None:
+    candidates = by_name.get(normalized_plugin_id, [])
+    if not candidates:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.MISSING,
+            "No installed entry point matched this plugin id in group "
+            f"{INTERACTIVE_APP_ENTRY_POINT_GROUP!r}. Install the explicitly "
+            f"approved distribution {normalized_distribution!r} and restart.",
+        )
+        return None
+    if len(candidates) != 1:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
+            f"Found {len(candidates)} matching entry points; exactly one is required.",
+        )
+        return None
+
+    entry_point = candidates[0]
+    installed_distribution = _entry_point_distribution_name(entry_point)
+    if installed_distribution != normalized_distribution:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.PROVENANCE_MISMATCH,
+            "Entry-point distribution mismatch: configured "
+            f"{normalized_distribution!r}, installed "
+            f"{installed_distribution or '(unknown)'!r}. The entry point was not loaded.",
+        )
+        return None
+    entry_point_value = str(getattr(entry_point, "value", "") or "").strip()
+    if not entry_point_value:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
+            "Entry point has an empty target value; it was not loaded.",
+        )
+        return None
+
+    provenance = InteractiveAppPackageProvenance(
+        origin=InteractiveAppPluginOrigin.PYTHON_ENTRY_POINT,
+        distribution_name=installed_distribution,
+        distribution_version=_entry_point_distribution_version(entry_point),
+        entry_point_group=INTERACTIVE_APP_ENTRY_POINT_GROUP,
+        entry_point_name=str(entry_point.name),
+        entry_point_value=entry_point_value,
+    )
+    return entry_point, provenance
+
+
+def _load_and_register_entry_point(
+    registry: InteractiveAppRegistry,
+    selection: InteractiveAppPackageSelection,
+    *,
+    normalized_plugin_id: str,
+    entry_point: _EntryPoint,
+    provenance: InteractiveAppPackageProvenance,
+) -> None:
+    try:
+        provider = entry_point.load()
+    except Exception as exc:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.LOAD_FAILED,
+            f"Entry-point import failed: {type(exc).__name__}: {exc}",
+        )
+        return
+    if not callable(provider):
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
+            "Entry point must load a zero-argument descriptor provider callable.",
+        )
+        return
+    try:
+        descriptor = provider()
+        if not isinstance(descriptor, InteractiveAppDescriptor):
+            raise TypeError(
+                "descriptor provider did not return InteractiveAppDescriptor"
+            )
+        if descriptor.plugin_id != normalized_plugin_id:
+            raise ValueError(
+                f"descriptor id {descriptor.plugin_id!r} does not match entry-point "
+                f"name {normalized_plugin_id!r}"
+            )
+        registry.register_optional(descriptor, provenance=provenance)
+    except Exception as exc:
+        _record(
+            registry,
+            selection,
+            InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
+            f"Descriptor registration failed: {type(exc).__name__}: {exc}",
+        )
+        return
+    _record(
+        registry,
+        selection,
+        InteractiveAppDiscoveryStatus.REGISTERED,
+        "Allowlisted entry point registered successfully.",
+    )
+
+
 def discover_optional_interactive_apps(
     registry: InteractiveAppRegistry,
     selections: Iterable[InteractiveAppPackageSelection],
@@ -67,7 +245,11 @@ def discover_optional_interactive_apps(
     discovered = tuple(entry_point_provider(group=INTERACTIVE_APP_ENTRY_POINT_GROUP))
     by_name: dict[str, list[_EntryPoint]] = {}
     for entry_point in discovered:
+        if getattr(entry_point, "group", None) != INTERACTIVE_APP_ENTRY_POINT_GROUP:
+            continue
         by_name.setdefault(str(entry_point.name), []).append(entry_point)
+
+    allowed_optional = registry.allowed_optional_plugins
 
     for selection in selections:
         if not selection.enabled:
@@ -78,90 +260,26 @@ def discover_optional_interactive_apps(
                 "Configured package is disabled; its entry point was not loaded.",
             )
             continue
-        candidates = by_name.get(selection.plugin_id, [])
-        if not candidates:
-            _record(
-                registry,
-                selection,
-                InteractiveAppDiscoveryStatus.MISSING,
-                "No installed entry point matched this plugin id in group "
-                f"{INTERACTIVE_APP_ENTRY_POINT_GROUP!r}. Install the explicitly "
-                f"approved distribution {selection.distribution_name!r} and restart.",
-            )
+        identity = _validate_selection_identity(registry, selection, allowed_optional)
+        if identity is None:
             continue
-        if len(candidates) != 1:
-            _record(
-                registry,
-                selection,
-                InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
-                f"Found {len(candidates)} matching entry points; exactly one is required.",
-            )
-            continue
-
-        entry_point = candidates[0]
-        installed_distribution = _entry_point_distribution_name(entry_point)
-        if installed_distribution != selection.distribution_name:
-            _record(
-                registry,
-                selection,
-                InteractiveAppDiscoveryStatus.PROVENANCE_MISMATCH,
-                "Entry-point distribution mismatch: configured "
-                f"{selection.distribution_name!r}, installed "
-                f"{installed_distribution or '(unknown)'!r}. The entry point was not loaded.",
-            )
-            continue
-
-        provenance = InteractiveAppPackageProvenance(
-            origin=InteractiveAppPluginOrigin.PYTHON_ENTRY_POINT,
-            distribution_name=installed_distribution,
-            distribution_version=_entry_point_distribution_version(entry_point),
-            entry_point_group=INTERACTIVE_APP_ENTRY_POINT_GROUP,
-            entry_point_name=str(entry_point.name),
-            entry_point_value=str(entry_point.value),
-        )
-        try:
-            provider = entry_point.load()
-        except Exception as exc:
-            _record(
-                registry,
-                selection,
-                InteractiveAppDiscoveryStatus.LOAD_FAILED,
-                f"Entry-point import failed: {type(exc).__name__}: {exc}",
-            )
-            continue
-        if not callable(provider):
-            _record(
-                registry,
-                selection,
-                InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
-                "Entry point must load a zero-argument descriptor provider callable.",
-            )
-            continue
-        try:
-            descriptor = provider()
-            if not isinstance(descriptor, InteractiveAppDescriptor):
-                raise TypeError(
-                    "descriptor provider did not return InteractiveAppDescriptor"
-                )
-            if descriptor.plugin_id != selection.plugin_id:
-                raise ValueError(
-                    f"descriptor id {descriptor.plugin_id!r} does not match entry-point "
-                    f"name {selection.plugin_id!r}"
-                )
-            registry.register_optional(descriptor, provenance=provenance)
-        except Exception as exc:
-            _record(
-                registry,
-                selection,
-                InteractiveAppDiscoveryStatus.INVALID_DESCRIPTOR,
-                f"Descriptor registration failed: {type(exc).__name__}: {exc}",
-            )
-            continue
-        _record(
+        normalized_plugin_id, normalized_distribution = identity
+        verified = _select_verified_entry_point(
             registry,
             selection,
-            InteractiveAppDiscoveryStatus.REGISTERED,
-            "Allowlisted entry point registered successfully.",
+            normalized_plugin_id=normalized_plugin_id,
+            normalized_distribution=normalized_distribution,
+            by_name=by_name,
+        )
+        if verified is None:
+            continue
+        entry_point, provenance = verified
+        _load_and_register_entry_point(
+            registry,
+            selection,
+            normalized_plugin_id=normalized_plugin_id,
+            entry_point=entry_point,
+            provenance=provenance,
         )
 
 

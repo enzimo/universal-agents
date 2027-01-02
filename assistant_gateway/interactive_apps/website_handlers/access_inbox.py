@@ -13,6 +13,7 @@ from typing import Any
 
 from aiohttp import web
 
+from access_control.data_folders import DataFolderRefused
 from access_control.decisions import HandDownRefused
 from assistant_gateway.application.access_inbox_ports import MAX_NOTICE_IDS_PER_REQUEST, NoticeQuery
 from assistant_gateway.application.website_application import WebsiteGatewayApplication
@@ -27,6 +28,9 @@ SIGN_IN_TEXT = "Sign in with a registered user account to see or change access."
 NOTICES_UNREAD = "unread"
 NOTICES_ALL = "all"
 NOT_SHOWN_TEXT = "This request is not available to you. Only people who can decide it, or whose work it is for, can see it."
+_MAX_NOTICE_OFFSET = 10_000_000
+_MAX_KEPT_ITEM_IDS = 80
+_MAX_KEEP_HOURS_ABS = 1_000_000
 
 
 class SignedInAccessHandlers:
@@ -71,7 +75,50 @@ def _notice_query(request: web.Request) -> NoticeQuery:
     shown = str(request.query.get("notices") or NOTICES_UNREAD).strip()
     if shown not in {NOTICES_UNREAD, NOTICES_ALL}:
         raise web.HTTPBadRequest(text="notices must be unread or all.")
-    return NoticeQuery(unread_only=shown == NOTICES_UNREAD, **list_page_query(request))
+    page = list_page_query(request)
+    if page["offset"] > _MAX_NOTICE_OFFSET:
+        raise web.HTTPBadRequest(text="offset is too large.")
+    return NoticeQuery(unread_only=shown == NOTICES_UNREAD, **page)
+
+
+def _optional_str(payload: dict[str, Any], key: str) -> str:
+    value = payload.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise web.HTTPBadRequest(text=f"{key} must be a string.")
+    return value
+
+
+def _optional_bool(payload: dict[str, Any], key: str) -> bool | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if not isinstance(value, bool):
+        raise web.HTTPBadRequest(text=f"{key} must be a boolean.")
+    return value
+
+
+def _validated_kept_item_ids(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise web.HTTPBadRequest(text="kept_item_ids must be a list of item identifiers.")
+    if len(value) > _MAX_KEPT_ITEM_IDS:
+        raise web.HTTPBadRequest(text=f"Choose at most {_MAX_KEPT_ITEM_IDS} kept_item_ids.")
+    if not all(isinstance(item, str) for item in value):
+        raise web.HTTPBadRequest(text="kept_item_ids must contain strings.")
+    return tuple(value)
+
+
+def _validated_keep_hours(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise web.HTTPBadRequest(text="keep_hours must be a whole number of hours.")
+    if abs(value) > _MAX_KEEP_HOURS_ABS:
+        raise web.HTTPBadRequest(text="keep_hours is out of range.")
+    return value
 
 
 def _notice_ids(payload: dict[str, Any]) -> tuple[str, ...] | None:
@@ -122,22 +169,27 @@ class WebsiteAccessInboxHandlers(SignedInAccessHandlers):
         person_id = self._person(request, write=True)
         payload = await self.operations._json_payload(request)
         request_id = str(request.match_info.get("request_id") or "").strip()
+        if not request_id:
+            raise web.HTTPBadRequest(text="request_id is required.")
+        choice = _optional_str(payload, "choice")
+        note = _optional_str(payload, "note")
+        keep = _optional_bool(payload, "keep")
+        kept_item_ids = _validated_kept_item_ids(payload.get("kept_item_ids"))
+        keep_hours = _validated_keep_hours(payload.get("keep_hours"))
+        # The card sends its "may hand it on" box; absent/null means no box (yes).
+        hand_on = _optional_bool(payload, "hand_on")
         try:
-            keep = payload.get("keep")
-            kept = payload.get("kept_item_ids") or []
-            hours = payload.get("keep_hours")
             review = await self.application.access_inbox.decide(
                 person_id,
                 request_id,
-                str(payload.get("choice") or ""),
-                str(payload.get("note") or ""),
-                keep=keep if isinstance(keep, bool) else None,
-                kept_item_ids=tuple(str(item) for item in kept if isinstance(item, str))[:80],
-                keep_hours=hours if isinstance(hours, int) and not isinstance(hours, bool) else None,
-                # The card sends its "may hand it on" box; absent means no box (yes).
-                hand_on=payload["hand_on"] is True if "hand_on" in payload else None,
+                choice,
+                note,
+                keep=keep,
+                kept_item_ids=kept_item_ids,
+                keep_hours=keep_hours,
+                hand_on=hand_on,
             )
-        except HandDownRefused as exc:
+        except (HandDownRefused, DataFolderRefused) as exc:
             return self._refused(exc, action="decide", person_id=person_id)
         return self.operations._permission_json_response({"status": "ok", "review": review})
 
@@ -157,6 +209,8 @@ class WebsiteAccessInboxHandlers(SignedInAccessHandlers):
     async def revoke_grant(self, request: web.Request) -> web.Response:
         person_id = self._person(request, write=True)
         grant_id = str(request.match_info.get("grant_id") or "").strip()
+        if not grant_id:
+            raise web.HTTPBadRequest(text="grant_id is required.")
         try:
             revoked = await self.application.access_inbox.revoke_grant(person_id, grant_id)
         except HandDownRefused as exc:
