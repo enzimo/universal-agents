@@ -280,6 +280,7 @@ class CoreApplicationDouble:
         replied_message=None,
         knowledge_view=None,
         referenced_conversations=None,
+        private_chat=False,
     ):
         transcript = getattr(self._candidate, "_transcript_service", None)
         accepted = None
@@ -291,6 +292,7 @@ class CoreApplicationDouble:
             thread_id=thread_id,
             original_message_id=original_message_id,
             canonical_user_id=canonical_user_id,
+            private_chat=private_chat,
         )
         if transcript is not None and session_key:
             transcript_session = self._candidate.session_repository.get_session(

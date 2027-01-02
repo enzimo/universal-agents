@@ -89,7 +89,7 @@ def _assert_public(result: dict) -> None:
     for value in PROVENANCE_VALUES:
         assert value not in text
     for fact in _facts(result):
-        assert set(fact) == AGENT_FIELDS
+        assert set(fact) == AGENT_FIELDS | ({"sensitive"} if fact["bank"] == "usermem" else set())
     for fact in _facts(result):
         wire = wire_fact(fact)
         assert set(wire) - {"expires", "summary_text"} == WIRE_FIELDS
@@ -183,7 +183,7 @@ def test_the_public_view_is_built_from_named_fields_only(tmp_path: Path) -> None
 
     view = public_pinned_memory_fact(row)
 
-    assert set(view) == AGENT_FIELDS
+    assert set(view) == AGENT_FIELDS | ({"sensitive"} if view["bank"] == "usermem" else set())
     assert view["fact_text"] == "Lives in UTC+1." and view["memory_id"] == row.memory_id
     for value in PROVENANCE_VALUES:
         assert value not in json.dumps(view)

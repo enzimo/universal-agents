@@ -55,7 +55,8 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # added 1 tool (206 total).
     # Dream consolidation added recall_topic_history (207 total).
     # Objective tracking fields tool (fn:objectives: objective_tracking) added 1 tool (208 total).
-    assert len(ALL_PROVIDER_TOOLS) == 208
+    # Sensitivity marks added memory_marks (209 total).
+    assert len(ALL_PROVIDER_TOOLS) == 209
 
 
 def test_provider_rejects_module_with_multiple_operations():

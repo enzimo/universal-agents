@@ -333,6 +333,8 @@ class WebMemoryV1(WebsiteContractV1):
     updated_at_utc: datetime
     record_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     available_actions: tuple[Literal["edit", "delete"], ...] = ()
+    sensitivity: Literal["sensitive", "ordinary"] | None = None
+    marked_by: Literal["person", "agent"] | None = None
 
 
 class WebMemoryListRequestV1(WebsiteContractV1):
@@ -364,19 +366,25 @@ class WebMemoryCreateRequestV1(WebsiteContractV1):
     fact_text: str = Field(min_length=1, max_length=12000)
     tags: tuple[str, ...] = ()
     invalid_after_utc: datetime | None = None
+    sensitivity: Literal["sensitive", "ordinary"] | None = None
 
 
 class WebMemoryMutationRequestV1(WebsiteContractV1):
-    """Digest-bound edit or delete for one Settings memory record."""
+    """Digest-bound edit, mark or delete for one Settings memory record.
+
+    An edit carries the whole form, so a missing expiry clears it. ``mark``
+    changes only ``sensitivity`` and leaves everything else as it is.
+    """
 
     context: GatewayRouteContextV1
     scope: Literal["personal", "team"]
     memory_id: int = Field(ge=1)
-    action: Literal["edit", "delete"]
+    action: Literal["edit", "mark", "delete"]
     expected_record_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     fact_text: str | None = Field(default=None, min_length=1, max_length=12000)
     tags: tuple[str, ...] | None = None
     invalid_after_utc: datetime | None = None
+    sensitivity: Literal["sensitive", "ordinary"] | None = None
 
 
 class WebMemoryMutationResultV1(WebsiteContractV1):
@@ -384,7 +392,7 @@ class WebMemoryMutationResultV1(WebsiteContractV1):
 
     scope: Literal["personal", "team"]
     memory_id: int = Field(ge=1)
-    action: Literal["create", "edit", "delete"]
+    action: Literal["create", "edit", "mark", "delete"]
     memory: WebMemoryV1 | None = None
     event_id: str | None = None
     deleted: bool = False

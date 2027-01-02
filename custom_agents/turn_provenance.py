@@ -250,6 +250,7 @@ TRUSTED_INTERNAL_TOOLS: frozenset[str] = frozenset(
         # Memory & knowledge base
         "read_memory_facts",
         "memory",
+        "memory_marks",
         "topic_tags",
         "resolve_memory_review_job",
         "list_pending_memory_review_jobs",
@@ -1081,6 +1082,58 @@ def resolve_provenance_root_task_ids(
 
     _add(active_tid)
     return candidates
+
+
+def is_running_task_tainted(agent: Any, store: Any) -> bool:
+    """Return True if the currently executing task is durably or in-memory tainted (fail closed on store error)."""
+
+    root_ids = resolve_provenance_root_task_ids(agent)
+    if not root_ids:
+        return False
+    if peek_unpersisted_taint(root_ids):
+        return True
+    getter = getattr(store, "get_tasks_provenance_taint", None)
+    if not callable(getter):
+        return False
+    try:
+        rows = getter(root_ids)
+    except Exception:
+        logger.warning(
+            "Failed to read durable task taint while tagging turn; failing closed as tainted. "
+            "event=tag_turn_taint_read_failed agent_id=%s root_task_ids=%s",
+            getattr(agent, "id", None),
+            root_ids,
+        )
+        return True
+    if isinstance(rows, dict):
+        for row in rows.values():
+            if isinstance(row, dict) and bool(row.get("external_content_tainted")):
+                return True
+    get_turn = getattr(store, "get_turn_by_task_id", None)
+    get_earliest = getattr(store, "get_earliest_tainted_turn_index", None)
+    if callable(get_turn) and callable(get_earliest):
+        try:
+            for tid in root_ids:
+                trow = get_turn(tid)
+                if not isinstance(trow, dict):
+                    continue
+                if bool(trow.get("external_content_tainted")):
+                    return True
+                t_cid = str(trow.get("conversation_id") or "").strip()
+                t_idx = int(trow.get("turn_index") or 0)
+                if t_cid and t_idx > 0:
+                    earliest = get_earliest(t_cid)
+                    if earliest is not None and t_idx >= int(earliest):
+                        return True
+        except Exception:
+            logger.warning(
+                "Failed to read conversation taint history while tagging; failing closed as tainted. "
+                "event=tag_turn_conv_taint_read_failed agent_id=%s root_task_ids=%s",
+                getattr(agent, "id", None),
+                root_ids,
+            )
+            return True
+    return False
 
 
 def _known_mcp_prefixes_for_agent(agent: Any) -> tuple[str, ...]:

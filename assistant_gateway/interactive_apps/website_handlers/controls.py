@@ -187,7 +187,12 @@ class WebsiteControlsHandlers:
             memory_id = None if creating else int(memory_id_text)
         except ValueError as exc:
             raise web.HTTPBadRequest(text="memory_id must be an integer.") from exc
-        action = "edit" if request.method in {"PATCH", "POST"} else "delete"
+        sensitivity = payload.get("sensitivity") or None
+        # A PATCH that names only the mark changes nothing else, so it is no edit form.
+        marking = request.method == "PATCH" and sensitivity is not None and "fact_text" not in payload
+        action: Literal["edit", "mark", "delete"] = (
+            "mark" if marking else "edit" if request.method in {"PATCH", "POST"} else "delete"
+        )
         tags_payload = payload.get("tags")
         if action == "edit" and (
             not isinstance(tags_payload, list)
@@ -209,6 +214,7 @@ class WebsiteControlsHandlers:
                         fact_text=str(payload.get("fact_text") or "").strip(),
                         tags=tuple(cast(list[str], tags_payload)),
                         invalid_after_utc=payload.get("invalid_after_utc"),
+                        sensitivity=sensitivity,
                     )
                 )
                 return self.operations._permission_json_response(
@@ -240,6 +246,7 @@ class WebsiteControlsHandlers:
                     invalid_after_utc=(
                         payload.get("invalid_after_utc") if action == "edit" else None
                     ),
+                    sensitivity=sensitivity if action != "delete" else None,
                 )
             )
         except WebMemoryConflictError as exc:

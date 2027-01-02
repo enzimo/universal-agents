@@ -45,6 +45,7 @@ class GatewayMessageSubmissionCommandPort(
         thread_id: str | None = None,
         query_handler: QueryHandler | None = None,
         canonical_user_id: str | None = None,
+        private_chat: bool = False,
     ) -> GatewayResponse: ...
 
 
@@ -82,6 +83,7 @@ class GatewayMessageSubmissionCommandService:
             thread_id=actor.thread_id,
             query_handler=cast(QueryHandler | None, request.query_handler),
             canonical_user_id=owner,
+            private_chat=actor.private_chat,
         )
         return MessageSubmissionCommandResult(
             session_key=session.session_key,

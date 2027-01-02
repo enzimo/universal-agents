@@ -1011,9 +1011,11 @@ class _StubGatewayApplication:
         original_message_id: str | None = None,
         attachments: Any = None,
         replied_message: Any = None,
+        private_chat: bool = False,
     ) -> GatewayApplicationResponse:
         self.send_calls.append(
             {
+                "private_chat": private_chat,
                 "text": text,
                 "session_key": session_key,
                 "channel_name": channel_name,

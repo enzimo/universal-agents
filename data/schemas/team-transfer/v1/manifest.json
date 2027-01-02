@@ -171,7 +171,7 @@
     {
       "filename": "ExportedFactV1.schema.json",
       "model": "ExportedFactV1",
-      "sha256": "65a70dca10e1623256f4363e9d8aaa211951ae3f2a46561fb22b8c719d27784b"
+      "sha256": "21512facf4b40b02a69362930cf912cfdcb8c4710e31c7cdd76d51bff8aac61a"
     },
     {
       "filename": "CatalogCredential.schema.json",
@@ -310,7 +310,7 @@
         "ExportedFactV1"
       ],
       "record_model": "PinnedMemoryFactRecordV1",
-      "schema_version": 1
+      "schema_version": 2
     },
     {
       "name": "knowledge",

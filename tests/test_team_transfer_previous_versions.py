@@ -47,6 +47,9 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # MCP v1 (v0.10.0) exports have a real upgrade/refusal test in test_team_transfer_integrations.
         if name == "mcp":
             allowed.add(1)
+        # Pinned memory v1 (through v0.11.0) has no sensitivity marks (test_team_transfer_pinned_memory).
+        if name == "pinned_memory":
+            allowed.add(1)
         # Objectives v1 exports upgrade to v2 (test_team_transfer_objectives).
         if name == "objectives":
             allowed.add(1)

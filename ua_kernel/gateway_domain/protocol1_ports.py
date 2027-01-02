@@ -119,6 +119,7 @@ class GatewayTaskRequestDispatch:
     follows_task_id: Optional[str] = None
     time_zone: Optional[str] = None
     parallel_thread: bool = False
+    private_chat: bool = False
     replied_message: Any = None
     knowledge_view: Any = None
     referenced_conversations: Sequence[Any] = ()

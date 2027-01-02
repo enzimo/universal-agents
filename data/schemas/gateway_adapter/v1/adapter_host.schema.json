@@ -1392,6 +1392,11 @@
           "title": "Plugin Id",
           "type": "string"
         },
+        "private_chat": {
+          "default": false,
+          "title": "Private Chat",
+          "type": "boolean"
+        },
         "protocol_version": {
           "const": 1,
           "title": "Protocol Version",

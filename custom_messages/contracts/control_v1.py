@@ -469,6 +469,10 @@ class PinnedMemoryFactPayload(BaseModel):
     created_at_utc: str
     updated_at_utc: str
     record_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Personal facts only: whether others in a group chat may hear it, and who said so
+    # (ua_kernel.memory_sensitivity); both empty while nobody reviewed the fact.
+    sensitivity: Optional[Literal["sensitive", "ordinary"]] = None
+    marked_by: Optional[Literal["person", "agent"]] = None
 
 
 class PinnedMemoryCommandResultPayload(BaseModel):
@@ -527,6 +531,7 @@ class PinnedMemoryCommandPayload(BaseModel):
         default=None,
         pattern=r"^[0-9a-f]{64}$",
     )
+    sensitivity: Optional[Literal["sensitive", "ordinary"]] = None
 
 
 class KnowledgeCommandAction(StrEnum):

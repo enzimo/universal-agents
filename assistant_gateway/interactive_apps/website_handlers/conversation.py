@@ -1311,6 +1311,8 @@ class WebsiteConversationHandlers:
                 "original_message_id": client_request_id,
                 "canonical_user_id": owner,
                 "attachments": attachments,
+                # Web Chat is one signed-in person's own page.
+                "private_chat": True,
             }
             if knowledge_view is not None:
                 send_kwargs["knowledge_view"] = knowledge_view

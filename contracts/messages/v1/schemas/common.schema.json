@@ -2407,6 +2407,14 @@
         }
       ]
     },
+    "memory_sensitivity": {
+      "description": "Whether a personal memory may be mentioned where other people read the reply (README, \"Who reads the chat\").",
+      "type": "string",
+      "enum": [
+        "sensitive",
+        "ordinary"
+      ]
+    },
     "work_context": {
       "type": "object",
       "description": "Where a task sits in its request and how it should run.",
@@ -2465,6 +2473,10 @@
         "parallel_thread": {
           "description": "The person started this thread with Web Chat's Run concurrently switch, so the team lead may run it in its own lane beside its other work. Scheduling only; it grants nothing.",
           "type": "boolean"
+        },
+        "private_chat": {
+          "description": "Only the person reads the chat this request came from (README, \"Who reads the chat\"). It counts only on a person_request from a gateway; missing means other people may read it.",
+          "const": true
         },
         "topology": {
           "type": "string",

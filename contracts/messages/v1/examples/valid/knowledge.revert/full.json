@@ -1,5 +1,5 @@
 {
-  "protocol": "1.9",
+  "protocol": "1.10",
   "kind": "knowledge.revert",
   "message_id": "01928f3a-7b2c-7476-8000-000000000476",
   "idempotency_key": "knowledge.revert:JeeEX0TYU7v5jowg7nE_kxS9FC4PwSOMFyQVQ8jHk5c",
@@ -52,5 +52,5 @@
     "reason": "Reverted on the Web Chat Knowledge page"
   },
   "body_digest": "f2UaYxdWIzXSqkR0SRKSXh1-nSs2VLeaPMqlHHKrK4A",
-  "signature": "8-LmLy97N6ttne2pk5Qv67t1YjWP5Bf8Yx9z0r-ZasPxUSTjIUmC_0mCL4K7EcuWfSeXpe9rPCJ5ZoGSXxwGBA"
+  "signature": "ld3OKNBQkpCnx7yDDHI4cRsGeky2mdrw_tJIEAfeceBr3q1ldqPhIQC-kDq96r1Q-NvhbnWyi_RH7NX26nApCQ"
 }

@@ -127,6 +127,7 @@ class ChannelBridge:
                 reply_to_message_id=inbound.reply_to_message_id,
                 replied_message=inbound.replied_message,
                 attachments=inbound_attachments,
+                private_chat=inbound.private_chat,
             )
         action = self.translator.translate_inbound(
             inbound,
@@ -297,6 +298,7 @@ class ChannelBridge:
             original_message_id=inbound.message_id,
             attachments=list(inbound.attachments) or None,
             replied_message=inbound.replied_message,
+            private_chat=inbound.private_chat,
         )
         return [
             self.translator.render_outbound(

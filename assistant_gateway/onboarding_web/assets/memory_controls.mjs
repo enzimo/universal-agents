@@ -9,6 +9,8 @@
  *   optional local expiration). Saves and deletes send the memory's record
  *   digest, so an outdated page cannot overwrite a newer fact.
  * - Delete asks for confirmation on the same button.
+ * - A personal memory says who may hear it in a group chat. Agents propose the
+ *   mark; the person keeps or changes it on the card or in the form.
  *
  * Memory text is set with textContent, never as HTML.
  */
@@ -32,6 +34,16 @@ export function memoryMeta(memory, formatTime = localTime) {
   const details = [`Updated ${formatTime(memory.updated_at_utc)}`];
   if (memory.invalid_after_utc) details.push(`Expires ${formatTime(memory.invalid_after_utc)}`);
   return details.join(" · ");
+}
+
+/** What a personal memory's mark means, in words: agents follow the mark when others read a reply. */
+export function memoryMark(memory) {
+  const byPerson = text(memory.marked_by) === "person";
+  if (memory.sensitivity === "sensitive") {
+    return { label: byPerson ? "Sensitive" : "Sensitive · suggested", sensitive: true, byPerson };
+  }
+  if (memory.sensitivity === "ordinary") return { label: "Fine to mention in groups", sensitive: false, byPerson };
+  return { label: "Not reviewed · treated as sensitive", sensitive: true, byPerson: false };
 }
 
 export function parseTags(value) {
@@ -98,6 +110,17 @@ export function createMemoryControls({
     const expirationInput = element(document, "input", "memory-editor-input");
     expirationInput.type = "datetime-local";
     expirationInput.value = localInputValue(memory.invalid_after_utc);
+    const personal = text(memory.scope) === MEMORY_SCOPES.PERSONAL;
+    const markInput = element(document, "select", "memory-editor-input");
+    [["", "Let agents suggest"], ["sensitive", "Sensitive: never mention it"], ["ordinary", "Fine to mention"]]
+      .forEach(([value, label]) => {
+        // A mark can be changed but not taken away, so a marked memory offers only the two marks.
+        if (!value && memory.sensitivity) return;
+        const option = element(document, "option", "", label);
+        option.value = value;
+        markInput.append(option);
+      });
+    markInput.value = text(memory.sensitivity);
     const editorActions = element(document, "div", "memory-editor-actions");
     const save = element(document, "button", "button primary memory-action-button", "Save");
     save.type = "submit";
@@ -105,7 +128,12 @@ export function createMemoryControls({
     cancel.type = "button";
     editorActions.append(save, cancel);
     editor.append(field("Memory", factInput), field("Tags", tagInput),
-      field("Expires", expirationInput, "Leave blank to keep this memory until it is changed or deleted."), editorActions);
+      field("Expires", expirationInput, "Leave blank to keep this memory until it is changed or deleted."));
+    if (personal) {
+      editor.append(field("In group chats", markInput,
+        "Agents still act on a sensitive memory, such as an allergy, without saying why."));
+    }
+    editor.append(editorActions);
 
     // A reply that arrives after sign-out or a category switch is ignored.
     const stillCurrent = () => editorSession === getSessionKey() && text(memory.scope) === state.scope;
@@ -141,6 +169,9 @@ export function createMemoryControls({
       setStatus("", false);
       mutate(memory, creating ? "POST" : "PATCH", {
         fact_text: factText, tags: parseTags(tagInput.value), invalid_after_utc: invalidAfter,
+        // Sent only when chosen here, so saving new text does not turn an agent's suggestion into the person's choice.
+        ...(personal && markInput.value && markInput.value !== text(memory.sensitivity)
+          ? { sensitivity: markInput.value } : {}),
       }).then(payload => {
         if (!stillCurrent()) return undefined;
         if (creating) {
@@ -210,6 +241,27 @@ export function createMemoryControls({
     return remove;
   }
 
+  /** Buttons that answer an agent's suggestion, or review a memory nobody reviewed. */
+  function markButtons(memory, actions) {
+    return [["sensitive", "Keep sensitive"], ["ordinary", "Fine to mention"]].map(([value, label]) => {
+      const button = element(document, "button", "button ghost memory-action-button", label);
+      button.type = "button";
+      button.addEventListener("click", () => {
+        const finish = client.beginAction(button, "Saving…", actions);
+        setStatus("", false);
+        mutate(memory, "PATCH", { sensitivity: value }).then(payload => {
+          if (text(memory.scope) !== state.scope) return;
+          if (payload && payload.memory) replaceRow(payload.memory);
+          render();
+          setStatus(value === "sensitive" ? "Marked as sensitive." : "Marked as fine to mention in groups.", false);
+        }).catch(error => {
+          setStatus(failureMessage(error, "The memory was not changed. Refresh and try again."), true);
+        }).finally(finish);
+      });
+      return button;
+    });
+  }
+
   function memoryActions(memory, item) {
     const actions = element(document, "div", "memory-item-actions");
     const available = Array.isArray(memory.available_actions) ? memory.available_actions : [];
@@ -218,6 +270,10 @@ export function createMemoryControls({
       edit.type = "button";
       edit.addEventListener("click", () => openEditor(memory, item, actions));
       actions.append(edit);
+      const mark = memoryMark(memory);
+      if (text(memory.scope) === MEMORY_SCOPES.PERSONAL && mark.sensitive && !mark.byPerson) {
+        actions.append(...markButtons(memory, actions));
+      }
     }
     if (available.includes("delete")) actions.append(deleteButton(memory, actions));
     if (!available.length) {
@@ -241,6 +297,10 @@ export function createMemoryControls({
       const tags = element(document, "div", "memory-tags");
       memory.tags.forEach(tag => tags.append(element(document, "span", "memory-tag", String(tag))));
       copy.append(tags);
+    }
+    if (text(memory.scope) === MEMORY_SCOPES.PERSONAL) {
+      const mark = memoryMark(memory);
+      copy.append(element(document, "span", `memory-mark${mark.sensitive ? " is-sensitive" : ""}`, mark.label));
     }
     copy.append(element(document, "p", "memory-meta", memoryMeta(memory, formatTime)));
     item.append(copy, memoryActions(memory, item));

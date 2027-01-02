@@ -329,6 +329,7 @@ PERSON_GATEWAY_FIELDS = (
     "canonical_user_id",
     "gateway_instance_name",
     "delivery_ref",
+    "private_chat",
 )
 
 
@@ -409,6 +410,17 @@ class GatewayContext(BaseModel):
             "The request was sent in a thread the person started with Web Chat's Launch "
             "parallel thread: the team lead may run it at the same time as its other work "
             "(custom_agents.execution_lanes). Scheduling only; it grants nothing."
+        ),
+    )
+    # Set only on a person's own message, never on a schedule (its result may go to
+    # another chat), so it is left out of the schemas that schedules are moved with and
+    # of every record where it is not set.
+    private_chat: SkipJsonSchema[Optional[Literal[True]]] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Only the person reads this chat, as the gateway verified it. Without it the chat "
+            "counts as a group (ua_kernel.memory_sensitivity)."
         ),
     )
 

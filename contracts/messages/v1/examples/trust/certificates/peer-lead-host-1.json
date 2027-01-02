@@ -1,6 +1,6 @@
 {
   "record": "certificate",
-  "protocol": "1.9",
+  "protocol": "1.10",
   "key": "host.install_peer.peer-lead-host-1.1",
   "writer": {
     "type": "authority",
@@ -34,7 +34,7 @@
     ],
     "session_limit": 4,
     "connection_class": "connected",
-    "protocol": "1.9",
+    "protocol": "1.10",
     "deployment": "local",
     "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
     "software": {
@@ -45,6 +45,6 @@
     "expires_at": "2026-11-21T00:00:00.000Z"
   },
   "algorithm": "ed25519",
-  "body_digest": "AFU_4EuZYcMOcgiYhzJwRSDq9gsON4dImmtD2uPzS5M",
-  "signature": "Qtx9qjQAUXJ_Gkr6fKgpyXmsKL9cRFyeK5Ojsqvjjp4nnU0OqE3k2Hq38hjfdVBmmC_z_BullGNnukIt3xHNCw"
+  "body_digest": "_dtrk3MiE23Gf_gesizlHzcD4ywGL3B_PxQV3XQuqfg",
+  "signature": "VGhzb0QbxEH9d4zDCAKEKO-985dEBMOiiE3NesWuDpeSPKnY_GqNS_CIB9ex2BdjN_od8VP7lGxCXBe08URcDw"
 }

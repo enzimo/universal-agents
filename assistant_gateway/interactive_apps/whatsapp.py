@@ -455,6 +455,7 @@ class WhatsAppInteractiveApp(BaseInteractiveApp):
             message_id=message_id,
             session_key=session.session_key,
             attachments=attachments,
+            private_chat=True,
         )
         logger.info(
             "WhatsApp inbound to manager: user_id=%s chat_id=%s message_id=%s session=%s attachment_count=%d external_user_id=%s wa_id=%s preview=%r",
