@@ -6924,7 +6924,8 @@ monkey-patching Strands SDK classes globally:
   (`custom_agents/litellm_compatibility.py`) identifies the LiteLLM target as
   an OpenAI model or direct `api.openai.com` endpoint.
 - Anthropic, Bedrock, Gemini, xAI, xAI OAuth, and non-OpenAI LiteLLM routes
-  stay on their existing adapters and never receive an OpenAI `detail` field.
+  stay on their existing adapters and never receive the `high` default
+  (LiteLLM Chat requests keep the `auto` value Strands already sends).
 
 ### Model provider keys
 
