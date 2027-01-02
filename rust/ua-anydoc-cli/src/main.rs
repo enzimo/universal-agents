@@ -5,15 +5,24 @@
 //! preserves the documented CLI contract used by the bundled agent skill.
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Cursor, IsTerminal, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anydoc::Format;
 
 const CONVERSION_ERROR: u8 = 1;
 const USAGE_ERROR: u8 = 2;
+/// Hard cap on raw input bytes read from a file or stdin: 128 MiB.
+const MAX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum entries permitted in a ZIP-based document archive (matches anydoc).
+const MAX_ZIP_ENTRIES: usize = 100_000;
+/// Maximum decompressed bytes permitted for a single ZIP entry: 128 MiB.
+const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum cumulative decompressed bytes permitted across a ZIP archive: 512 MiB.
+const MAX_ZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const FORMATS: &str = "doc, docx, odt, pdf, ppt, pptx, rtf, epub, xlsx, ods, odp, csv";
 const HELP: &str = "anydoc: convert documents to GitHub-Flavored Markdown
 
@@ -118,16 +127,13 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseOutcome, String> {
             return Ok(ParseOutcome::Version);
         }
 
-        let (option, inline_value) = match text
-            .strip_prefix("--")
-            .and_then(|long| long.split_once('='))
-        {
-            Some((name, value)) => (format!("--{name}"), Some(OsString::from(value))),
-            None => (text.into_owned(), None),
-        };
+        let (option, inline_value) = split_long_option(argument);
         match option.as_str() {
             "-o" | "--output" => {
                 let value = option_value(&args, &mut index, &option, inline_value)?;
+                if value.is_empty() {
+                    return Err(format!("{option} requires a non-empty path"));
+                }
                 output = Some(PathBuf::from(value));
             }
             "-f" | "--format" => {
@@ -152,6 +158,20 @@ fn parse_args(args: Vec<OsString>) -> Result<ParseOutcome, String> {
     }))
 }
 
+fn split_long_option(argument: &OsStr) -> (String, Option<OsString>) {
+    let raw = argument.as_encoded_bytes();
+    if raw.starts_with(b"--")
+        && let Some(eq_pos) = raw.iter().position(|&b| b == b'=')
+    {
+        let option = String::from_utf8_lossy(&raw[..eq_pos]).into_owned();
+        // SAFETY: `&raw[..eq_pos]` ends at ASCII `'='`, a valid single-byte
+        // UTF-8 boundary, so the trailing slice is a valid OsStr suffix.
+        let value = unsafe { OsStr::from_encoded_bytes_unchecked(&raw[eq_pos + 1..]) };
+        return (option, Some(value.to_os_string()));
+    }
+    (argument.to_string_lossy().into_owned(), None)
+}
+
 fn option_value(
     args: &[OsString],
     index: &mut usize,
@@ -167,26 +187,139 @@ fn option_value(
         .ok_or_else(|| format!("{option} requires a value"))
 }
 
+fn read_bounded(reader: impl Read, max_bytes: u64, source: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let read = reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())? as u64;
+    if read > max_bytes {
+        return Err(format!(
+            "{source} exceeds the maximum supported input size of {max_bytes} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_input_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if metadata.is_dir() {
+        return Err(format!("'{}' is a directory, not a file", path.display()));
+    }
+    if metadata.is_file() && metadata.len() > max_bytes {
+        return Err(format!(
+            "'{}' exceeds the maximum supported input size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    read_bounded(file, max_bytes, &format!("'{}'", path.display()))
+}
+
+/// Preflight ZIP-based document archives before delegating to `anydoc`.
+///
+/// `anydoc`'s own `Package` enforces decompression limits on OOXML/ODF/EPUB,
+/// but Excel workbooks (`.xlsx`, `.xlsm`, `.xlsb`) go directly to `calamine`,
+/// which reads ZIP entries without decompression bounds. Checking every ZIP
+/// archive here enforces entry-count, per-entry, and total decompressed byte
+/// limits uniformly (including archives whose headers lie about entry sizes).
+fn validate_zip_limits(
+    bytes: &[u8],
+    max_entries: usize,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<(), String> {
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        // Non-ZIP inputs (PDF, CSV, RTF, legacy OLE) and truncated archives
+        // fall through so `anydoc` reports its format-specific diagnostic.
+        return Ok(());
+    };
+    if archive.len() > max_entries {
+        return Err(format!(
+            "archive contains {} entries, exceeding the limit of {max_entries}",
+            archive.len()
+        ));
+    }
+    let mut total_decompressed: u64 = 0;
+    for index in 0..archive.len() {
+        let mut entry = match archive.by_index(index) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::UnsupportedArchive(_)) => continue,
+            Err(error) => return Err(format!("unreadable archive entry: {error}")),
+        };
+        if entry.size() > max_entry_bytes {
+            return Err(format!(
+                "archive entry exceeds the maximum decompressed size of {max_entry_bytes} bytes"
+            ));
+        }
+        let remaining_total = max_total_bytes.saturating_sub(total_decompressed);
+        let cap = max_entry_bytes.min(remaining_total);
+        let actual = io::copy(
+            &mut (&mut entry).take(cap.saturating_add(1)),
+            &mut io::sink(),
+        )
+        .map_err(|error| format!("corrupt archive entry: {error}"))?;
+        if actual > cap {
+            return Err(if remaining_total < max_entry_bytes {
+                format!(
+                    "archive exceeds the maximum total decompressed size of {max_total_bytes} bytes"
+                )
+            } else {
+                format!(
+                    "archive entry exceeds the maximum decompressed size of {max_entry_bytes} bytes"
+                )
+            });
+        }
+        total_decompressed = total_decompressed.saturating_add(actual);
+    }
+    Ok(())
+}
+
+fn convert_contained<F>(f: F) -> Result<String, String>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(_) => Err("document conversion aborted unexpectedly on malformed input".into()),
+    }
+}
+
 fn convert(options: Options) -> Result<(), String> {
-    let markdown = if options.input == OsStr::new("-") {
+    let (bytes, format) = if options.input == OsStr::new("-") {
         if io::stdin().is_terminal() {
             return Err("stdin is a terminal; pipe or redirect a document into anydoc -".into());
         }
-        let mut bytes = Vec::new();
-        io::stdin()
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        anydoc::to_markdown_bytes(&bytes, options.format).map_err(|error| error.to_string())?
+        let bytes = read_bounded(io::stdin(), MAX_INPUT_BYTES, "stdin")?;
+        (bytes, options.format)
     } else {
         let path = PathBuf::from(&options.input);
-        match options.format {
-            Some(format) => {
-                let bytes = fs::read(&path).map_err(|error| error.to_string())?;
-                anydoc::to_markdown_bytes(&bytes, format).map_err(|error| error.to_string())?
-            }
-            None => anydoc::to_markdown(&path).map_err(|error| error.to_string())?,
-        }
+        let bytes = read_input_file(&path, MAX_INPUT_BYTES)?;
+        let format = match options.format {
+            Some(format) => Some(format),
+            None => Format::from_bytes(&bytes)
+                .or_else(|| Format::from_path(&path))
+                .ok_or_else(|| {
+                    format!(
+                        "unsupported: unrecognized file content and extension: {}",
+                        path.display()
+                    )
+                })
+                .map(Some)?,
+        };
+        (bytes, format)
     };
+
+    validate_zip_limits(
+        &bytes,
+        MAX_ZIP_ENTRIES,
+        MAX_ZIP_ENTRY_BYTES,
+        MAX_ZIP_TOTAL_BYTES,
+    )?;
+
+    let markdown = convert_contained(|| {
+        anydoc::to_markdown_bytes(&bytes, format).map_err(|error| error.to_string())
+    })?;
 
     match options.output {
         Some(path) => fs::write(path, markdown).map_err(|error| error.to_string()),
@@ -243,5 +376,62 @@ mod tests {
     fn rejects_unknown_formats() {
         let error = parse_args(vec!["-".into(), "--format".into(), "yaml".into()]).unwrap_err();
         assert!(error.contains("invalid format 'yaml'"));
+    }
+
+    #[test]
+    fn rejects_empty_output_path() {
+        let error = parse_args(vec!["report.csv".into(), "--output=".into()]).unwrap_err();
+        assert!(error.contains("non-empty path"), "{error}");
+
+        let error = parse_args(vec!["report.csv".into(), "-o".into(), "".into()]).unwrap_err();
+        assert!(error.contains("non-empty path"), "{error}");
+    }
+
+    #[test]
+    fn read_bounded_rejects_oversized_input() {
+        let data = [b'a'; 17];
+        assert_eq!(read_bounded(&data[..16], 16, "test").unwrap().len(), 16);
+        let error = read_bounded(&data[..], 16, "stdin").unwrap_err();
+        assert!(error.contains("maximum supported input size"), "{error}");
+    }
+
+    #[test]
+    fn validate_zip_limits_rejects_entry_count_entry_size_and_total_size() {
+        use std::io::Write;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            writer.start_file(name, opts).unwrap();
+            writer.write_all(&[b'x'; 200]).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+
+        assert!(validate_zip_limits(&bytes, 3, 200, 600).is_ok());
+
+        let err_count = validate_zip_limits(&bytes, 2, 200, 600).unwrap_err();
+        assert!(err_count.contains("entries"), "{err_count}");
+
+        let err_entry = validate_zip_limits(&bytes, 10, 100, 600).unwrap_err();
+        assert!(
+            err_entry.contains("maximum decompressed size"),
+            "{err_entry}"
+        );
+
+        let err_total = validate_zip_limits(&bytes, 10, 300, 500).unwrap_err();
+        assert!(
+            err_total.contains("maximum total decompressed size"),
+            "{err_total}"
+        );
+    }
+
+    #[test]
+    fn convert_contained_turns_panics_into_errors() {
+        let err = convert_contained(|| -> Result<String, String> {
+            panic!("simulated parser panic");
+        })
+        .unwrap_err();
+        assert!(err.contains("aborted unexpectedly"), "{err}");
     }
 }

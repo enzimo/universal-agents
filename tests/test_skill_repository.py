@@ -403,3 +403,41 @@ def test_scanner_subprocess_timeout_is_fail_closed(
             env={},
             timeout_seconds=12,
         )
+
+
+def test_discover_rejects_symlinked_skill_md_and_quarantine_rejects_dangling_symlink(
+    tmp_path: Path,
+) -> None:
+    from access_catalog.skill_manifest import copy_skill_to_quarantine
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("---\nname: escaped\ndescription: secret\n---\nbody\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    skill_dir = repo / "skills" / "escaped"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").symlink_to(outside)
+
+    with pytest.raises(SkillRepositoryError, match="symbolic link"):
+        discover_skill_candidates(repo)
+
+    valid_src = tmp_path / "valid-skill"
+    valid_src.mkdir()
+    (valid_src / "SKILL.md").write_text("---\nname: valid-skill\ndescription: ok\n---\n", encoding="utf-8")
+    dangling_dest = tmp_path / "quarantine-target"
+    dangling_dest.symlink_to(tmp_path / "does-not-exist")
+
+    with pytest.raises(SkillRepositoryError, match="already exists"):
+        copy_skill_to_quarantine(valid_src, dangling_dest)
+
+
+def test_build_skill_tree_manifest_rejects_oversized_file_before_reading_all_bytes(
+    tmp_path: Path,
+) -> None:
+    skill = tmp_path / "big-skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: big-skill\ndescription: ok\n---\n", encoding="utf-8")
+    (skill / "blob.bin").write_bytes(b"x" * 256)
+
+    with pytest.raises(SkillRepositoryError, match="128-byte limit"):
+        build_skill_tree_manifest(skill, max_single_file_bytes=128)

@@ -32,6 +32,7 @@ from access_catalog.catalog import INSTALLED_CLI_ACTION, CatalogError, ToolCatal
 from access_catalog.cli_tables import policy_from_data
 from ua_kernel import safe_open
 from custom_messages.contracts.access_v2 import (
+    TOOL_ID_PATTERN,
     OperationDefinitionV1,
     ProposedCliToolV1,
     ProposedHttpToolChangeV1,
@@ -62,6 +63,8 @@ class ProposedToolFile:
 def proposed_tool_filename(tool_id: str) -> str:
     """Canonical filename of a proposal-written tool under ``control/access/tools``."""
 
+    if not isinstance(tool_id, str) or not TOOL_ID_PATTERN.fullmatch(tool_id) or ".." in tool_id:
+        raise CatalogError(f"Invalid tool id for catalog filename: {tool_id!r}")
     return f"{PROPOSED_FILE_PREFIX}{tool_id.replace(':', '-')}.yaml"
 
 
@@ -304,7 +307,7 @@ def private_hosts(tool: ProposedHttpToolV1) -> list[str]:
 
 
 def private_host_names(hosts: Iterable[str]) -> list[str]:
-    """The names that are literal private, loopback or link-local addresses, or local names.
+    """The names that are literal private, loopback, link-local, or non-global addresses, or local names.
 
     Shared by web API tools and MCP servers in access proposals, so a review
     flags the same hosts for both.
@@ -313,14 +316,32 @@ def private_host_names(hosts: Iterable[str]) -> list[str]:
     found: list[str] = []
     for host in hosts:
         name = host.strip().lower()
-        if name == "localhost" or name.endswith((".local", ".localhost", ".internal")):
+        if not name:
+            continue
+        normalized_name = name[:-1] if name.endswith(".") and not name.endswith("..") else name
+        if normalized_name == "localhost" or normalized_name.endswith((".local", ".localhost", ".internal")):
             found.append(name)
             continue
+        candidate_ip = normalized_name
+        if candidate_ip.startswith("[") and candidate_ip.endswith("]"):
+            candidate_ip = candidate_ip[1:-1]
+        if "%" in candidate_ip:
+            candidate_ip = candidate_ip.split("%", 1)[0]
         try:
-            address = ipaddress.ip_address(name)
+            address = ipaddress.ip_address(candidate_ip)
         except ValueError:
             continue
-        if address.is_private or address.is_loopback or address.is_link_local:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        if (
+            not address.is_global
+            or address.is_private
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_unspecified
+            or address.is_reserved
+            or address.is_multicast
+        ):
             found.append(name)
     return found
 

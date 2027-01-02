@@ -11,6 +11,7 @@ from mcp.types import ToolAnnotations  # noqa: E402
 from mcp_control.sdk_compat import run_tool_server, tool_server  # noqa: E402
 
 mcp = tool_server("noop_mcp")
+MAX_MESSAGE_CHARS = 65_536
 
 
 @mcp.tool(
@@ -24,7 +25,11 @@ mcp = tool_server("noop_mcp")
     ),
 )
 async def noop_echo(message: str = "ok") -> str:
-    """Echo the provided message unchanged."""
+    """Echo the provided message unchanged within a bounded size limit."""
+    if not isinstance(message, str):
+        raise ValueError("message must be a string")
+    if len(message) > MAX_MESSAGE_CHARS:
+        raise ValueError(f"message exceeds maximum length of {MAX_MESSAGE_CHARS} characters")
     return message
 
 

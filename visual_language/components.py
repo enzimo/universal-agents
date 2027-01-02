@@ -353,7 +353,10 @@ def _validate_object_fields(
 ) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ComponentValidationError(f"{context_path} must be a key-value mapping.")
-    unknown = [str(k) for k in raw.keys() if str(k) not in fields_schema]
+    non_string = [k for k in raw.keys() if not isinstance(k, str)]
+    if non_string:
+        raise ComponentValidationError(f"Field names in {context_path} must be strings.")
+    unknown = [k for k in raw.keys() if k not in fields_schema]
     if unknown:
         allowed = ", ".join(fields_schema.keys())
         raise ComponentValidationError(

@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 anydoc.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 zip.workspace = true

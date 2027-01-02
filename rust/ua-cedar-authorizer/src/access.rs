@@ -10,19 +10,27 @@
 //! which could otherwise silently drop a `forbid`.
 
 use cedar_policy::{
-    Authorizer, Context, Decision, Entities, EntityUid, PolicyId, PolicySet, Request, Schema,
-    SlotId, ValidationMode, Validator,
+    Authorizer, Context, Decision, Entities, EntityId, EntityTypeName, EntityUid, PolicyId,
+    PolicySet, Request, Schema, SlotId, ValidationMode, Validator,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::str::FromStr;
 
 pub const ACCESS_PROTOCOL_VERSION: u32 = 3;
+/// Maximum policy or schema file size accepted by `AccessEvaluator::load`: 16 MiB.
+pub const MAX_POLICY_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum serialized JSON request line accepted by `serve-access`: 16 MiB.
+pub const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityRefV2 {
     #[serde(rename = "type")]
     pub kind: String,
@@ -30,6 +38,7 @@ pub struct EntityRefV2 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessLinkV2 {
     pub template: String,
     pub id: String,
@@ -38,6 +47,7 @@ pub struct AccessLinkV2 {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessRequestV2 {
     pub request_id: String,
     #[serde(default)]
@@ -84,8 +94,50 @@ impl AccessDecisionV2 {
 }
 
 fn uid(entity: &EntityRefV2) -> Result<EntityUid, String> {
-    let escaped = serde_json::to_string(&entity.id).map_err(|e| e.to_string())?;
-    EntityUid::from_str(&format!("{}::{escaped}", entity.kind)).map_err(|e| e.to_string())
+    let type_name = EntityTypeName::from_str(&entity.kind)
+        .map_err(|e| format!("invalid entity type {:?}: {e}", entity.kind))?;
+    if type_name.to_string() != entity.kind {
+        return Err(format!(
+            "entity type {:?} must be canonical without extra whitespace or comments",
+            entity.kind
+        ));
+    }
+    Ok(EntityUid::from_type_name_and_id(
+        type_name,
+        EntityId::new(&entity.id),
+    ))
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if metadata.is_dir() {
+        return Err(format!(
+            "cannot read {}: path is a directory",
+            path.display()
+        ));
+    }
+    if metadata.is_file() && metadata.len() > max_bytes {
+        return Err(format!(
+            "cannot read {}: exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    let read = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))? as u64;
+    if read > max_bytes {
+        return Err(format!(
+            "cannot read {}: exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| format!("cannot read {}: invalid UTF-8: {e}", path.display()))
 }
 
 /// Cedar's text parser assigns positional ids; policies are addressed by @id.
@@ -113,10 +165,8 @@ pub struct AccessEvaluator {
 
 impl AccessEvaluator {
     pub fn load(policy_path: &Path, schema_path: &Path) -> Result<Self, String> {
-        let policy_source = std::fs::read_to_string(policy_path)
-            .map_err(|e| format!("cannot read {}: {e}", policy_path.display()))?;
-        let schema_source = std::fs::read_to_string(schema_path)
-            .map_err(|e| format!("cannot read {}: {e}", schema_path.display()))?;
+        let policy_source = read_bounded_utf8(policy_path, MAX_POLICY_FILE_BYTES)?;
+        let schema_source = read_bounded_utf8(schema_path, MAX_POLICY_FILE_BYTES)?;
         let (schema, _warnings) =
             Schema::from_cedarschema_str(&schema_source).map_err(|e| format!("schema: {e:?}"))?;
         let base = with_annotation_ids(&policy_source)?;
@@ -152,12 +202,24 @@ impl AccessEvaluator {
         })
     }
 
+    pub fn failed_decision(
+        &self,
+        request_id: &str,
+        code: &str,
+        message: String,
+    ) -> AccessDecisionV2 {
+        AccessDecisionV2::failed(request_id, &self.policy_digest, code, message)
+    }
+
     fn linked_policies(&self, request: &AccessRequestV2) -> Result<PolicySet, String> {
         let mut policies = self.base.clone();
         if let Some(extra) = request.extra_policies.as_deref() {
-            // Approved restrictions compiled from the rule vocabulary: forbid only.
+            // Approved restrictions compiled from the rule vocabulary: static forbid policies only.
             let extra_set =
                 with_annotation_ids(extra).map_err(|e| format!("extra policies: {e}"))?;
+            if extra_set.templates().next().is_some() {
+                return Err("extra policies may not define templates".to_owned());
+            }
             for policy in extra_set.policies() {
                 if policy.effect() != cedar_policy::Effect::Forbid {
                     return Err("extra policies may only forbid".to_owned());
@@ -212,11 +274,8 @@ impl AccessEvaluator {
         let policies = self.linked_policies(request)?;
         let entities = Entities::from_json_value(request.entities.clone(), Some(&self.schema))
             .map_err(|e| format!("entities: {e}"))?;
-        let action = EntityUid::from_str(&format!(
-            "Action::{}",
-            serde_json::to_string(&request.action).map_err(|e| e.to_string())?
-        ))
-        .map_err(|e| e.to_string())?;
+        let action_type = EntityTypeName::from_str("Action").map_err(|e| e.to_string())?;
+        let action = EntityUid::from_type_name_and_id(action_type, EntityId::new(&request.action));
         let context = Context::from_json_value(
             request.context.clone().unwrap_or_else(|| json!({})),
             Some((&self.schema, &action)),
@@ -259,27 +318,36 @@ impl AccessEvaluator {
     }
 }
 
-/// Decide one serialized request line; malformed input is a denial.
+/// Decide one serialized request line; malformed input or any unexpected panic is a denial.
 pub fn decide_line(evaluator: &AccessEvaluator, line: &str) -> AccessDecisionV2 {
-    match serde_json::from_str::<AccessRequestV2>(line) {
-        Ok(request) => evaluator.decide(&request),
-        Err(error) => {
-            let request_id = serde_json::from_str::<Value>(line)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("request_id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| "unknown".to_owned());
-            AccessDecisionV2::failed(
-                &request_id,
-                &evaluator.policy_digest,
-                "protocol_request_invalid",
-                error.to_string(),
-            )
+    match catch_unwind(AssertUnwindSafe(|| {
+        match serde_json::from_str::<AccessRequestV2>(line) {
+            Ok(request) => evaluator.decide(&request),
+            Err(error) => {
+                let request_id = serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_else(|| "unknown".to_owned());
+                AccessDecisionV2::failed(
+                    &request_id,
+                    &evaluator.policy_digest,
+                    "protocol_request_invalid",
+                    error.to_string(),
+                )
+            }
         }
+    })) {
+        Ok(decision) => decision,
+        Err(_) => evaluator.failed_decision(
+            "unknown",
+            "access_evaluation_panicked",
+            "access evaluator panicked while evaluating request".to_owned(),
+        ),
     }
 }
 
@@ -420,5 +488,96 @@ mod tests {
             .err()
             .expect("must refuse");
         assert!(error.contains("without @id"), "{error}");
+    }
+
+    #[test]
+    fn extra_policies_reject_forbid_and_permit_templates() {
+        let evaluator = evaluator("extra-tpl", POLICIES, SCHEMA).unwrap();
+        let forbid_tpl =
+            r#"@id("block:tpl") forbid (principal == ?principal, action, resource == ?resource);"#;
+        let decision = decide_line(&evaluator, &request_line(grant_link(), Some(forbid_tpl)));
+        assert!(!decision.ok && !decision.allowed, "{decision:?}");
+        assert_eq!(
+            decision.error_code.as_deref(),
+            Some("access_evaluation_failed")
+        );
+
+        let permit_tpl =
+            r#"@id("allow:tpl") permit (principal == ?principal, action, resource == ?resource);"#;
+        let decision = decide_line(&evaluator, &request_line(grant_link(), Some(permit_tpl)));
+        assert!(!decision.ok && !decision.allowed, "{decision:?}");
+    }
+
+    #[test]
+    fn unknown_request_fields_fail_closed() {
+        let evaluator = evaluator("unknown-field", POLICIES, SCHEMA).unwrap();
+        // Typo `extra_policy` instead of `extra_policies` must be refused, not silently dropped.
+        let req = json!({
+            "request_id": "req-typo",
+            "links": grant_link(),
+            "entities": [
+                {"uid": {"type": "User", "id": "alice"}, "attrs": {}, "parents": []},
+                {"uid": {"type": "Tool", "id": "gh"}, "attrs": {}, "parents": []}
+            ],
+            "principal": {"type": "User", "id": "alice"},
+            "action": "level.read",
+            "resource": {"type": "Tool", "id": "gh"},
+            "extra_policy": r#"@id("block:1") forbid (principal, action, resource);"#,
+        })
+        .to_string();
+        let decision = decide_line(&evaluator, &req);
+        assert!(!decision.ok && !decision.allowed, "{decision:?}");
+        assert_eq!(decision.request_id, "req-typo");
+        assert_eq!(
+            decision.error_code.as_deref(),
+            Some("protocol_request_invalid")
+        );
+    }
+
+    #[test]
+    fn structured_entity_uids_handle_control_chars_and_reject_non_canonical_types() {
+        let evaluator = evaluator("uid-safety", POLICIES, SCHEMA).unwrap();
+        // Control characters in entity IDs are valid Cedar EntityIds and must not fail with JSON escape errors.
+        let ctrl_req = json!({
+            "request_id": "req-ctrl",
+            "links": [{
+                "template": "tpl:grant",
+                "id": "grant:ctrl",
+                "principal": {"type": "User", "id": "alice\u{0001}x"},
+                "resource": {"type": "Tool", "id": "gh"}
+            }],
+            "entities": [
+                {"uid": {"type": "User", "id": "alice\u{0001}x"}, "attrs": {}, "parents": []},
+                {"uid": {"type": "Tool", "id": "gh"}, "attrs": {}, "parents": []}
+            ],
+            "principal": {"type": "User", "id": "alice\u{0001}x"},
+            "action": "level.read",
+            "resource": {"type": "Tool", "id": "gh"},
+        })
+        .to_string();
+        let allowed = decide_line(&evaluator, &ctrl_req);
+        assert!(allowed.ok && allowed.allowed, "{allowed:?}");
+
+        // Non-canonical entity types with whitespace or comment syntax must be refused.
+        for bad_type in [" User", "User ", "User // comment", r#"User::"alice"//"#] {
+            let bad_req = json!({
+                "request_id": "req-bad-type",
+                "links": grant_link(),
+                "entities": [
+                    {"uid": {"type": "User", "id": "alice"}, "attrs": {}, "parents": []},
+                    {"uid": {"type": "Tool", "id": "gh"}, "attrs": {}, "parents": []}
+                ],
+                "principal": {"type": bad_type, "id": "alice"},
+                "action": "level.read",
+                "resource": {"type": "Tool", "id": "gh"},
+            })
+            .to_string();
+            let denied = decide_line(&evaluator, &bad_req);
+            assert!(!denied.ok && !denied.allowed, "{bad_type}: {denied:?}");
+            assert_eq!(
+                denied.error_code.as_deref(),
+                Some("access_evaluation_failed")
+            );
+        }
     }
 }

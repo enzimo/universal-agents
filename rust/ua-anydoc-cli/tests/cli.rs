@@ -152,3 +152,30 @@ fn reports_upstream_aligned_version_and_help() {
     assert!(help_text.contains("anydoc <file> [options]"));
     assert!(help_text.contains("Never prompts"));
 }
+
+#[test]
+fn rejects_directory_input_and_empty_output_option() {
+    let directory = temp_dir("dir-input");
+    let result = anydoc()
+        .arg(&directory)
+        .output()
+        .expect("run anydoc on dir");
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("is a directory"),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let usage = anydoc()
+        .args(["report.csv", "--output="])
+        .output()
+        .expect("run empty output");
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&usage.stderr).contains("non-empty path"),
+        "stderr: {}",
+        String::from_utf8_lossy(&usage.stderr)
+    );
+    fs::remove_dir_all(directory).expect("remove test directory");
+}

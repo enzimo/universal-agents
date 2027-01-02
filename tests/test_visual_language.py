@@ -362,3 +362,50 @@ def test_every_css_data_vl_part_is_emitted_by_fixture_components() -> None:
 
     assert shared_parts <= emitted_parts, f"Stale parts in visual_language.css: {sorted(shared_parts - emitted_parts)}"
     assert offline_parts <= emitted_parts, f"Stale parts in _STATIC_WIKI_CSS: {sorted(offline_parts - emitted_parts)}"
+
+
+def test_unreadable_design_and_ask_conversation_blocks_cannot_evade_guards_with_anchors_tags_or_directives() -> None:
+    from visual_language.ask_conversation import (
+        AskConversationValidationError,
+        is_saved_ask_conversation_body,
+        validate_ask_conversation_mapping,
+    )
+    from visual_language.design import DesignValidationError, validate_page_design
+
+    for bad_design_body in (
+        "---\n&a {design: {style: invalid}}\n---\nBody",
+        "---\n!!map {design: {style: invalid}}\n---\nBody",
+        "---\n!!str design: {style: invalid}\n---\nBody",
+        "---\n%TAG !u! tag:example.com,2026:\n!u!map {design: {style: invalid}}\n---\nBody",
+        '---\n  title: "a\nb"\n  design: *alias\n---\nBody',
+    ):
+        with pytest.raises(DesignValidationError):
+            validate_page_design(bad_design_body)
+
+    # Nested `design:` keys beneath another top-level mapping remain ignored.
+    assert validate_page_design("---\nmeta: &a\n  design: invalid\n---\nBody") is None
+
+    for bad_ask_body in (
+        "---\n&a {ask_conversation: {thread_id: bad}}\n---\nBody",
+        "---\n!!str ask_conversation: *alias\n---\nBody",
+        '---\n  title: "a\nb"\n  ask_conversation: *alias\n---\nBody',
+    ):
+        assert is_saved_ask_conversation_body(bad_ask_body) is True
+
+    # Control-character-only proposal.page values must be rejected, not stripped away.
+    with pytest.raises(AskConversationValidationError):
+        validate_ask_conversation_mapping(
+            {
+                "thread_id": "thread-1",
+                "started_at": "2026-01-01T00:00:00Z",
+                "ended_at": "2026-01-01T00:01:00Z",
+                "message_count": 1,
+                "thread_name": "Test",
+                "proposals": [{"id": "p1", "page": "\x0b"}],
+            }
+        )
+
+
+def test_validate_component_rejects_non_string_mapping_keys() -> None:
+    with pytest.raises(ComponentValidationError, match="must be strings"):
+        validate_component("callout", {1: "bad", "body": "hello"})  # type: ignore[dict-item]

@@ -141,7 +141,12 @@ def parse_command_line(argv: Iterable[str], table: CliCommandTable) -> ParsedCom
     while index < len(tokens) and tokens[index].startswith("-"):
         name, attached = split_flag(tokens[index])
         if name in table.global_flags_with_value:
-            index += 1 if attached is not None else 2
+            if attached is None:
+                if index + 1 >= len(tokens):
+                    raise CommandLineRejected(f"{table.cli}: {name} requires a value.")
+                index += 2
+            else:
+                index += 1
             continue
         if name in table.global_flags and attached is None:
             index += 1
@@ -182,8 +187,11 @@ def classify_command_line(parsed: ParsedCommandLine, table: CliCommandTable) -> 
     """The level the parsed command needs; unclassified commands need ``full``."""
 
     if not parsed.command_path:
-        # Only global flags, such as '--version' or '--help'.
-        return AccessLevel.READ if parsed.flags else AccessLevel.FULL
+        # Only global flags (with no unclassified command words remaining),
+        # such as '--version' or '--help'.
+        if parsed.flags and parsed.command_index == len(parsed.argv):
+            return AccessLevel.READ
+        return AccessLevel.FULL
     return table.level_for(parsed.command_path) or AccessLevel.FULL
 
 
