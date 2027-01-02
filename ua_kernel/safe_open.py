@@ -12,7 +12,14 @@ or through a link planted beforehand. The rules here close both:
   exactly one link, so a hard link cannot expose or change a file elsewhere;
 - new content is written to a new temporary file (``O_EXCL``) in the same
   folder, which then replaces the file in one ``rename``; folders are created
-  with ``mkdirat``.
+  with ``mkdirat``;
+- the temporary file has a name in that same folder, which agents' code can
+  swap while the content is written. Putting it in place never follows a link
+  at that name: a rename moves the link itself, the hard link of an
+  ``exclusive`` write is made with ``follow_symlinks=False``, and the copy made
+  where hard links are unsupported reads only a regular file opened with
+  ``O_NOFOLLOW``. A swap can therefore put only what agents' code could have
+  put in its own folder anyway, never a file from elsewhere.
 
 Why replace by rename: a person's requests can run at the same time (parallel
 threads), and two of them may write one file. Writing into the existing file
@@ -66,6 +73,7 @@ _FILE_WRITE_FLAGS = os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW
 _NEW_FILE_MODE = 0o644
 _NEW_DIRECTORY_MODE = 0o777  # narrowed by the process umask, as mkdir does
 _COPY_CHUNK = 1024 * 1024
+_FALLBACK_COPY_CHUNK = 65536
 # Characters of the target's name kept in its temporary file's name, so the
 # temporary name stays far below the file system's 255-byte limit.
 _TEMPORARY_NAME_HEAD = 40
@@ -417,7 +425,19 @@ def _replacing(
                 before_rename()
             if exclusive:
                 try:
-                    os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                    # Never follow a link here. The temporary name sits in a folder agents' code
+                    # can write, for as long as the content takes to write. With the default
+                    # (follow_symlinks=True, AT_SYMLINK_FOLLOW once a dir_fd is given) a link
+                    # swapped in at that name made this call hard-link the file the link pointed
+                    # at, anywhere on the file system, into the agent's folder. Without following,
+                    # a swapped-in link is itself what gets the new name, as with the rename below.
+                    os.link(
+                        temporary,
+                        name,
+                        src_dir_fd=directory,
+                        dst_dir_fd=directory,
+                        follow_symlinks=False,
+                    )
                 except FileExistsError as exc:
                     raise UnsafePath(f"Already exists: {shown}", reason=REASON_OPEN_FAILED) from exc
                 except OSError as exc:
@@ -453,7 +473,11 @@ def _replacing(
 
 
 def _copy_temporary_exclusive(directory: int, temporary: str, name: str, shown: Path) -> None:
-    """Fallback for exclusive creation when ``os.link`` is unsupported on the destination mount (C23)."""
+    """Fallback for exclusive creation when ``os.link`` is unsupported on the destination mount (C23).
+
+    Linking also fails this way when agents' code swapped a folder in at the temporary name,
+    so what is opened there is checked: only a regular file is copied.
+    """
 
     try:
         dst_fd = os.open(
@@ -464,14 +488,27 @@ def _copy_temporary_exclusive(directory: int, temporary: str, name: str, shown: 
     except OSError as exc:
         raise UnsafePath(f"Cannot create {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
     try:
-        src_fd = os.open(temporary, _FILE_READ_FLAGS, dir_fd=directory)
-    except OSError as exc:
-        os.close(dst_fd)
-        _remove_temporary(directory, name, shown)
-        raise UnsafePath(f"Cannot read temporary file for {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
-    try:
-        with os.fdopen(src_fd, "rb") as reader, os.fdopen(dst_fd, "wb") as writer:
-            shutil.copyfileobj(reader, writer, length=65536)
+        # The destination is the regular file created above, so wrapping it cannot fail and
+        # the wrapper owns its descriptor from here on. The temporary name is checked after
+        # it is opened: agents' code can swap it, and wrapping a descriptor of a folder
+        # raises without closing it, which leaked this descriptor and the destination's.
+        with os.fdopen(dst_fd, "wb") as writer:
+            try:
+                src_fd = os.open(temporary, _FILE_READ_FLAGS, dir_fd=directory)
+            except OSError as exc:
+                raise UnsafePath(
+                    f"Cannot read temporary file for {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED
+                ) from exc
+            try:
+                if not stat.S_ISREG(os.fstat(src_fd).st_mode):
+                    raise UnsafePath(
+                        f"Cannot read temporary file for {shown}: it is no longer a regular file.",
+                        reason=REASON_NOT_REGULAR_FILE,
+                    )
+                while chunk := os.read(src_fd, _FALLBACK_COPY_CHUNK):
+                    writer.write(chunk)
+            finally:
+                os.close(src_fd)
             writer.flush()
             os.fsync(writer.fileno())
     except BaseException:
