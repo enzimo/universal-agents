@@ -129,31 +129,61 @@ function startWorkflowPage() {
     byId("workflow-unassigned-list").replaceChildren(renderRequestList(items), renderSetupList(setups, setupActions));
   }
 
+  function setStatusMessage(id, message, isError = false) {
+    const node = byId(id);
+    if (!node) return;
+    const errored = Boolean(message && isError);
+    node.textContent = message || "";
+    node.classList.toggle("workflow-error", errored);
+    node.setAttribute("role", errored ? "alert" : "status");
+    if (errored) node.removeAttribute("aria-live");
+    else node.setAttribute("aria-live", "polite");
+  }
+
+  function beginButtonBusy(button, busyLabel, group = null) {
+    if (window.UAActionFeedback && typeof window.UAActionFeedback.begin === "function") {
+      return window.UAActionFeedback.begin(button, { busyLabel, group });
+    }
+    const previous = button.textContent;
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    if (busyLabel) button.textContent = busyLabel;
+    return () => {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+      button.textContent = previous;
+    };
+  }
+
   // A setup step done outside Universal Agents: the person marks it done here.
   const setupActions = {
     async markDone(setupRequestId, button) {
       if (busy) return;
       busy = true;
-      button.disabled = true;
+      const finish = beginButtonBusy(button, "Marking…");
       try {
         await request(`${apiRoot}/setup_done`, { setup_request_id: setupRequestId });
+        finish();
+        button.disabled = true;
         button.textContent = "Marked Done";
         lastVersion = "";
         await refresh();
       } catch (error) {
-        button.disabled = false;
-        byId("workflow-connection").textContent = error.message;
-        byId("workflow-connection").classList.add("workflow-error");
+        finish();
+        setStatusMessage("workflow-connection", error.message, true);
       } finally {
         busy = false;
       }
     },
   };
 
-  async function refresh() {
+  async function refresh({ manual = false } = {}) {
     if (!active) return;
     clearTimeout(timer);
     const generation = ++loadGeneration;
+    const finishRefresh = manual && window.UAActionFeedback && typeof window.UAActionFeedback.beginRefresh === "function"
+      ? window.UAActionFeedback.beginRefresh(byId("workflow-refresh"))
+      : () => {};
     try {
       if (!workflowId) { await loadList(); return; }
       const payload = await request(`${apiRoot}?event_offset=${eventOffset}`);
@@ -162,8 +192,11 @@ function startWorkflowPage() {
       byId("workflow-title").textContent = record.title;
       byId("workflow-goal").textContent = record.goal;
       byId("workflow-beneficiary").textContent = `For ${record.target_agent_type} · Planned by ${record.requester_agent_type}`;
-      byId("workflow-task-status").hidden = !payload.task_status?.recovery;
-      byId("workflow-task-status").textContent = payload.task_status ? `${payload.task_status.summary} ${payload.task_status.recovery}` : "";
+      const taskStatus = byId("workflow-task-status");
+      const hasRecovery = Boolean(payload.task_status?.recovery);
+      taskStatus.hidden = !hasRecovery;
+      taskStatus.setAttribute("role", hasRecovery ? "alert" : "status");
+      taskStatus.textContent = payload.task_status ? `${payload.task_status.summary} ${payload.task_status.recovery}` : "";
       byId("workflow-detail").hidden = false;
       const revision = `${record.version}:${JSON.stringify(record.steps.map((step) => [step.review_status, step.requests.map((item) => item.outcome), (step.setups || []).map((item) => item.status)]))}`;
       if (revision !== lastVersion && !byId("workflow-info-dialog").open) { renderWorkflowGraph(byId("workflow-map"), record, info, setupActions); lastVersion = revision; }
@@ -171,14 +204,13 @@ function startWorkflowPage() {
       renderEvents(payload.events, payload.event_total);
       renderCredentials(payload.credential_actions || []);
       byId("workflow-review").disabled = !payload.waiting_request_count || Boolean(payload.task_status);
-      byId("workflow-review-status").textContent = reviewStatusText(payload);
-      byId("workflow-connection").textContent = `Connected · Updated ${new Date().toLocaleTimeString()} · ${record.phase}`;
-      byId("workflow-connection").classList.remove("workflow-error");
+      setStatusMessage("workflow-review-status", reviewStatusText(payload), false);
+      setStatusMessage("workflow-connection", `Connected · Updated ${new Date().toLocaleTimeString()} · ${record.phase}`, false);
     } catch (error) {
       if (error.name === "AbortError") return;
-      byId("workflow-connection").textContent = `Updates paused. ${error.message}`;
-      byId("workflow-connection").classList.add("workflow-error");
+      setStatusMessage("workflow-connection", `Updates paused. ${error.message}`, true);
     } finally {
+      finishRefresh();
       if (active && !document.hidden && generation === loadGeneration) timer = setTimeout(() => refresh(), 5000);
     }
   }
@@ -200,7 +232,7 @@ function startWorkflowPage() {
     const paging = window.UAPagination.create({ offset: listOffset, total: payload.total,
       onPage: (offset) => { listOffset = offset; return refresh(); } });
     byId("workflow-list").replaceChildren(history, ...nodes, paging);
-    byId("workflow-connection").textContent = "Connected";
+    setStatusMessage("workflow-connection", "Connected", false);
   }
 
   async function decideOne({ review, choice, button, note, group, message, card }) {
@@ -229,6 +261,7 @@ function startWorkflowPage() {
   async function openReview() {
     if (busy) return;
     busy = true;
+    const finish = beginButtonBusy(byId("workflow-review"), "Loading…", byId("workflow-review-actions"));
     try {
       const payload = await request(`${apiRoot}/review`, {});
       reviews = payload.reviews;
@@ -240,11 +273,11 @@ function startWorkflowPage() {
       const decidable = reviews.filter((review) => review.can_decide).length;
       byId("workflow-approve-all").disabled = !bulkDecisions(reviews, CHOICE_APPROVE).length;
       byId("workflow-deny-all").disabled = !bulkDecisions(reviews, CHOICE_DENY).length;
-      byId("workflow-decision-status").textContent = decidable < reviews.length
-        ? "Some requests wait for a team administrator; you can see them but not decide them." : "";
+      setStatusMessage("workflow-decision-status", decidable < reviews.length
+        ? "Some requests wait for a team administrator; you can see them but not decide them." : "", false);
       byId("workflow-review-dialog").showModal();
-    } catch (error) { byId("workflow-review-status").textContent = error.message; }
-    finally { busy = false; }
+    } catch (error) { setStatusMessage("workflow-review-status", error.message, true); }
+    finally { busy = false; finish(); }
   }
 
   async function decideAll(choice) {
@@ -252,30 +285,33 @@ function startWorkflowPage() {
     const decisions = bulkDecisions(reviews, choice);
     if (!decisions.length) return;
     busy = true;
-    const buttons = [...byId("workflow-review-dialog").querySelectorAll("button")];
-    buttons.forEach((button) => { button.disabled = true; });
+    const dialog = byId("workflow-review-dialog");
+    const primary = byId(choice === CHOICE_APPROVE ? "workflow-approve-all" : "workflow-deny-all");
+    const finish = beginButtonBusy(primary, choice === CHOICE_APPROVE ? "Approving…" : "Denying…", dialog);
     try {
       const result = await request(`${apiRoot}/decisions`, { decisions });
-      byId("workflow-decision-status").textContent = batchResultText(result);
-      if (result.all_saved) byId("workflow-review-dialog").close();
+      setStatusMessage("workflow-decision-status", batchResultText(result), !result.all_saved);
+      if (result.all_saved) dialog.close();
       await refresh();
-    } catch (error) { byId("workflow-decision-status").textContent = error.message; }
-    finally { busy = false; buttons.forEach((button) => { button.disabled = false; }); }
+    } catch (error) { setStatusMessage("workflow-decision-status", error.message, true); }
+    finally { busy = false; finish(); }
   }
 
-  byId("workflow-refresh").onclick = () => refresh();
+  byId("workflow-refresh").onclick = () => refresh({ manual: true });
   byId("workflow-about").onclick = () => info("Your Access Plan", "The agent maps the whole goal before asking for access. Arrows show what each step needs first. A plan grants nothing: each request is decided on its own, here or in the Inbox, and a denied step is not asked for again.");
   byId("workflow-review").onclick = openReview;
   byId("workflow-close-review").onclick = () => byId("workflow-review-dialog").close();
   byId("workflow-approve-all").onclick = () => decideAll(CHOICE_APPROVE);
   byId("workflow-deny-all").onclick = () => decideAll(CHOICE_DENY);
   byId("workflow-logs").onclick = async () => {
+    const finish = beginButtonBusy(byId("workflow-logs"), "Preparing…");
     try {
       const payload = await request(`${apiRoot}/diagnostics`);
       const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
       const link = element("a", ""); link.href = url; link.download = "workflow-diagnostics.json";
       link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (error) { byId("workflow-review-status").textContent = error.message; }
+    } catch (error) { setStatusMessage("workflow-review-status", error.message, true); }
+    finally { finish(); }
   };
   document.addEventListener("visibilitychange", () => { clearTimeout(timer); if (!document.hidden && active) refresh(); });
   window.addEventListener("pagehide", () => { clearTimeout(timer); controller.abort(); });
@@ -293,7 +329,7 @@ function startWorkflowPage() {
       // A preference service error must not make the page unavailable.
       window.UAAppearance.loadServerPreference().catch(() => console.warn("Workflow appearance preference could not be loaded."));
       await refresh();
-    } catch (error) { byId("workflow-connection").textContent = error.message; }
+    } catch (error) { setStatusMessage("workflow-connection", error.message, true); }
   }
   initialize();
 }

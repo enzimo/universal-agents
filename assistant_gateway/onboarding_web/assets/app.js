@@ -179,7 +179,7 @@ sharedState.pages = [
     {
       id: "channels",
       label: "Communication",
-      kicker: "Communication Chanels",
+      kicker: "Communication Channels",
       title: "Let's Talk",
       copy: "",
       kind: "channels",
@@ -1082,6 +1082,19 @@ function getChannelToggleValue(channelKey, label, defaultValue) {
       return Boolean(defaultValue);
     }
     return value === true || String(value).toLowerCase() === "true";
+  }
+
+function channelSelectOptions(label, defaultOption) {
+    var optionsByLabel = {
+      "Group policy": ["Mention only", "Open channel"],
+      "Offline policy": ["Pause polling", "Notify while offline"],
+      "Session policy": ["One session per browser"],
+    };
+    var options = optionsByLabel[label] ? optionsByLabel[label].slice() : [];
+    if (defaultOption && options.indexOf(defaultOption) === -1) {
+      options.unshift(defaultOption);
+    }
+    return options;
   }
 
 function channelSelectDisplayValue(label, value) {
@@ -2419,23 +2432,17 @@ function renderChannelField(channel, field) {
     if (field[1] === "select") {
       input = document.createElement("select");
       input.className = "select";
-      [
-        field[2],
-        "Keep current values",
-        "Mention only",
-        "Open channel",
-        "Pause polling",
-        "Notify while offline",
-        "One session per browser",
-      ].forEach(function (optionLabel, index) {
-        if (index > 0 && optionLabel === field[2]) {
-          return;
-        }
+      var selectedDisplayValue = channelSelectDisplayValue(field[0], getChannelFieldValue(channel.key, field[0]) || field[2]);
+      var selectOptions = channelSelectOptions(field[0], field[2]);
+      if (selectedDisplayValue && selectOptions.indexOf(selectedDisplayValue) === -1) {
+        selectOptions.push(selectedDisplayValue);
+      }
+      selectOptions.forEach(function (optionLabel) {
         var option = document.createElement("option");
         option.textContent = optionLabel;
         input.appendChild(option);
       });
-      input.value = channelSelectDisplayValue(field[0], getChannelFieldValue(channel.key, field[0]) || field[2]);
+      input.value = selectedDisplayValue;
       lifecycle.listen(input, "change", function () {
         setChannelFieldValue(channel.key, field[0], input.value);
       });
@@ -2607,12 +2614,86 @@ function channelSetupGuide(channel) {
     };
   }
 
-function openSetupOverlay(channel) {
-    var guide = channelSetupGuide(channel);
-    var existing = document.querySelector(".setup-overlay");
-    if (existing) {
-      existing.remove();
+function closeActiveOverlay(restoreFocus) {
+    if (shellState.closeActiveOverlay) {
+      var closeFn = shellState.closeActiveOverlay;
+      shellState.closeActiveOverlay = null;
+      closeFn(restoreFocus);
     }
+  }
+
+function mountAccessibleOverlay(overlay, dialog, titleEl, closeButton, triggerElement) {
+    closeActiveOverlay(false);
+    var returnFocus = triggerElement || document.activeElement;
+    titleEl.id = "onboarding-dialog-title";
+    dialog.setAttribute("aria-labelledby", titleEl.id);
+    dialog.tabIndex = -1;
+
+    var focusableSelector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+    function handleKeydown(event) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close(true);
+        return;
+      }
+      if (event.key !== "Tab") {
+        return;
+      }
+      var focusables = Array.prototype.slice.call(dialog.querySelectorAll(focusableSelector));
+      if (!focusables.length) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      var first = focusables[0];
+      var last = focusables[focusables.length - 1];
+      if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    function close(restoreFocus) {
+      if (shellState.closeActiveOverlay === close) {
+        shellState.closeActiveOverlay = null;
+      }
+      document.removeEventListener("keydown", handleKeydown);
+      overlay.remove();
+      if (restoreFocus && returnFocus && returnFocus.isConnected && typeof returnFocus.focus === "function") {
+        returnFocus.focus();
+      }
+    }
+
+    shellState.closeActiveOverlay = close;
+    lifecycle.listen(closeButton, "click", function () {
+      close(true);
+    });
+    lifecycle.listen(overlay, "click", function (event) {
+      if (event.target === overlay) {
+        close(true);
+      }
+    });
+    document.addEventListener("keydown", handleKeydown);
+    if (lifecycle && lifecycle.signal) {
+      lifecycle.signal.addEventListener("abort", function () {
+        document.removeEventListener("keydown", handleKeydown);
+      }, { once: true });
+    }
+    document.body.appendChild(overlay);
+    lifecycle.frame(function () {
+      overlay.classList.add("is-open");
+      if (closeButton.isConnected && typeof closeButton.focus === "function") {
+        closeButton.focus();
+      }
+    });
+  }
+
+function openSetupOverlay(channel, triggerElement) {
+    var guide = channelSetupGuide(channel);
     var overlay = document.createElement("div");
     overlay.className = "setup-overlay";
     var dialog = document.createElement("section");
@@ -2623,9 +2704,6 @@ function openSetupOverlay(channel) {
     closeButton.type = "button";
     closeButton.className = "setup-close";
     closeButton.textContent = "Close";
-    lifecycle.listen(closeButton, "click", function () {
-      overlay.remove();
-    });
     var title = document.createElement("h2");
     title.textContent = guide.title;
     var intro = null;
@@ -2651,11 +2729,6 @@ function openSetupOverlay(channel) {
       }
       steps.appendChild(item);
     });
-    lifecycle.listen(overlay, "click", function (event) {
-      if (event.target === overlay) {
-        overlay.remove();
-      }
-    });
     dialog.appendChild(closeButton);
     dialog.appendChild(title);
     if (intro) {
@@ -2663,17 +2736,10 @@ function openSetupOverlay(channel) {
     }
     dialog.appendChild(steps);
     overlay.appendChild(dialog);
-    document.body.appendChild(overlay);
-    lifecycle.frame(function () {
-      overlay.classList.add("is-open");
-    });
+    mountAccessibleOverlay(overlay, dialog, title, closeButton, triggerElement);
   }
 
-function openInfoOverlay(titleText, bodyText) {
-    var existing = document.querySelector(".setup-overlay");
-    if (existing) {
-      existing.remove();
-    }
+function openInfoOverlay(titleText, bodyText, triggerElement) {
     var overlay = document.createElement("div");
     overlay.className = "setup-overlay";
     var dialog = document.createElement("section");
@@ -2684,30 +2750,23 @@ function openInfoOverlay(titleText, bodyText) {
     closeButton.type = "button";
     closeButton.className = "setup-close";
     closeButton.textContent = "Close";
-    lifecycle.listen(closeButton, "click", function () {
-      overlay.remove();
-    });
     var title = document.createElement("h2");
     title.textContent = titleText;
     var body = document.createElement("p");
     body.className = "info-dialog-copy";
     body.textContent = bodyText;
-    lifecycle.listen(overlay, "click", function (event) {
-      if (event.target === overlay) {
-        overlay.remove();
-      }
-    });
     dialog.appendChild(closeButton);
     dialog.appendChild(title);
     dialog.appendChild(body);
     overlay.appendChild(dialog);
-    document.body.appendChild(overlay);
-    lifecycle.frame(function () {
-      overlay.classList.add("is-open");
-    });
+    mountAccessibleOverlay(overlay, dialog, title, closeButton, triggerElement);
   }
 
 function closeHoverInfo() {
+    if (shellState.hoverInfoEscapeHandler) {
+      document.removeEventListener("keydown", shellState.hoverInfoEscapeHandler);
+      shellState.hoverInfoEscapeHandler = null;
+    }
     if (shellState.activeHoverInfo) {
       shellState.activeHoverInfo.remove();
       shellState.activeHoverInfo = null;
@@ -2736,6 +2795,15 @@ function openHoverInfo(anchor, titleText, bodyText) {
     popover.style.left = left + "px";
     popover.style.top = Math.max(16, top) + "px";
     shellState.activeHoverInfo = popover;
+    shellState.hoverInfoEscapeHandler = function (event) {
+      if (event.key === "Escape") {
+        closeHoverInfo();
+      }
+    };
+    document.addEventListener("keydown", shellState.hoverInfoEscapeHandler);
+    if (lifecycle && lifecycle.signal) {
+      lifecycle.signal.addEventListener("abort", closeHoverInfo, { once: true });
+    }
     lifecycle.frame(function () {
       popover.classList.add("is-visible");
     });
@@ -2759,7 +2827,7 @@ function createInfoButton(titleText, bodyText, ariaLabel) {
       event.preventDefault();
       event.stopPropagation();
       closeHoverInfo();
-      openInfoOverlay(titleText, bodyText);
+      openInfoOverlay(titleText, bodyText, button);
     });
     return button;
   }
@@ -2774,6 +2842,10 @@ function syncChannelAccordion(list) {
       var isOpen = enabled && sharedState.state.activeChannel === channel.key;
       item.classList.toggle("is-enabled", enabled);
       item.classList.toggle("is-open", isOpen);
+      var titleButton = item.querySelector(".channel-title");
+      if (titleButton) {
+        titleButton.setAttribute("aria-expanded", String(isOpen));
+      }
       var enabledInput = item.querySelector(".channel-enabled-input");
       if (enabledInput) {
         enabledInput.checked = enabled;
@@ -2808,6 +2880,7 @@ function renderVoiceControls() {
     var toggleInput = document.createElement("input");
     toggleInput.type = "checkbox";
     toggleInput.checked = sharedState.state.voiceEnabled;
+    toggleInput.setAttribute("aria-label", "Use Voice");
     var knob = document.createElement("span");
     toggle.appendChild(toggleInput);
     toggle.appendChild(knob);
@@ -2890,10 +2963,22 @@ function renderChannels() {
 
       var header = document.createElement("div");
       header.className = "channel-header";
+      var detailsId = "channel-details-" + channel.key;
       var title = document.createElement("button");
       title.type = "button";
       title.className = "channel-title";
-      title.textContent = channel.label;
+      title.setAttribute("aria-expanded", String(isOpen));
+      title.setAttribute("aria-controls", detailsId);
+      var titleLabel = document.createElement("span");
+      titleLabel.className = "channel-title-label";
+      titleLabel.textContent = channel.label;
+      var titleChevron = document.createElement("span");
+      titleChevron.className = "channel-chevron";
+      titleChevron.setAttribute("aria-hidden", "true");
+      title.appendChild(titleLabel);
+      if (!channel.unavailable) {
+        title.appendChild(titleChevron);
+      }
       title.disabled = Boolean(channel.unavailable);
       lifecycle.listen(title, "click", function () {
         if (channel.unavailable) {
@@ -2915,6 +3000,7 @@ function renderChannels() {
       input.className = "channel-enabled-input";
       input.checked = enabled;
       input.disabled = Boolean(channel.unavailable);
+      input.setAttribute("aria-label", "Enable " + channel.label);
       lifecycle.listen(input, "change", function () {
         setChannelEnabled(channel.key, input.checked);
         enabled = Boolean(sharedState.state.enabledChannels[channel.key]);
@@ -2934,6 +3020,7 @@ function renderChannels() {
       header.appendChild(toggle);
 
       var details = document.createElement("div");
+      details.id = detailsId;
       details.className = "channel-details";
       var detailsInner = document.createElement("div");
       detailsInner.className = "channel-details-inner";
@@ -2968,7 +3055,7 @@ function renderChannels() {
         setupButton.textContent = "Set me up";
         setupButton.disabled = !enabled;
         lifecycle.listen(setupButton, "click", function () {
-          openSetupOverlay(channel);
+          openSetupOverlay(channel, setupButton);
         });
         detailsInner.appendChild(setupButton);
       }
@@ -3054,10 +3141,7 @@ function renderPreferences() {
     var toggleInput = document.createElement("input");
     toggleInput.type = "checkbox";
     toggleInput.checked = sharedState.state.quietHoursEnabled;
-    lifecycle.listen(toggleInput, "change", function () {
-      setQuietHoursEnabled(toggleInput.checked);
-      quietCard.classList.toggle("is-disabled", !sharedState.state.quietHoursEnabled);
-    });
+    toggleInput.setAttribute("aria-label", "Enable quiet hours");
     var knob = document.createElement("span");
     toggle.appendChild(toggleInput);
     toggle.appendChild(knob);
@@ -3072,16 +3156,18 @@ function renderPreferences() {
     var startLabel = document.createElement("label");
     startLabel.htmlFor = "quiet-hours-start";
     startLabel.textContent = "Start";
+    var startSelect = renderHourSelect("quiet-hours-start", sharedState.state.quietHoursStart, setQuietHoursStart);
     startField.appendChild(startLabel);
-    startField.appendChild(renderHourSelect("quiet-hours-start", sharedState.state.quietHoursStart, setQuietHoursStart));
+    startField.appendChild(startSelect);
 
     var endField = document.createElement("div");
     endField.className = "field";
     var endLabel = document.createElement("label");
     endLabel.htmlFor = "quiet-hours-end";
     endLabel.textContent = "End";
+    var endSelect = renderHourSelect("quiet-hours-end", sharedState.state.quietHoursEnd, setQuietHoursEnd);
     endField.appendChild(endLabel);
-    endField.appendChild(renderHourSelect("quiet-hours-end", sharedState.state.quietHoursEnd, setQuietHoursEnd));
+    endField.appendChild(endSelect);
 
     var timezoneField = document.createElement("div");
     timezoneField.className = "field";
@@ -3115,13 +3201,26 @@ function renderPreferences() {
     urgentField.appendChild(urgentText);
     urgentField.appendChild(urgentToggle);
 
+    function syncQuietHoursControls() {
+      var disabled = !sharedState.state.quietHoursEnabled;
+      quietCard.classList.toggle("is-disabled", disabled);
+      startSelect.disabled = disabled;
+      endSelect.disabled = disabled;
+      urgentInput.disabled = disabled;
+    }
+
+    lifecycle.listen(toggleInput, "change", function () {
+      setQuietHoursEnabled(toggleInput.checked);
+      syncQuietHoursControls();
+    });
+
     grid.appendChild(startField);
     grid.appendChild(endField);
     grid.appendChild(timezoneField);
     grid.appendChild(urgentField);
     quietCard.appendChild(header);
     quietCard.appendChild(grid);
-    quietCard.classList.toggle("is-disabled", !sharedState.state.quietHoursEnabled);
+    syncQuietHoursControls();
     stack.appendChild(quietCard);
     return stack;
   }
@@ -3250,6 +3349,11 @@ function renderTeamSkillsStatus() {
     }
     var status = document.createElement("p");
     status.className = teamSkillsStatusClassName();
+    var isAlert = sharedState.state.teamSkillsValidationKind === "warning" || sharedState.state.teamSkillsValidationKind === "error";
+    status.setAttribute("role", isAlert ? "alert" : "status");
+    if (!isAlert) {
+      status.setAttribute("aria-live", "polite");
+    }
     status.textContent = sharedState.state.teamSkillsValidationStatus;
     return status;
   }
@@ -3364,6 +3468,7 @@ function renderAgents() {
       input.type = "checkbox";
       input.checked = Boolean(sharedState.state.selectedAgents[agent[0]]);
       input.disabled = agent[2];
+      input.setAttribute("aria-label", "Enable " + displayName);
       lifecycle.listen(input, "change", function () {
         sharedState.state.selectedAgents[agent[0]] = input.checked;
         window.localStorage.setItem(selectedAgentStorageKey(agent[0]), input.checked ? "true" : "false");
@@ -3381,6 +3486,7 @@ function renderAgents() {
         count.max = "8";
         count.value = String(sharedState.state.selectedAgentCounts[agent[0]]);
         count.className = "count-input";
+        count.setAttribute("aria-label", displayName + " count");
         lifecycle.listen(count, "input", function () {
           var parsed = appearance.clamp(Number(count.value), 0, 8);
           sharedState.state.selectedAgentCounts[agent[0]] = Number.isFinite(parsed) ? parsed : agent[3];
@@ -3499,7 +3605,12 @@ function setPage(index, options) {
     }
     window.localStorage.setItem("ua.preview.page", String(sharedState.state.pageIndex));
     window.localStorage.setItem("ua.preview.furthest_page", String(sharedState.state.furthestPageIndex));
+    closeHoverInfo();
+    closeActiveOverlay(false);
     renderCurrentPage();
+    if (shellState.pageBody) {
+      shellState.pageBody.scrollTop = 0;
+    }
   }
 
 function advanceToNextPage() {

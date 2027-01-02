@@ -37,11 +37,12 @@
     </section>
   </main>
   <dialog id="workflow-info-dialog" aria-labelledby="workflow-info-title"><h2 id="workflow-info-title"></h2><p id="workflow-info-text"></p><form method="dialog"><button class="button primary">Close</button></form></dialog>
-  <dialog id="workflow-review-dialog" aria-labelledby="workflow-review-title"><h2 id="workflow-review-title">Review Ready Requests</h2><p>These are the requests of this plan that wait for a decision now. Decide each one, or approve or deny all of them together. Requests that need a later result appear here when they are ready.</p><div id="workflow-review-content"></div><p id="workflow-decision-status" role="status"></p><div class="workflow-actions"><button class="button primary" id="workflow-approve-all" type="button">Approve All</button><button class="button ghost" id="workflow-deny-all" type="button">Deny All</button><button class="button ghost" id="workflow-close-review" type="button">Back</button></div></dialog>
+  <dialog id="workflow-review-dialog" aria-labelledby="workflow-review-title"><h2 id="workflow-review-title">Review Ready Requests</h2><p>These are the requests of this plan that wait for a decision now. Decide each one, or approve or deny all of them together. Requests that need a later result appear here when they are ready.</p><div id="workflow-review-content"></div><p id="workflow-decision-status" role="status"></p><div class="workflow-actions"><button class="button primary" id="workflow-approve-all" type="button">Approve All</button><button class="button danger" id="workflow-deny-all" type="button">Deny All</button><button class="button ghost" id="workflow-close-review" type="button">Back</button></div></dialog>
   <script src="/metallic_mesh.js"></script>
   <script src="/glass_mesh.js"></script>
   <script src="/ui_motion.js"></script>
   <script src="/panel_motion.js"></script>
+  <script src="/action_feedback.js"></script>
   <script src="/pagination.js"></script>
   <script type="module" src="/workflow.mjs"></script>
 </body>

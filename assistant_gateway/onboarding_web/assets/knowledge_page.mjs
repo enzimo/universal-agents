@@ -34,7 +34,7 @@
  * renderer the caller passes (`renderMarkdown(node, text)`).
  */
 import {
-  LIST_PAGE_SIZE, createAttentionCount, createSettingsClient, element, failureMessage, localTimeFormatter, nameWithCount,
+  LIST_PAGE_SIZE, bindTablistKeys, createAttentionCount, createSettingsClient, element, failureMessage, localTimeFormatter, nameWithCount,
   setStatusLine, showCountBadge, text,
 } from "./settings_support.mjs";
 import {
@@ -1256,6 +1256,7 @@ export function createKnowledgePage({
   nodes.tabs.team.addEventListener("click", () => switchTab(TABS.TEAM));
   nodes.tabs.personal.addEventListener("click", () => switchTab(TABS.PERSONAL));
   nodes.tabs.proposals.addEventListener("click", () => switchTab(TABS.PROPOSALS));
+  bindTablistKeys([nodes.tabs.team, nodes.tabs.personal, nodes.tabs.proposals], { orientation: "horizontal" });
   nodes.homeButton.addEventListener("click", () => openHome());
   nodes.browseButton.addEventListener("click", () => setDirectory(!state.directory));
   nodes.searchForm.addEventListener("submit", event => {

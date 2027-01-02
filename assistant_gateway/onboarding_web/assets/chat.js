@@ -24,6 +24,7 @@ import {
 import { isAccessReviewMessage } from "./chat_access_review.mjs";
 import { FOLLOW_UP_AFTER_REVIEW } from "./access_inbox.mjs";
 import { createSettingsControls } from "./settings_controls.mjs";
+import { bindTablistKeys } from "./settings_support.mjs";
 import { createWorkspaceFileActions } from "./workspace_file_actions.mjs";
 import { createTranscriptView } from "./chat_transcript_view.mjs";
 import {
@@ -4287,6 +4288,7 @@ function renderMessages(options) {
     if (errorNotice) {
       var errorBanner = document.createElement("div");
       errorBanner.className = "message-empty is-error";
+      errorBanner.setAttribute("role", "alert");
       errorBanner.textContent = errorNotice.message + " ";
       var retryButton = document.createElement("button");
       retryButton.type = "button";
@@ -4787,14 +4789,32 @@ lifecycle.listen(authenticationState.enrollmentCompleteButton, "click", authenti
 
 lifecycle.listen(authenticationState.enrollmentCancelButton, "click", authentication.logoutChat);
 
+var authSubmitButton = document.getElementById("chat-auth-submit");
+var authSubmitting = false;
+
+lifecycle.listen(authenticationState.authInput, "input", function () {
+    authenticationState.authInput.removeAttribute("aria-invalid");
+  });
+
 lifecycle.listen(sharedState.authForm, "submit", function (event) {
     event.preventDefault();
+    if (authSubmitting) {
+      return;
+    }
     var token = authenticationState.authInput.value.trim();
     if (!token) {
       authenticationState.authError.textContent = "Enter your Web Chat token or invitation code.";
       authenticationState.authError.hidden = false;
+      authenticationState.authInput.setAttribute("aria-invalid", "true");
+      authenticationState.authInput.focus();
       return;
     }
+    authSubmitting = true;
+    authenticationState.authError.hidden = true;
+    authenticationState.authInput.removeAttribute("aria-invalid");
+    var finishAuthFeedback = authSubmitButton && window.UAActionFeedback
+      ? window.UAActionFeedback.begin(authSubmitButton, { busyLabel: "Unlocking…" })
+      : function () {};
     requestClient.fetch("/api/web-chat/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -4807,6 +4827,11 @@ lifecycle.listen(sharedState.authForm, "submit", function (event) {
     }).catch(function (error) {
       authenticationState.authError.textContent = error.message || "Authentication failed.";
       authenticationState.authError.hidden = false;
+      authenticationState.authInput.setAttribute("aria-invalid", "true");
+      authenticationState.authInput.focus();
+    }).finally(function () {
+      authSubmitting = false;
+      finishAuthFeedback();
     });
   });
 
@@ -4833,6 +4858,15 @@ lifecycle.listen(runtime_viewsState.runtimeSchedulesTab, "click", function () {
 lifecycle.listen(runtime_viewsState.runtimeMcpTab, "click", function () {
     runtime_views.selectRuntimeControlsView("mcp");
   });
+
+bindTablistKeys(
+    [
+      runtime_viewsState.runtimeObjectivesTab,
+      runtime_viewsState.runtimeSchedulesTab,
+      runtime_viewsState.runtimeMcpTab,
+    ],
+    { orientation: "horizontal" }
+  );
 
 lifecycle.listen(sharedState.newThreadButton, "click", function () {
     createServerThread().then(function () {
@@ -5001,9 +5035,18 @@ lifecycle.listen(shellState.separateRequest, "change", function () {
 // Match the platform's primary shortcut modifier and keep its visual cue local
 // to this page's lifecycle. Blur clears it when keyup happens in another app.
 const sendModifier = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? "metaKey" : "ctrlKey";
-sharedState.messageForm.querySelector('[type="submit"]').setAttribute(
-    "aria-keyshortcuts", sendModifier === "metaKey" ? "Meta+Enter" : "Control+Enter"
-  );
+const sendButtonEl = sharedState.messageForm.querySelector('[type="submit"]');
+const sendShortcutDisplay = sendModifier === "metaKey" ? "⌘↵" : "Ctrl+↵";
+if (sendButtonEl) {
+    sendButtonEl.setAttribute(
+      "aria-keyshortcuts", sendModifier === "metaKey" ? "Meta+Enter" : "Control+Enter"
+    );
+    sendButtonEl.title = "Send message (" + sendShortcutDisplay + ")";
+  }
+const composerShortcutHint = document.getElementById("composer-shortcut-hint");
+if (composerShortcutHint) {
+    composerShortcutHint.textContent = sendShortcutDisplay + " to send · Enter for a new line";
+  }
 
 function updateSendModifier(event) {
     sharedState.messageForm.classList.toggle("is-send-modifier-held", event[sendModifier]);

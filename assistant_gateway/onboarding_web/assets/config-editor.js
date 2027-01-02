@@ -7,6 +7,8 @@
   var tokenInput = document.getElementById("config-editor-token");
   var tokenReveal = document.getElementById("config-editor-token-reveal");
   var authError = document.getElementById("config-editor-auth-error");
+  var authSubmitButton = document.getElementById("config-editor-auth-submit");
+  var dirtyBadge = document.getElementById("config-editor-dirty");
   var pathLabel = document.getElementById("config-editor-path");
   var yamlEditor = document.getElementById("config-editor-yaml");
   var highlightLayer = document.getElementById("config-editor-highlight");
@@ -20,16 +22,61 @@
   var preferredArrowColumn = null;
   var restartRequested = false;
   var configRevision = null;
+  var lastSavedContent = "";
+  var reloadConfirmPending = false;
+  var reloadConfirmTimer = 0;
+  var authSubmitting = false;
+
+  function isDirty() {
+    return !editorApp.hidden && yamlEditor.value !== lastSavedContent;
+  }
+
+  function resetReloadConfirmation() {
+    reloadConfirmPending = false;
+    if (reloadConfirmTimer) {
+      window.clearTimeout(reloadConfirmTimer);
+      reloadConfirmTimer = 0;
+    }
+    if (reloadButton && !reloadButton.classList.contains("is-refreshing")) {
+      reloadButton.textContent = "Reload";
+    }
+  }
+
+  function syncDirtyState() {
+    var dirty = isDirty();
+    if (dirtyBadge) {
+      dirtyBadge.hidden = !dirty;
+    }
+    if (!dirty && reloadConfirmPending) {
+      resetReloadConfirmation();
+    }
+  }
 
   function showStatus(message, isError) {
+    var hasMessage = Boolean(message);
+    var errored = Boolean(hasMessage && isError);
     statusLine.textContent = message || "";
-    statusLine.hidden = !message;
-    statusLine.classList.toggle("is-error", Boolean(isError));
+    statusLine.hidden = !hasMessage;
+    statusLine.classList.toggle("is-error", errored);
+    statusLine.setAttribute("role", errored ? "alert" : "status");
+    if (errored) {
+      statusLine.removeAttribute("aria-live");
+      if (typeof statusLine.scrollIntoView === "function") {
+        statusLine.scrollIntoView({ block: "nearest" });
+      }
+    } else {
+      statusLine.setAttribute("aria-live", "polite");
+    }
   }
 
   function showAuthError(message) {
     authError.textContent = message || "";
     authError.hidden = !message;
+    if (message) {
+      tokenInput.setAttribute("aria-invalid", "true");
+    } else {
+      tokenInput.removeAttribute("aria-invalid");
+    }
   }
 
   function revealPassword(input, button) {
@@ -234,6 +281,7 @@
     var lines = String(yamlEditor.value || "").split("\n");
     highlightLayer.innerHTML = lines.map(highlightYamlLine).join("\n") + "\n";
     syncHighlightScroll();
+    syncDirtyState();
   }
 
   function setYamlEditorValue(value, selectionStart, selectionEnd) {
@@ -459,12 +507,18 @@
     if ((event.metaKey || event.ctrlKey) && (event.key === "/" || event.code === "Slash")) {
       event.preventDefault();
       toggleCommentSelection();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && (event.key === "s" || event.key === "S")) {
+      event.preventDefault();
+      saveConfig();
     }
   }
 
   function setEditorVisible(isVisible) {
     authPanel.hidden = Boolean(isVisible);
     editorApp.hidden = !isVisible;
+    syncDirtyState();
   }
 
   function renderBackups(backups) {
@@ -501,14 +555,18 @@
 
   function applyConfigPayload(payload) {
     configRevision = payload.revision;
+    lastSavedContent = payload.content || "";
     setEditorVisible(true);
     pathLabel.textContent = payload.path || "";
-    yamlEditor.value = payload.content || "";
+    yamlEditor.value = lastSavedContent;
     syncEditorHighlight();
     renderBackups(payload.backups || []);
   }
 
-  function loadConfig() {
+  function loadConfig(fromReloadButton) {
+    var finishRefresh = fromReloadButton && window.UAActionFeedback && typeof window.UAActionFeedback.beginRefresh === "function"
+      ? window.UAActionFeedback.beginRefresh(reloadButton)
+      : function () {};
     showStatus("Loading...", false);
     return window.fetch("/api/config-editor/config", {
       cache: "no-store",
@@ -523,10 +581,16 @@
         return;
       }
       showStatus(error.message || "Could not load config.", true);
+    }).finally(function () {
+      finishRefresh();
     });
   }
 
   function saveConfig() {
+    if (window.UAActionFeedback.isPending(saveButton)) {
+      return;
+    }
+    var submittedContent = yamlEditor.value;
     var finishActionFeedback = window.UAActionFeedback.begin(saveButton, {
       busyLabel: "Saving…",
       group: saveButton.parentElement,
@@ -536,9 +600,11 @@
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
-      body: JSON.stringify({ content: yamlEditor.value, revision: configRevision }),
+      body: JSON.stringify({ content: submittedContent, revision: configRevision }),
     }).then(parseResponse).then(function (payload) {
       configRevision = payload.revision;
+      lastSavedContent = submittedContent;
+      syncDirtyState();
       renderBackups(payload.backups || []);
       showStatus("Saved. Backup created: " + (payload.backup && payload.backup.name ? payload.backup.name : "yes"), false);
     }).catch(function (error) {
@@ -602,13 +668,26 @@
     revealPassword(tokenInput, tokenReveal);
   });
 
+  tokenInput.addEventListener("input", function () {
+    tokenInput.removeAttribute("aria-invalid");
+  });
+
   authForm.addEventListener("submit", function (event) {
     event.preventDefault();
+    if (authSubmitting) {
+      return;
+    }
     var token = tokenInput.value.trim();
     if (!token) {
       showAuthError("Enter your Web Chat authentication token.");
+      tokenInput.focus();
       return;
     }
+    authSubmitting = true;
+    showAuthError("");
+    var finishAuth = authSubmitButton && window.UAActionFeedback
+      ? window.UAActionFeedback.begin(authSubmitButton, { busyLabel: "Unlocking…" })
+      : function () {};
     window.fetch("/api/web-chat/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -617,17 +696,52 @@
     }).then(parseResponse).then(function () {
       tokenInput.value = "";
       showAuthError("");
-      return loadUserAppearance().then(loadConfig);
+      return loadUserAppearance().then(function () {
+        return loadConfig(false);
+      });
     }).catch(function (error) {
       showAuthError(error.message || "Authentication failed.");
+      tokenInput.focus();
+    }).finally(function () {
+      authSubmitting = false;
+      finishAuth();
     });
   });
 
   saveButton.addEventListener("click", saveConfig);
-  reloadButton.addEventListener("click", loadConfig);
+  reloadButton.addEventListener("click", function () {
+    if (isDirty() && !reloadConfirmPending) {
+      reloadConfirmPending = true;
+      reloadButton.textContent = "Discard changes & reload";
+      showStatus("You have unsaved changes. Select Discard changes & reload to drop them and reload from disk.", false);
+      reloadConfirmTimer = window.setTimeout(resetReloadConfirmation, 6000);
+      return;
+    }
+    resetReloadConfirmation();
+    loadConfig(true);
+  });
   downloadButton.addEventListener("click", function () {
     window.location.href = "/api/config-editor/download";
   });
+  if (typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", function (event) {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (!editorApp.hidden && (event.metaKey || event.ctrlKey) && (event.key === "s" || event.key === "S")) {
+        event.preventDefault();
+        saveConfig();
+      }
+    });
+  }
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("beforeunload", function (event) {
+      if (isDirty()) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
+  }
   yamlEditor.addEventListener("input", syncEditorHighlight);
   yamlEditor.addEventListener("click", function () {
     preferredArrowColumn = null;
