@@ -4,8 +4,8 @@ WORKDIR /app
 COPY docker/distrust_compromised_roots.py /app/docker/distrust_compromised_roots.py
 COPY data/security/distrusted_roots.json /app/data/security/distrusted_roots.json
 RUN python /app/docker/distrust_compromised_roots.py
-COPY requirements-dev.lock.txt /app/requirements-dev.lock.txt
-RUN python -m pip install --no-cache-dir --require-hashes -r /app/requirements-dev.lock.txt
+COPY requirements.docs.lock.txt /app/requirements.docs.lock.txt
+RUN python -m pip install --no-cache-dir --require-hashes -r /app/requirements.docs.lock.txt
 COPY mkdocs.yml /app/mkdocs.yml
 COPY scripts/build_user_docs.py /app/scripts/build_user_docs.py
 COPY user_docs_source /app/user_docs_source
@@ -36,18 +36,57 @@ COPY rust/ua-telemetry/Cargo.toml /src/rust/ua-telemetry/Cargo.toml
 COPY rust/ua-telemetry/src /src/rust/ua-telemetry/src
 RUN cargo build --locked --release --bin anydoc --bin ua-cedar-authorizer --bin ua-telemetry
 
-FROM python:3.13-slim-trixie
+FROM rust:1.100.0-slim-trixie AS external-rust-tools-builder
 
 ARG CARGO_BUILD_JOBS=2
+ARG INSTALL_CREDENTIAL_CLIS=sealbox
+ARG SEALBOX_REPO_URL=https://github.com/enzimo/sealbox.git
+# A Sealbox release tag, not a branch: images stay reproducible and get the CLI the
+# broker needs (`secret cleanup-expired` for the credential janitor). Keep it equal to
+# DEFAULT_SEALBOX_VERSION in install.sh.
+ARG SEALBOX_GIT_REF=v0.3.0
+
+WORKDIR /src
+
+COPY docker/distrust_compromised_roots.py /src/docker/distrust_compromised_roots.py
+COPY data/security/distrusted_roots.json /src/data/security/distrusted_roots.json
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential pkg-config git python3 ca-certificates \
+    && python3 /src/docker/distrust_compromised_roots.py \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /out/bin \
+    && RUSTFLAGS="-A warnings" cargo install --git https://github.com/enzimo/rtk rtk --locked --root /out \
+    && credential_selection="$(printf '%s' "${INSTALL_CREDENTIAL_CLIS:-}" | tr '[:upper:]' '[:lower:]' | tr '[]; ' ',,,,')" \
+    && case ",${credential_selection}," in \
+        *,all,*|*,sealbox,*|*,sealbox-cli,*) \
+            sealbox_tmp="$(mktemp -d)" \
+            && git init "${sealbox_tmp}" \
+            && git -C "${sealbox_tmp}" remote add origin "${SEALBOX_REPO_URL}" \
+            && git -C "${sealbox_tmp}" fetch --depth 1 origin "${SEALBOX_GIT_REF}" \
+            && git -C "${sealbox_tmp}" checkout --detach FETCH_HEAD \
+            && echo "Building Sealbox ref $(git -C "${sealbox_tmp}" rev-parse --short HEAD)" \
+            && cargo build --manifest-path "${sealbox_tmp}/Cargo.toml" --release --locked -p sealbox-cli -p sealbox-server \
+            && install -m 755 "${sealbox_tmp}/target/release/sealbox-cli" /out/bin/sealbox-cli \
+            && install -m 755 "${sealbox_tmp}/target/release/sealbox-server" /out/bin/sealbox-server \
+            && rm -rf "${sealbox_tmp}" \
+            && /out/bin/sealbox-cli --help >/dev/null \
+            && /out/bin/sealbox-cli credential delete --help >/dev/null \
+            && /out/bin/sealbox-cli secret delete --help | grep -F "If omitted, all versions are deleted" >/dev/null \
+            && /out/bin/sealbox-cli secret cleanup-expired --help >/dev/null \
+            ;; \
+        *) echo "Skipping Sealbox install because INSTALL_CREDENTIAL_CLIS=${INSTALL_CREDENTIAL_CLIS:-<empty>}" ;; \
+    esac \
+    && /out/bin/rtk --version
+
+FROM python:3.13-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     TEAM_DOCKER_IMAGE_MODE=standard \
-    CARGO_HOME=/usr/local/cargo \
-    RUSTUP_HOME=/usr/local/rustup \
-    PATH=/root/.local/bin:/usr/local/cargo/bin:${PATH}
+    PATH=/root/.local/bin:${PATH}
 
 ARG INSTALL_OPENSHELL=false
 ARG OPENSHELL_VERSION=latest
@@ -78,21 +117,11 @@ ARG BW_FILE_URL_ARM64=
 ARG BW_FILE_SHA256=
 ARG BW_FILE_SHA256_AMD64=
 ARG BW_FILE_SHA256_ARM64=
-ARG SEALBOX_REPO_URL=https://github.com/enzimo/sealbox.git
-# A Sealbox release tag, not a branch: images stay reproducible and get the CLI the
-# broker needs (`secret cleanup-expired` for the credential janitor). Keep it equal to
-# DEFAULT_SEALBOX_VERSION in install.sh.
-ARG SEALBOX_GIT_REF=v0.3.0
 
 WORKDIR /app
 
 COPY docker/distrust_compromised_roots.py /app/docker/distrust_compromised_roots.py
 COPY data/security/distrusted_roots.json /app/data/security/distrusted_roots.json
-COPY --from=rust-tools-builder /src/target/release/anydoc /usr/local/bin/anydoc
-COPY --from=rust-tools-builder /src/target/release/ua-cedar-authorizer /usr/local/bin/ua-cedar-authorizer
-COPY --from=rust-tools-builder /src/target/release/ua-telemetry /usr/local/bin/ua-telemetry
-
-RUN anydoc --version && ua-telemetry --version
 
 RUN set -eux; \
     case "${INSTALL_NODEJS}" in true|false) ;; *) echo "INSTALL_NODEJS must be true or false, got: ${INSTALL_NODEJS}" >&2; exit 2 ;; esac; \
@@ -212,34 +241,6 @@ COPY docker/install_credential_clis.sh /usr/local/bin/install_credential_clis.sh
 RUN chmod +x /usr/local/bin/install_credential_clis.sh \
     && /usr/local/bin/install_credential_clis.sh
 
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
-    && RUSTFLAGS="-A warnings" cargo install --git https://github.com/enzimo/rtk rtk --locked --root /usr/local \
-    && credential_selection="$(printf '%s' "${INSTALL_CREDENTIAL_CLIS:-}" | tr '[:upper:]' '[:lower:]' | tr '[]; ' ',,,,')" \
-    && case ",${credential_selection}," in \
-        *,all,*|*,sealbox,*|*,sealbox-cli,*) \
-            sealbox_tmp="$(mktemp -d)" \
-            && git init "${sealbox_tmp}" \
-            && git -C "${sealbox_tmp}" remote add origin "${SEALBOX_REPO_URL}" \
-            && git -C "${sealbox_tmp}" fetch --depth 1 origin "${SEALBOX_GIT_REF}" \
-            && git -C "${sealbox_tmp}" checkout --detach FETCH_HEAD \
-            && echo "Building Sealbox ref $(git -C "${sealbox_tmp}" rev-parse --short HEAD)" \
-            && cargo build --manifest-path "${sealbox_tmp}/Cargo.toml" --release --locked -p sealbox-cli -p sealbox-server \
-            && install -m 755 "${sealbox_tmp}/target/release/sealbox-cli" /usr/local/bin/sealbox-cli \
-            && install -m 755 "${sealbox_tmp}/target/release/sealbox-server" /usr/local/bin/sealbox-server \
-            && rm -rf "${sealbox_tmp}" \
-            && sealbox-cli --help >/dev/null \
-            && sealbox-cli credential delete --help >/dev/null \
-            && sealbox-cli secret delete --help | grep -F "If omitted, all versions are deleted" >/dev/null \
-            && sealbox-cli secret cleanup-expired --help >/dev/null \
-            ;; \
-        *) echo "Skipping Sealbox install because INSTALL_CREDENTIAL_CLIS=${INSTALL_CREDENTIAL_CLIS:-<empty>}" ;; \
-    esac \
-    && rtk --version \
-    && rm -rf "${CARGO_HOME}" "${RUSTUP_HOME}" \
-    && for profile in /root/.bashrc /root/.profile; do \
-        if [ -f "${profile}" ]; then sed -i '\|/usr/local/cargo/env|d' "${profile}"; fi; \
-    done
-
 RUN if [ "${INSTALL_OPENSHELL}" = "true" ]; then \
         set -e; \
         openshell_installer="$(mktemp)"; \
@@ -291,6 +292,14 @@ RUN if [ "${INSTALL_NODEJS}" = "true" ]; then \
     else \
         echo "Skipping Photon sidecar npm install because INSTALL_NODEJS=${INSTALL_NODEJS}"; \
     fi
+
+# Copy compiled Rust binaries after system, Python, and Node layers so Rust
+# source edits never invalidate those caches.
+COPY --from=external-rust-tools-builder /out/bin/ /usr/local/bin/
+COPY --from=rust-tools-builder /src/target/release/anydoc /usr/local/bin/anydoc
+COPY --from=rust-tools-builder /src/target/release/ua-cedar-authorizer /usr/local/bin/ua-cedar-authorizer
+COPY --from=rust-tools-builder /src/target/release/ua-telemetry /usr/local/bin/ua-telemetry
+RUN anydoc --version && ua-telemetry --version && rtk --version
 
 COPY . /app
 

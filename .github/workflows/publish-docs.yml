@@ -111,7 +111,7 @@ jobs:
         uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
 
       - name: Install documentation dependencies
-        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+        run: python scripts/install_ci_python.py requirements-dev.lock.txt
 
       - name: Test setup guide commands
         run: node --test tests/setup_guide.test.cjs

@@ -632,20 +632,39 @@ def test_ci_builds_every_image_stage_both_dockerfiles_share() -> None:
     script = "\n".join(str(step.get("run") or "") for step in steps)
     built = re.findall(r"--dockerfile (\S+) --target (\S+)", script)
     assert sorted(built) == [("Dockerfile.bundle", "rust-tools-builder"), ("Dockerfile.bundle", "user-docs-builder")]
-    for _dockerfile, stage in built:
+    for stage in ("user-docs-builder", "rust-tools-builder", "external-rust-tools-builder"):
         assert _dockerfile_stage("Dockerfile", stage) == _dockerfile_stage("Dockerfile.bundle", stage), (
-            f"The stage {stage} differs between the Dockerfiles, so tests.yml must build it from both"
+            f"The stage {stage} differs between the Dockerfiles"
         )
 
 
-def test_release_candidates_run_the_upgrade_tests_and_image_stages_and_manual_runs_only_on_request() -> None:
+def test_dockerfiles_copy_rust_binaries_after_system_python_and_node_layers() -> None:
+    """Keep compiled Rust binary copies below apt/pip/npm so Rust edits never bust those layers."""
+
+    for filename in ("Dockerfile", "Dockerfile.bundle"):
+        text = (Path(__file__).resolve().parents[1] / filename).read_text(encoding="utf-8")
+        final_stage = re.split(r"(?m)^(?=FROM )", text)[-1]
+        assert "sh.rustup.rs" not in final_stage
+        pip_pos = final_stage.index("requirements.lock.txt")
+        npm_pos = final_stage.index("npm ci --omit=dev")
+        ext_copy = final_stage.index("COPY --from=external-rust-tools-builder")
+        rust_copy = final_stage.index("COPY --from=rust-tools-builder")
+        app_copy = final_stage.index("COPY . /app")
+        assert pip_pos < npm_pos < ext_copy < rust_copy < app_copy, filename
+
+
+def test_release_candidates_run_the_upgrade_tests_and_avoid_duplicate_rc_image_stage_builds() -> None:
     workflow = _load_tests_workflow()
     triggers = workflow[True]  # YAML reads the key "on" as a boolean.
     assert triggers["push"] == {"tags": ["v*.*.*-rc.*"]}
     assert triggers["workflow_dispatch"]["inputs"]["release_checks"]["default"] is False
 
+    # publish-container.yml already builds Dockerfile.bundle on v*.*.*-rc.* tag pushes.
+    publish_triggers = _load_workflow("publish-container.yml")[True]
+    assert "v*.*.*" in publish_triggers["push"]["tags"]
+    assert workflow["jobs"]["docs-image-build"]["if"] == "inputs.release_checks"
+
     wanted = "(github.event_name == 'push' || inputs.release_checks)"
-    assert workflow["jobs"]["docs-image-build"]["if"] == wanted
     assert workflow["jobs"]["fast"]["strategy"]["matrix"]["profile"] == (
         "${{ fromJSON(" + wanted + """ && '["fast", "upgrade"]' || '["fast"]') }}"""
     )

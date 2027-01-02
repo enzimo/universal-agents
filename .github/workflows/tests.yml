@@ -31,11 +31,13 @@ defaults:
 
 jobs:
   docs-image-build:
-    # A cold build takes 26 minutes and only a release needs it, so a manual run
-    # leaves it out unless asked.
-    if: (github.event_name == 'push' || inputs.release_checks)
+    # On release-candidate tag pushes, publish-container.yml already builds
+    # Dockerfile.bundle (including user-docs-builder and rust-tools-builder) on
+    # ua-heavy and ua-macos, so run this standalone stage check only when
+    # explicitly requested via workflow_dispatch(release_checks=true).
+    if: inputs.release_checks
     runs-on: [self-hosted, Linux, X64, ua-heavy, ua-linux]
-    # Dockerfile and Dockerfile.bundle hold the same two stages, which
+    # Dockerfile and Dockerfile.bundle hold the same builder stages, which
     # tests/test_ci_test_profiles.py checks, so building one file covers both.
     timeout-minutes: 30
     steps:
