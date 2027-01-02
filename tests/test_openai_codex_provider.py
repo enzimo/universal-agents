@@ -193,3 +193,46 @@ def test_lock_failure_stops_refresh_with_a_clear_error(
     assert f"{auth_store}.lock" in str(raised.value)
     assert "supports file locks" in str(raised.value)
     assert auth_store.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("model_id", ["gpt-5.4", "gpt-4o"])
+def test_openai_codex_responses_model_defaults_image_detail_to_high_without_mutating(
+    tmp_path: Path,
+    model_id: str,
+) -> None:
+    import copy
+    from custom_agents.openai_image_detail import OpenAIHighDetailResponsesModel
+    from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
+    from tests.openai_image_detail_support import image_and_tool_messages
+
+    auth_store = tmp_path / "codex_auth.json"
+    auth_store.write_text(_codex_auth_payload(_jwt()), encoding="utf-8")
+
+    model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="openai-codex",
+            model_id=model_id,
+            openai_codex={"auth_store_path": str(auth_store)},
+        )
+    )
+    assert isinstance(model, OpenAIHighDetailResponsesModel)
+
+    messages = image_and_tool_messages(
+        sample_png=b"\x89PNG\r\n\x1a\ncodex-image",
+        tool_use_id="call_codex_img",
+        tool_name="capture_screen",
+        user_text="Inspect these screenshots",
+    )
+    snapshot = copy.deepcopy(messages)
+
+    request = model._format_request(messages, [], model_state={})  # noqa: SLF001 - verifies wire contract.
+    assert messages == snapshot
+
+    user_parts = request["input"][0]["content"]
+    assert user_parts[1]["detail"] == "high"
+    assert user_parts[2]["detail"] == "high"
+    assert user_parts[3]["detail"] == "low"
+
+    tool_output = request["input"][2]["output"]
+    assert tool_output[1]["detail"] == "high"
+    assert tool_output[2]["detail"] == "auto"

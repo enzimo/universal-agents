@@ -19,16 +19,14 @@ from typing import Any
 import httpx2
 import openai
 
+from custom_agents.openai_image_detail import OpenAIHighDetailResponsesModel
 from custom_agents.openai_output_comparison import (
     difference_fields,
     encrypted_content_differences,
     material_output,
 )
 from strands.models._openai_errors import classify_openai_error
-from strands.models.openai_responses import (
-    OpenAIResponsesModel,
-    _OpenAIResponsesStreamError,
-)
+from strands.models.openai_responses import _OpenAIResponsesStreamError
 from strands.types.content import Message, Messages
 from strands.types.exceptions import (
     ContextWindowOverflowException,
@@ -46,7 +44,7 @@ _FINISH_CUT_OFF = "length"
 _FINISH_FILTERED = "content_filter"
 
 
-class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
+class OpenAIReasoningResponsesModel(OpenAIHighDetailResponsesModel):
     """Replay complete OpenAI output items during a stateless Strands tool loop."""
 
     def __init__(

@@ -8,6 +8,10 @@ import re
 from typing import Any, Mapping, Optional
 from urllib.parse import urlparse
 
+from custom_agents.litellm_compatibility import (
+    normalize_model_id_tail,
+    uses_openai_default_image_detail,
+)
 from custom_agents.model_keys import (
     NO_KEY_PLACEHOLDER,
     CallKeyedClientArgs,
@@ -59,12 +63,6 @@ _GROK_REASONING_EFFORT_MODEL_PREFIXES = (
 _OPENAI_REASONING_MODEL_PATTERN = re.compile(
     r"^(?:gpt-(?:[5-9]|[1-9]\d+)(?:$|[-.])|o[1-9](?:$|[-.]))"
 )
-# Optional Bedrock regional/vendor prefix (e.g. us.anthropic., global.anthropic., anthropic.)
-# stripped when normalizing model IDs for capability classification.
-_BEDROCK_MODEL_PREFIX_RE = re.compile(
-    r"^(?:(?:us|eu|ap|apac|global)\.)?(?:anthropic|amazon|meta|mistral|cohere|deepseek|openai|google)\."
-)
-_MODEL_VERSION_SUFFIX_RE = re.compile(r":\d+$")
 
 # Models that cannot disable reasoning/thinking (o-series, first-gen gpt-5 / gpt-5-mini /
 # gpt-5-nano before gpt-5.1, gemini-2.5-pro, gemini-3-pro/flash where lowest is minimal
@@ -182,18 +180,33 @@ def _build_provider_model(config: StrandsModelFactoryConfig) -> Any:
     return builder(config, provider, litellm_api_mode, model_metadata)
 
 
-def _responses_model_class(provider: str, model_id: str, litellm_api_mode: str) -> Any:
-    """Pick the reasoning-replay adapter for OpenAI reasoning models."""
-
-    from custom_agents.openai_reasoning_responses_model import OpenAIReasoningResponsesModel
-    from strands.models.openai_responses import OpenAIResponsesModel
+def _responses_model_class(
+    provider: str,
+    model_id: str,
+    litellm_api_mode: str,
+    *,
+    api_base: Optional[str] = None,
+) -> Any:
+    """Pick the Responses adapter for OpenAI reasoning, OpenAI high-detail, or generic routes."""
 
     if uses_openai_reasoning_responses_adapter(
         provider=provider,
         model_id=model_id,
         litellm_api_mode=litellm_api_mode,
     ):
+        from custom_agents.openai_reasoning_responses_model import OpenAIReasoningResponsesModel
+
         return OpenAIReasoningResponsesModel
+    if uses_openai_default_image_detail(
+        provider=provider,
+        model_id=model_id,
+        api_base=api_base,
+    ):
+        from custom_agents.openai_image_detail import OpenAIHighDetailResponsesModel
+
+        return OpenAIHighDetailResponsesModel
+    from strands.models.openai_responses import OpenAIResponsesModel
+
     return OpenAIResponsesModel
 
 
@@ -419,7 +432,12 @@ def _build_litellm_responses_model(
     request_timeout = _positive_request_timeout(config)
     if request_timeout is not None:
         client_args["timeout"] = request_timeout
-    model_class = _responses_model_class(provider, config.model_id, litellm_api_mode)
+    model_class = _responses_model_class(
+        provider,
+        config.model_id,
+        litellm_api_mode,
+        api_base=config.litellm_api_base,
+    )
     model = model_class(
         client_args=client_args,
         model_id=config.model_id,
@@ -534,11 +552,11 @@ def _build_openai_chat_model(
 ) -> Any:
     """Providers without their own builder use OpenAI's Chat Completions with OpenAI's key."""
 
-    from strands.models.openai import OpenAIModel
+    from custom_agents.openai_image_detail import OpenAIHighDetailChatModel
 
     endpoint = well_known_endpoint(EndpointKind.OPENAI)
     keys = _model_keys(config)
-    model = OpenAIModel(
+    model = OpenAIHighDetailChatModel(
         # The fixed address, so OPENAI_BASE_URL cannot send this key elsewhere.
         client_args={"api_key": openai_key_function(endpoint, keys), "base_url": _well_known_base(EndpointKind.OPENAI)},
         model_id=config.model_id,
@@ -717,17 +735,9 @@ def _add_supported_temperature(
     params["temperature"] = config.temperature
 
 
-def _normalize_model_id_tail(model_id: str) -> str:
-    """Normalize a model id by stripping routing slashes, Bedrock region/vendor prefixes, and :N suffixes."""
-    tail = str(model_id or "").strip().lower().rsplit("/", 1)[-1]
-    tail = _BEDROCK_MODEL_PREFIX_RE.sub("", tail)
-    tail = _MODEL_VERSION_SUFFIX_RE.sub("", tail)
-    return tail
-
-
 def is_openai_reasoning_model(model_id: str) -> bool:
     """Return whether a native or routed model id identifies an OpenAI reasoning model."""
-    normalized = _normalize_model_id_tail(model_id)
+    normalized = normalize_model_id_tail(model_id)
     if normalized.startswith(_OPENAI_TEMPERATURE_SUPPORTED_MODEL_PREFIXES):
         return False
     return _OPENAI_REASONING_MODEL_PATTERN.match(normalized) is not None
@@ -735,7 +745,7 @@ def is_openai_reasoning_model(model_id: str) -> bool:
 
 def is_mandatory_reasoning_model(model_id: str) -> bool:
     """Return whether a model id identifies an always-reasoning model that cannot disable reasoning."""
-    normalized = _normalize_model_id_tail(model_id)
+    normalized = normalize_model_id_tail(model_id)
     if _EXPLICIT_NON_REASONING_MODEL_PATTERN.match(normalized) is not None:
         return False
     return _MANDATORY_REASONING_MODEL_PATTERN.match(normalized) is not None
@@ -743,19 +753,19 @@ def is_mandatory_reasoning_model(model_id: str) -> bool:
 
 def is_openai_none_effort_model(model_id: str) -> bool:
     """Return whether a model id is an OpenAI GPT-5.1+/6+ family model accepting effort='none'."""
-    normalized = _normalize_model_id_tail(model_id)
+    normalized = normalize_model_id_tail(model_id)
     return _OPENAI_NONE_EFFORT_MODEL_PATTERN.match(normalized) is not None
 
 
 def is_gemini_disableable_thinking_model(model_id: str) -> bool:
     """Return whether a model id is a Gemini 2.5 Flash family model accepting thinking_budget=0."""
-    normalized = _normalize_model_id_tail(model_id)
+    normalized = normalize_model_id_tail(model_id)
     return _GEMINI_DISABLEABLE_THINKING_MODEL_PATTERN.match(normalized) is not None
 
 
 def is_confirmed_non_reasoning_model(model_id: str) -> bool:
     """Return whether a model id belongs to a known non-reasoning or explicitly disableable family."""
-    normalized = _normalize_model_id_tail(model_id)
+    normalized = normalize_model_id_tail(model_id)
     return _CONFIRMED_NON_REASONING_MODEL_PATTERN.match(normalized) is not None
 
 

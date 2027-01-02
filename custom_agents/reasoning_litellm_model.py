@@ -16,7 +16,11 @@ from strands.models.litellm import LiteLLMModel  # noqa: E402
 from strands.types.content import ContentBlock, Messages, SystemContentBlock  # noqa: E402
 from strands.types.tools import ToolChoice, ToolSpec  # noqa: E402
 
-from custom_agents.litellm_compatibility import uses_litellm_compatible_schema  # noqa: E402
+from custom_agents.litellm_compatibility import (  # noqa: E402
+    is_openai_litellm_route,
+    uses_litellm_compatible_schema,
+)
+from custom_agents.openai_image_detail import with_default_openai_image_detail  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +134,13 @@ class ReasoningAwareLiteLLMModel(LiteLLMModel):
     def _uses_provider_tool_schema_hints(self) -> bool:
         return uses_litellm_compatible_schema(
             provider="litellm",
+            model_id=self.config.get("model_id", ""),
+            api_base=self._litellm_api_base,
+        )
+
+    @property
+    def _uses_openai_default_image_detail(self) -> bool:
+        return is_openai_litellm_route(
             model_id=self.config.get("model_id", ""),
             api_base=self._litellm_api_base,
         )
@@ -604,6 +615,9 @@ class ReasoningAwareLiteLLMModel(LiteLLMModel):
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Format messages with Strands cache points or DeepSeek reasoning replay."""
+
+        if self._uses_openai_default_image_detail:
+            messages = with_default_openai_image_detail(messages)
 
         if self._reasoning_replay_mode != "deepseek_tool_calls" and any(
             "cachePoint" in block

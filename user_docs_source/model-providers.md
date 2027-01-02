@@ -138,6 +138,19 @@ API key. Authenticate a file-backed Codex CLI home and mount it read-only, or
 import it into the instance-owned Universal Agents auth store. See
 [OpenAI Codex OAuth](auth/openai-codex.md).
 
+## OpenAI Image Detail Default
+
+Images sent to OpenAI models (through OpenAI, OpenAI Codex OAuth, and LiteLLM
+routes targeting OpenAI models) default to `detail="high"`, keeping
+high-resolution photos readable at roughly 3,000 tokens instead of letting
+OpenAI's automatic mode expand them to roughly 14,364 tokens. Any explicit
+`detail` value already set on an image is kept as given, and Anthropic,
+Bedrock, Google AI, xAI, and non-OpenAI LiteLLM models are unchanged. On
+LiteLLM, this default applies when the model name identifies an OpenAI model or
+the endpoint address is `api.openai.com`, so a custom proxy alias or Azure
+deployment name that does not include the OpenAI model name keeps the
+provider's own default.
+
 ## Model Keys
 
 Model keys never go in `instance_config.yaml` or chat messages. Each key

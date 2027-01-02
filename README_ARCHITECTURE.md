@@ -6897,6 +6897,36 @@ Limits:
   history) is refused the same way when the task has ended, but nothing was
   lost: it logs `event=sent_files_taken_message_resend_refused` at info level.
 
+### OpenAI image detail default
+
+OpenAI vision models default to `detail="auto"` on Chat Completions and omit
+`detail` on the Responses API, which lets high-resolution phone photos expand
+to roughly 14,364 input tokens. Universal Agents defaults unset image blocks
+(both user-message images and tool-result images where `image["detail"]` is
+omitted, `None`, or blank) to `detail="high"`, keeping photos clearly readable
+at roughly 3,000 tokens. Any explicit `image["detail"]` value on a content
+block is preserved untouched, and caller message dicts are never mutated in
+place.
+
+The default is applied at the OpenAI request formatting layer without
+monkey-patching Strands SDK classes globally:
+
+- `custom_agents/openai_image_detail.py` (loaded lazily so non-OpenAI agents
+  never import the OpenAI SDK) defines thin subclasses
+  `OpenAIHighDetailChatModel` (for OpenAI Chat Completions) and
+  `OpenAIHighDetailResponsesModel` (for OpenAI Responses and as the base class
+  of `OpenAIReasoningResponsesModel`, covering OpenAI, OpenAI Codex OAuth, and
+  OpenAI-targeted LiteLLM Responses routes) alongside the copy-on-write helper
+  `with_default_openai_image_detail`.
+- `custom_agents/reasoning_litellm_model.py` (`ReasoningAwareLiteLLMModel`)
+  applies `with_default_openai_image_detail` at the start of
+  `format_request_messages` only when `is_openai_litellm_route`
+  (`custom_agents/litellm_compatibility.py`) identifies the LiteLLM target as
+  an OpenAI model or direct `api.openai.com` endpoint.
+- Anthropic, Bedrock, Gemini, xAI, xAI OAuth, and non-OpenAI LiteLLM routes
+  stay on their existing adapters and never receive the `high` default
+  (LiteLLM Chat requests keep the `auto` value Strands already sends).
+
 ### Model provider keys
 
 Model keys belong to an endpoint *address* (scheme, host and port, normalized
