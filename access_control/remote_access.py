@@ -360,6 +360,9 @@ class RemoteBlockListState:
         self._logger = logger
         self._lock = threading.Lock()
         self._latest: Optional[VerifiedRecord] = None
+        # Who the newest list names as stopped, with the standing last reported for each.
+        # A person the newest list no longer names is forgotten, so being listed again
+        # (restored, then disabled once more) is reported again.
         self._notified_departed: dict[str, str] = {}
 
     @property
@@ -375,12 +378,14 @@ class RemoteBlockListState:
         with self._lock:
             if self._latest is None or record.document.sequence >= self._latest.document.sequence:
                 self._latest = record
+                listed: dict[str, str] = {}
                 for entry in getattr(record.body, "people", ()) or ():
                     person_ref = str(entry.person)
                     standing = str(entry.standing)
+                    listed[person_ref] = standing
                     if self._notified_departed.get(person_ref) != standing:
-                        self._notified_departed[person_ref] = standing
                         newly_stopped.append((person_ref, standing))
+                self._notified_departed = listed
         if self._on_person_stopped is not None:
             for person_ref, standing in newly_stopped:
                 try:
