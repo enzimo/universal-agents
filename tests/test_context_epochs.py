@@ -2047,7 +2047,10 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
     assert warm_model.calls[0]["messages"][: len(live_messages)] == live_messages
     assert warm_model.calls[0]["messages"][len(live_messages)]["role"] == "assistant"
     assert warm_model.calls[0]["messages"][-1]["role"] == "user"
-    assert warm_model.calls[0]["cache_config"] == live_cache_cfg
+    from custom_agents.prompt_caching import warm_compaction_cache_config
+
+    assert warm_model.calls[0]["cache_config"] == warm_compaction_cache_config(live_cache_cfg)
+    assert warm_model.calls[0]["cache_config"].messages_ttl is False
     # Caller's live warm_prefix / messages were never mutated.
     assert warm_prefix == prefix_snapshot_before
     # Verified LLM decision persisted in topic_states_json with evidence_confirmed=True.
@@ -3763,6 +3766,328 @@ def test_real_llm_compactor_cancels_slow_async_calls_shares_deadline_and_never_p
     assert res_dl.quality_degraded is True
     assert slow_model2.total_calls == 1, "Cold call should not start after warm exhausted shared deadline"
     assert dl_elapsed < 0.8
+
+
+def test_warm_compaction_default_effort_eligibility_max_tokens_and_cold_transient_retry(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+) -> None:
+    """Warm compaction runs at default effort, logs max_tokens truncation, and retries transient cold errors once."""
+    import logging
+    from strands.models import Model
+    from strands.models.model import CacheConfig
+    from custom_agents.conversation_compaction import llm_compactor as llm_comp_mod
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+
+    # 1. Default UA settings (reasoning_effort="medium", upkeep_reasoning_effort="low"):
+    #    cold model stays capped at "low", while warm compaction is eligible at medium/high/None
+    #    and caches a warm model matching the live turn's reasoning effort.
+    default_compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            default_model_provider="openai",
+            default_model_id="gpt-5",
+            reasoning_effort="medium",
+            prompt_caching={"enabled": True, "upkeep_reasoning_effort": "low"},
+            warm_compaction_enabled=True,
+        )
+    )
+    assert default_compactor._summarization_model is not None
+    assert default_compactor._summarization_model.config["params"]["reasoning"]["effort"] == "low"
+
+    sample_turns = [{"turn_index": 1, "task_id": "t1"}]
+    for live_effort, expected_reasoning in (
+        ("medium", {"effort": "medium"}),
+        ("high", {"effort": "high"}),
+        ("low", {"effort": "low"}),
+        (None, None),
+    ):
+        prefix = {
+            "provider": "openai",
+            "model_id": "gpt-5",
+            "reasoning_effort": live_effort,
+            "cache_enabled": True,
+            "cache_config": CacheConfig(cache_key="ua-test-key", ttl="24h"),
+            "system_prompt": "System",
+            "messages": [{"role": "user", "content": [{"text": "Turn 1"}]}],
+            "included_task_ids": ["t1"],
+        }
+        assert default_compactor._is_warm_prefix_eligible(prefix, turns=sample_turns) is True
+        warm_model = default_compactor._warm_model_for_prefix(prefix)
+        assert warm_model is not None
+        if live_effort == "low":
+            assert warm_model is default_compactor._summarization_model
+        else:
+            assert warm_model is not default_compactor._summarization_model
+            assert warm_model is default_compactor._warm_model_for_prefix(prefix)
+        assert (warm_model.config.get("params") or {}).get("reasoning") == expected_reasoning
+
+    # Divergent custom compaction model stays ineligible for warm compaction.
+    custom_compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            default_model_provider="openai",
+            default_model_id="gpt-5",
+            compaction_model_provider="openai",
+            compaction_model_id="gpt-4o-mini",
+            reasoning_effort="medium",
+            warm_compaction_enabled=True,
+        )
+    )
+    assert (
+        custom_compactor._is_warm_prefix_eligible(
+            {
+                "provider": "openai",
+                "model_id": "gpt-5",
+                "reasoning_effort": "medium",
+                "cache_enabled": True,
+                "system_prompt": "System",
+                "messages": [{"role": "user", "content": [{"text": "Turn 1"}]}],
+                "included_task_ids": ["t1"],
+            },
+            turns=sample_turns,
+        )
+        is False
+    )
+
+    # 2. Warm compaction stopping with stopReason="max_tokens" logs explicit truncation and falls back to cold.
+    class _TruncatedWarmThenColdModel(Model):
+        def __init__(self) -> None:
+            self.config: dict[str, Any] = {"model_id": "claude-sonnet-4-6"}
+            self.calls: list[int] = []
+
+        def update_config(self, **config):
+            self.config.update(config)
+
+        def get_config(self):
+            return dict(self.config)
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.calls.append(len(messages))
+            if len(self.calls) == 1:
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockDelta": {"delta": {"text": '{"goals": ["Truncated'}}}
+                yield {"messageStop": {"stopReason": "max_tokens"}}
+                return
+            out = {
+                "goals": ["Recovered via cold compaction"],
+                "summary_markdown": "Recovered cleanly.",
+                "active_topic": "recovery",
+                "topics": [{"topic_key": "recovery", "title": "Recovery", "goals": ["Recovered via cold compaction"]}],
+                "citations": {"turn_indexes": [1], "task_ids": ["task_1"]},
+            }
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": "c1"}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(out)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    store_trunc = _store(tmp_path / "warm_trunc")
+    _seed_thread(store_trunc, conversation_id="conv_trunc")
+    trunc_model = _TruncatedWarmThenColdModel()
+    comp_trunc = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-6",
+            reasoning_effort="low",
+            warm_compaction_enabled=True,
+        ),
+        summarization_model=trunc_model,
+    )
+    trunc_prefix = {
+        "provider": "anthropic",
+        "model_id": "claude-sonnet-4-6",
+        "reasoning_effort": "low",
+        "cache_enabled": True,
+        "cache_config": CacheConfig(strategy="anthropic", ttl="5m"),
+        "system_prompt": "System",
+        "messages": [{"role": "user", "content": [{"text": "Request 1"}]}],
+        "included_task_ids": ["task_1", "task_2", "task_3", "task_4"],
+    }
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        res_trunc = comp_trunc.compact_if_needed(
+            store=store_trunc,
+            conversation_id="conv_trunc",
+            warm_prefix=trunc_prefix,
+        )
+    assert res_trunc.compacted is True
+    assert res_trunc.warm_compaction_attempted is True
+    assert res_trunc.warm_compaction_used is False
+    assert res_trunc.quality_degraded is False
+    assert len(trunc_model.calls) == 2
+    assert "event=warm_compaction_truncated_max_tokens" in caplog.text
+
+    # 3. Cold compaction retries once on transient overload/connectivity error within deadline.
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm_comp_mod, "_sleep_for_retry", lambda seconds: sleeps.append(seconds))
+
+    class _FlakyColdModel(Model):
+        def __init__(self, failures: list[Exception]) -> None:
+            self.config: dict[str, Any] = {"model_id": "claude-sonnet-4-6"}
+            self.failures = list(failures)
+            self.calls: list[int] = []
+
+        def update_config(self, **config):
+            self.config.update(config)
+
+        def get_config(self):
+            return dict(self.config)
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.calls.append(len(messages))
+            if self.failures:
+                raise self.failures.pop(0)
+            out = {
+                "goals": ["Succeeded after transient retry"],
+                "summary_markdown": "Recovered on retry.",
+                "active_topic": "retry",
+                "topics": [{"topic_key": "retry", "title": "Retry", "goals": ["Succeeded after transient retry"]}],
+                "citations": {"turn_indexes": [1], "task_ids": ["task_1"]},
+            }
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": "c1"}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(out)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    # 3a. Transient overload succeeds on second attempt without falling back to heuristic.
+    store_retry_ok = _store(tmp_path / "cold_retry_ok")
+    _seed_thread(store_retry_ok, conversation_id="conv_retry_ok")
+    flaky_ok = _FlakyColdModel([RuntimeError("Error code: 503 service unavailable")])
+    comp_retry_ok = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-6",
+            warm_compaction_enabled=False,
+        ),
+        summarization_model=flaky_ok,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        res_retry_ok = comp_retry_ok.compact_if_needed(
+            store=store_retry_ok,
+            conversation_id="conv_retry_ok",
+            timeout_seconds=10.0,
+        )
+    assert res_retry_ok.compacted is True
+    assert res_retry_ok.quality_degraded is False
+    assert len(flaky_ok.calls) == 2
+    assert len(sleeps) == 1 and 0 < sleeps[0] <= 1.5
+    assert "event=cold_compaction_transient_retry" in caplog.text
+
+    # 3b. Repeated transient connectivity failure retries at most once, then falls back to heuristic.
+    sleeps.clear()
+    store_retry_fail = _store(tmp_path / "cold_retry_fail")
+    _seed_thread(store_retry_fail, conversation_id="conv_retry_fail")
+    flaky_twice = _FlakyColdModel(
+        [ConnectionRefusedError("connection refused"), ConnectionRefusedError("connection refused")]
+    )
+    comp_retry_fail = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-6",
+            warm_compaction_enabled=False,
+        ),
+        summarization_model=flaky_twice,
+    )
+    res_retry_fail = comp_retry_fail.compact_if_needed(
+        store=store_retry_fail,
+        conversation_id="conv_retry_fail",
+        timeout_seconds=10.0,
+    )
+    assert res_retry_fail.compacted is True
+    assert res_retry_fail.quality_degraded is True
+    assert len(flaky_twice.calls) == 2
+    assert len(sleeps) == 1
+
+    # 3c. Tight/expired deadline does not retry transient failure.
+    sleeps.clear()
+    store_retry_tight = _store(tmp_path / "cold_retry_tight")
+    _seed_thread(store_retry_tight, conversation_id="conv_retry_tight")
+    flaky_tight = _FlakyColdModel([RuntimeError("Error code: 503 service unavailable")])
+    comp_retry_tight = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-6",
+            warm_compaction_enabled=False,
+        ),
+        summarization_model=flaky_tight,
+    )
+    res_tight = comp_retry_tight.compact_if_needed(
+        store=store_retry_tight,
+        conversation_id="conv_retry_tight",
+        timeout_seconds=0.2,
+    )
+    assert res_tight.compacted is True
+    assert res_tight.quality_degraded is True
+    assert len(flaky_tight.calls) == 1
+    assert sleeps == []
+
+    # 3d. Non-transient error (e.g. schema/runtime error) is not retried.
+    sleeps.clear()
+    store_non_transient = _store(tmp_path / "cold_non_transient")
+    _seed_thread(store_non_transient, conversation_id="conv_non_transient")
+    non_transient = _FlakyColdModel([RuntimeError("malformed payload")])
+    comp_non_transient = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-6",
+            warm_compaction_enabled=False,
+        ),
+        summarization_model=non_transient,
+    )
+    res_non_transient = comp_non_transient.compact_if_needed(
+        store=store_non_transient,
+        conversation_id="conv_non_transient",
+        timeout_seconds=10.0,
+    )
+    assert res_non_transient.compacted is True
+    assert res_non_transient.quality_degraded is True
+    assert len(non_transient.calls) == 1
+    assert sleeps == []
 
 
 def test_conservative_assumption_resolution_keeps_valid_assumptions_across_ordinary_prose() -> None:

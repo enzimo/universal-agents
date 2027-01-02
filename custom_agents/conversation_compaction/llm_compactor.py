@@ -1,15 +1,17 @@
 import asyncio
-from collections.abc import AsyncGenerator, Collection, Mapping
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
 from copy import deepcopy
 import json
 import logging
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
+from strands.types.exceptions import ModelThrottledException
 
 from custom_agents.context_engine.topic_state import (
     MAX_DECISIONS_PER_TOPIC,
@@ -48,9 +50,15 @@ from custom_agents.prompt_caching import (
     resolve_upkeep_reasoning_effort,
     stream_with_ttl_fallback,
     sync_learned_model_state,
+    warm_compaction_cache_config,
 )
 from custom_agents.saved_output_retention import with_deleted_outputs_marked
+from custom_agents.strands_model_factory import (
+    StrandsModelFactoryConfig,
+    build_strands_model,
+)
 from ua_kernel.model_request_options import normalize_model_provider
+from ua_kernel.provider_errors import classify_provider_error, iter_exception_chain
 
 
 LLM_COMPACTION_SYSTEM_PROMPT = f"""You compact durable task-oriented conversation history.
@@ -95,10 +103,44 @@ class StructuredConversationSynopsis(BaseModel):
 
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL | re.IGNORECASE)
+_COLD_COMPACTION_TRANSIENT_RETRY_BACKOFF_SECONDS = 1.5
+_COLD_COMPACTION_TRANSIENT_RETRY_MIN_REMAINING_SECONDS = 0.5
 
 
 class _WarmCompactionToolAttemptError(RuntimeError):
     """Raised when the model attempts a tool call during warm compaction (tools are never executed)."""
+
+
+class _WarmCompactionTruncatedError(RuntimeError):
+    """Raised when warm compaction stops at max_tokens before finishing its JSON response."""
+
+
+def _is_transient_cold_compaction_error(exc: BaseException) -> bool:
+    """Return whether a cold LLM compaction failure is a transient overload or connectivity error."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return False
+    classification = classify_provider_error(exc)
+    if classification.model_key or classification.key_rejected:
+        return False
+    if classification.overload or classification.connectivity:
+        return True
+    return any(isinstance(item, ModelThrottledException) for item in iter_exception_chain(exc))
+
+
+def _cold_compaction_retry_backoff(remaining_seconds: Optional[float]) -> Optional[float]:
+    """Return bounded backoff seconds for one cold-compaction retry, or None if deadline budget is too tight."""
+    if remaining_seconds is None:
+        return _COLD_COMPACTION_TRANSIENT_RETRY_BACKOFF_SECONDS
+    if remaining_seconds <= _COLD_COMPACTION_TRANSIENT_RETRY_MIN_REMAINING_SECONDS:
+        return None
+    return min(
+        _COLD_COMPACTION_TRANSIENT_RETRY_BACKOFF_SECONDS,
+        max(0.0, remaining_seconds * 0.25),
+    )
+
+
+def _sleep_for_retry(seconds: float) -> None:
+    time.sleep(seconds)
 
 
 def _parse_json_synopsis(raw_text: str) -> StructuredConversationSynopsis:
@@ -196,10 +238,16 @@ async def _collect_warm_stream_json(
                     if isinstance(inner_delta.get("text"), str):
                         text_parts.append(inner_delta["text"])
             stop = event.get("messageStop")
-            if isinstance(stop, Mapping) and stop.get("stopReason") == "tool_use":
-                raise _WarmCompactionToolAttemptError(
-                    "Warm compaction model stopped with tool_use; aborting without executing tools."
-                )
+            if isinstance(stop, Mapping):
+                stop_reason = stop.get("stopReason")
+                if stop_reason == "tool_use":
+                    raise _WarmCompactionToolAttemptError(
+                        "Warm compaction model stopped with tool_use; aborting without executing tools."
+                    )
+                if stop_reason == "max_tokens":
+                    raise _WarmCompactionTruncatedError(
+                        "Warm compaction response was truncated at max_tokens before finishing JSON output."
+                    )
             metadata = event.get("metadata")
             if isinstance(metadata, Mapping):
                 usage = metadata.get("usage")
@@ -228,6 +276,9 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
     ) -> None:
         super().__init__(config=config, logger=logger)
         self._summarization_model = summarization_model
+        self._has_injected_model: bool = summarization_model is not None
+        self._warm_models_lock = threading.Lock()
+        self._warm_models_by_effort: dict[Optional[str], Any] = {}
         provider = self.config.compaction_model_provider or self.config.default_model_provider
         model_id = self.config.compaction_model_id or self.config.default_model_id
         if self._summarization_model is not None:
@@ -276,6 +327,50 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             xai_oauth=self.config.xai_oauth,
             instance_root=self.config.instance_root,
         )
+
+    def _build_warm_model(self, *, reasoning_effort: Optional[str]) -> Any:
+        """Build a warm-compaction model matching the live turn's reasoning effort so cached prefixes match."""
+        provider = str(
+            self.config.compaction_model_provider or self.config.default_model_provider or ""
+        ).strip()
+        model_id = str(
+            self.config.compaction_model_id or self.config.default_model_id or ""
+        ).strip()
+        if not provider or not model_id:
+            raise ValueError("Warm compaction model selection requires a provider and model_id.")
+        return build_strands_model(
+            StrandsModelFactoryConfig(
+                provider=provider,
+                model_id=model_id,
+                temperature=self.config.temperature if provider.lower() == "litellm" else None,
+                reasoning_effort=reasoning_effort,
+                context_window_tokens=self.config.context_window_tokens,
+                litellm_api_base=self.config.litellm_api_base,
+                litellm_api_mode=self.config.litellm_api_mode,
+                openai_codex=self.config.openai_codex,
+                xai_oauth=self.config.xai_oauth,
+                instance_root=self.config.instance_root,
+            )
+        )
+
+    def _warm_model_for_prefix(self, warm_prefix: Mapping[str, Any]) -> Any:
+        """Select or cache the model used for prefix-matched warm compaction."""
+        person_model = current_summary_model()
+        if person_model is not None:
+            return person_model
+        if self._has_injected_model:
+            return self._summarization_model
+        warm_effort = str(warm_prefix.get("reasoning_effort") or "").strip().lower() or None
+        if warm_effort == self._compaction_reasoning_effort and self._summarization_model is not None:
+            return self._summarization_model
+        with self._warm_models_lock:
+            cached = self._warm_models_by_effort.get(warm_effort)
+            if cached is not None:
+                return cached
+        built = self._build_warm_model(reasoning_effort=warm_effort)
+        with self._warm_models_lock:
+            self._warm_models_by_effort.setdefault(warm_effort, built)
+            return self._warm_models_by_effort[warm_effort]
 
     def _turn_payload(self, turn: Dict[str, Any]) -> Dict[str, Any]:
         final_answer_text = str(turn.get("final_answer_text") or "")
@@ -353,8 +448,6 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         if not warm_provider or not warm_model_id:
             return False
         warm_effort = str(warm_prefix.get("reasoning_effort") or "").strip().lower() or None
-        if warm_effort != self._compaction_reasoning_effort:
-            return False
         comp_provider, comp_model_id = self._effective_provider_and_model_id()
         # If a person's own model is active, match against that model's config when available.
         person_model = current_summary_model()
@@ -364,6 +457,12 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             if person_model_id and person_model_id != warm_model_id:
                 return False
             return True
+        if self._has_injected_model:
+            if warm_effort != self._compaction_reasoning_effort:
+                return False
+            return comp_provider == warm_provider and comp_model_id == warm_model_id
+        if self._summarization_model is None:
+            return False
         return comp_provider == warm_provider and comp_model_id == warm_model_id
 
     def _build_warm_prefix_messages(
@@ -619,11 +718,14 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         warm_prefix: Mapping[str, Any],
         timeout_seconds: Optional[float] = None,
     ) -> tuple[StructuredConversationSynopsis, int]:
-        base_model = current_summary_model() or self._summarization_model
+        base_model = self._warm_model_for_prefix(warm_prefix)
         if base_model is None:
             raise RuntimeError("LLM summarization model is not available.")
 
-        cache_config = warm_prefix.get("cache_config")
+        cache_config = warm_compaction_cache_config(
+            warm_prefix.get("cache_config"),
+            model=base_model,
+        )
         raw_sys_str = warm_prefix.get("system_prompt")
         raw_sys_blocks = warm_prefix.get("system_prompt_content")
         # Mirror Strands' split_system_prompt so both string-only providers (OpenAI)
@@ -757,6 +859,56 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             raise RuntimeError("LLM compactor did not return structured output.")
         return structured_output
 
+    def _run_cold_compaction_with_transient_retry(
+        self,
+        *,
+        bounded_existing: Dict[str, Any],
+        prior_checkpoint: StructuredTopicCheckpoint,
+        turns: List[Dict[str, Any]],
+        remaining_timeout: Callable[[], Optional[float]],
+    ) -> StructuredConversationSynopsis:
+        rem_cold = remaining_timeout()
+        if rem_cold is not None and rem_cold <= 0:
+            raise TimeoutError("Compaction deadline expired before cold LLM attempt.")
+        try:
+            return self._run_cold_compaction(
+                bounded_existing=bounded_existing,
+                prior_checkpoint=prior_checkpoint,
+                turns=turns,
+                timeout_seconds=rem_cold,
+            )
+        except Exception as exc:
+            if not _is_transient_cold_compaction_error(exc):
+                raise
+            rem_after = remaining_timeout()
+            backoff = _cold_compaction_retry_backoff(rem_after)
+            if backoff is None:
+                raise
+            classification = classify_provider_error(exc)
+            self.logger.warning(
+                "Cold LLM compaction hit a transient provider error; retrying once after %.2fs. "
+                "event=cold_compaction_transient_retry backoff_seconds=%.2f "
+                "overload=%s connectivity=%s status_code=%s error_type=%s error=%s",
+                backoff,
+                backoff,
+                classification.overload,
+                classification.connectivity,
+                classification.status_code,
+                type(exc).__name__,
+                exc,
+            )
+            if backoff > 0:
+                _sleep_for_retry(backoff)
+            rem_retry = remaining_timeout()
+            if rem_retry is not None and rem_retry <= 0:
+                raise TimeoutError("Compaction deadline expired before cold LLM retry.") from exc
+            return self._run_cold_compaction(
+                bounded_existing=bounded_existing,
+                prior_checkpoint=prior_checkpoint,
+                turns=turns,
+                timeout_seconds=rem_retry,
+            )
+
     def _compact_batch(
         self,
         *,
@@ -829,6 +981,12 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                         "event=warm_compaction_attempted_tool_call_fallback_cold error=%s",
                         exc,
                     )
+                except _WarmCompactionTruncatedError as exc:
+                    self.logger.warning(
+                        "Warm compaction output reached max_tokens and was truncated; falling back to cold LLM compaction. "
+                        "event=warm_compaction_truncated_max_tokens error=%s",
+                        exc,
+                    )
                 except Exception as exc:
                     self.logger.warning(
                         "Prefix-matched warm compaction failed; falling back to cold LLM compaction. "
@@ -837,14 +995,11 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                     )
 
         try:
-            rem_cold = _remaining_timeout()
-            if rem_cold is not None and rem_cold <= 0:
-                raise TimeoutError("Compaction deadline expired before cold LLM attempt.")
-            structured_output = self._run_cold_compaction(
+            structured_output = self._run_cold_compaction_with_transient_retry(
                 bounded_existing=bounded_existing,
                 prior_checkpoint=prior_checkpoint,
                 turns=turns,
-                timeout_seconds=rem_cold,
+                remaining_timeout=_remaining_timeout,
             )
             return self._finalize_llm_structured_output(
                 structured_output=structured_output,

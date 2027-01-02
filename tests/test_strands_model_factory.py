@@ -471,3 +471,214 @@ def test_native_anthropic_model_streams_with_signed_context_key_binding_and_no_f
             _CALL_KEYS.reset(token)
 
     asyncio.run(_run())
+
+
+def test_native_gemini_maps_reasoning_effort_and_validates_generate_content_config() -> None:
+    """Gemini never receives raw reasoning_effort and maps it to valid GenerateContentConfig thinking_config."""
+    import google.genai.types as genai_types
+    from custom_agents.strands_model_factory import _chat_model_params
+    from default_values import LLM_DEFAULTS
+
+    keys = env_model_keys("AIza-test-key", env_var="GEMINI_API_KEY")
+    default_effort = LLM_DEFAULTS.reasoning_effort.value
+    default_temp = LLM_DEFAULTS.temperature.value
+    default_max_tokens = LLM_DEFAULTS.max_output_tokens.value
+
+    cases = [
+        # (model_id, effort, disable_reasoning, expected_thinking_config)
+        ("gemini-2.5-pro", default_effort, False, {"thinking_budget": 2048}),
+        ("gemini-2.5-flash", default_effort, False, {"thinking_budget": 2048}),
+        ("gemini-2.5-flash-lite", default_effort, False, {"thinking_budget": 2048}),
+        ("gemini-2.5-flash", "high", False, {"thinking_budget": 8192}),
+        ("gemini-2.5-flash", "none", False, {"thinking_budget": 0}),
+        ("gemini-2.5-flash-lite", default_effort, True, {"thinking_budget": 0}),
+        ("gemini-2.5-pro", "none", False, None),
+        ("gemini-3-pro-preview", default_effort, False, {"thinking_level": "MEDIUM"}),
+        ("gemini-3-flash-preview", default_effort, False, {"thinking_level": "MEDIUM"}),
+        ("gemini-3-flash-preview", "minimal", False, {"thinking_level": "MINIMAL"}),
+        ("gemini-3-pro-preview", "minimal", False, {"thinking_level": "LOW"}),
+        ("gemini-3.1-pro-preview", "max", False, {"thinking_level": "HIGH"}),
+        ("gemini-4-neon", "high", False, {"thinking_level": "HIGH"}),
+        ("gemini-3-pro-preview", "none", False, None),
+        ("gemini-2.0-flash", default_effort, False, None),
+        ("gemini-1.5-pro", default_effort, False, None),
+    ]
+
+    for model_id, effort, disable_reasoning, expected_thinking in cases:
+        cfg = StrandsModelFactoryConfig(
+            provider="gemini",
+            model_id=model_id,
+            temperature=default_temp,
+            reasoning_effort=effort,
+            max_output_tokens=default_max_tokens,
+            disable_reasoning=disable_reasoning,
+            model_keys=keys,
+        )
+        model = build_strands_model(cfg)
+        params = model.config["params"]
+        assert "reasoning_effort" not in params
+        assert "reasoning_effort" not in _chat_model_params(cfg, provider="gemini")
+        assert params.get("temperature") == default_temp
+        assert params.get("max_output_tokens") == default_max_tokens
+        if expected_thinking is None:
+            assert "thinking_config" not in params
+        else:
+            assert params["thinking_config"] == expected_thinking
+
+        # Must validate directly against google.genai.types.GenerateContentConfig!
+        validated = genai_types.GenerateContentConfig(**params)
+        assert validated.max_output_tokens == default_max_tokens
+        if expected_thinking is None:
+            assert validated.thinking_config is None
+        else:
+            assert validated.thinking_config is not None
+
+
+def test_native_anthropic_reasoning_effort_and_temperature_rules(caplog) -> None:
+    """Anthropic honors reasoning_effort for adaptive/budget models and passes temperature only when valid."""
+    import logging
+    from custom_agents.model_keys import ResolvedKey, _CALL_KEYS
+    from custom_messages.contracts.model_keys_v1 import KeySource
+
+    keys = env_model_keys("sk-ant-test", env_var="ANTHROPIC_API_KEY")
+    token = _CALL_KEYS.set(
+        {
+            "https://api.anthropic.com": ResolvedKey(
+                "https://api.anthropic.com", "sk-ant-format-call", KeySource.STORED
+            )
+        }
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="custom_agents.strands_model_factory"):
+            # 1. Adaptive model (Claude 4.6) at default UA settings: thinking + output_config, temperature omitted.
+            sonnet_46 = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-sonnet-4-6",
+                    temperature=0.0,
+                    reasoning_effort="medium",
+                    max_output_tokens=16384,
+                    model_keys=keys,
+                )
+            )
+            req_46 = sonnet_46.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert req_46["thinking"] == {"type": "adaptive", "display": "summarized"}
+            assert req_46["output_config"] == {"effort": "medium"}
+            assert "temperature" not in req_46
+            assert "temperature" not in (req_46.get("extra_body") or {})
+
+            # 2. Claude 4.7 accepts xhigh; Claude 4.6 maps xhigh -> high.
+            opus_47 = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-opus-4-7",
+                    reasoning_effort="xhigh",
+                    model_keys=keys,
+                )
+            )
+            req_47 = opus_47.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert req_47["thinking"] == {"type": "adaptive", "display": "summarized"}
+            assert req_47["output_config"] == {"effort": "xhigh"}
+
+            sonnet_46_xhigh = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-sonnet-4-6",
+                    reasoning_effort="xhigh",
+                    model_keys=keys,
+                )
+            )
+            req_46_xhigh = sonnet_46_xhigh.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert req_46_xhigh["output_config"] == {"effort": "high"}
+
+            # 3. Budget-based model (Claude 4.5): thinking enabled with budget_tokens, temperature omitted.
+            sonnet_45 = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-sonnet-4-5-20250929",
+                    temperature=0.0,
+                    reasoning_effort="medium",
+                    max_output_tokens=4096,
+                    model_keys=keys,
+                )
+            )
+            req_45 = sonnet_45.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert req_45["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+            assert "output_config" not in req_45
+            assert "temperature" not in req_45
+            assert "temperature" not in (req_45.get("extra_body") or {})
+
+            # Budget is clamped strictly below max_tokens, and omitted when max_tokens <= 1024.
+            clamped_45 = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-sonnet-4-5",
+                    reasoning_effort="high",
+                    max_output_tokens=2048,
+                    model_keys=keys,
+                )
+            )
+            req_clamped = clamped_45.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert req_clamped["thinking"] == {"type": "enabled", "budget_tokens": 2047}
+
+            tiny_45 = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-sonnet-4-5",
+                    reasoning_effort="medium",
+                    temperature=0.2,
+                    max_output_tokens=1024,
+                    model_keys=keys,
+                )
+            )
+            req_tiny = tiny_45.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert "thinking" not in req_tiny
+            assert req_tiny["extra_body"]["temperature"] == 0.2
+
+            # 4. Non-thinking legacy model (Claude 3.5 Haiku): no thinking/output_config, temperature works cleanly.
+            haiku_35 = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-3-5-haiku-20241022",
+                    temperature=0.1,
+                    reasoning_effort="medium",
+                    model_keys=keys,
+                )
+            )
+            req_haiku_35 = haiku_35.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert "thinking" not in req_haiku_35
+            assert "output_config" not in req_haiku_35
+            assert req_haiku_35["extra_body"]["temperature"] == 0.1
+            assert haiku_35.client.default_headers["anthropic-version"] == "2023-06-01"
+
+            # 5. Disabled thinking: <=4.6 honors temperature, >=4.7 omits temperature.
+            disabled_46 = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-sonnet-4-6",
+                    temperature=0.2,
+                    disable_reasoning=True,
+                    model_keys=keys,
+                )
+            )
+            req_dis_46 = disabled_46.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert req_dis_46["thinking"] == {"type": "disabled"}
+            assert req_dis_46["extra_body"]["temperature"] == 0.2
+
+            disabled_47 = build_strands_model(
+                StrandsModelFactoryConfig(
+                    provider="anthropic",
+                    model_id="claude-opus-4-7",
+                    temperature=0.2,
+                    disable_reasoning=True,
+                    model_keys=keys,
+                )
+            )
+            req_dis_47 = disabled_47.format_request(_PROBE_MESSAGES, [_PROBE_TOOL], "Use tools.")
+            assert req_dis_47["thinking"] == {"type": "disabled"}
+            assert "temperature" not in (req_dis_47.get("extra_body") or {})
+    finally:
+        _CALL_KEYS.reset(token)
+
+    assert "reason=incompatible_with_anthropic_thinking" in caplog.text
+    assert "reason=unsupported_anthropic_model" in caplog.text
