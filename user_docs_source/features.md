@@ -191,7 +191,9 @@ private chat it uses every memory normally.
   you can see that message. If the mark is right, there is nothing to do.
 - To decide yourself, use **Keep sensitive** or **Fine to mention** in
   **Settings → Memories**, or send `/usermem mark <number> sensitive` or
-  `/usermem mark <number> ordinary`. Agents never change a mark you set.
+  `/usermem mark <number> ordinary`. Agents never overrule a mark you set. If an
+  agent rewrites a memory you called fine to mention, the new text is reviewed
+  again.
 - You can also tell the assistant, for example "Treat anything about the house
   sale as sensitive." It then marks what it already knows about the subject and
   what it learns later. This is also how you change the mark of a topic the

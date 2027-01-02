@@ -49,9 +49,10 @@ from ua_kernel.memory_sensitivity import (
     PersonChoseMarkError,
     SensitivityMark,
     checked_mark,
+    mark_refusal,
     merged_mark,
     next_mark,
-    person_chose,
+    only_the_person_may,
 )
 from storage.config import StorageSettings
 from storage.conversation_repository import (
@@ -2807,9 +2808,9 @@ class DreamTopicRepository(DualBackendStore):
                 conn.commit()
                 return None
             topic = _row_to_topic(row)
-            if person_chose(topic.sensitivity_mark, requested, set_by=set_by):
+            if only_the_person_may(topic.sensitivity_mark, requested, set_by=set_by):
                 conn.rollback()
-                raise PersonChoseMarkError(f"The person marked this topic {topic.sensitivity}. Only they can change that.")
+                raise PersonChoseMarkError(f"Topic {resolved_id}: {mark_refusal(topic.sensitivity_mark)}")
             if requested == ORDINARY and set_by != SET_BY_PERSON and topic.external_content_tainted:
                 conn.rollback()
                 raise PersonChoseMarkError(
@@ -3894,10 +3895,10 @@ class DreamTopicRepository(DualBackendStore):
                 if rebuilt_summary_text is not None:
                     next_touches = 0
                     next_needs_resynth = False
-                # An agent's "ordinary" was about the topic without this decision or open loop: review it
-                # again. The person's own choice is about the topic, so it stands.
+                # An agent's "ordinary" was about the topic without this episode: review it again.
+                # The person's own choice is about the topic, so it stands.
                 kept_mark = existing_topic.sensitivity_mark
-                if kept_mark == SensitivityMark(ORDINARY, SET_BY_AGENT) and (decision_changed or open_loops_changed):
+                if kept_mark == SensitivityMark(ORDINARY, SET_BY_AGENT):
                     kept_mark = UNREVIEWED
                 new_emb = existing_topic.card_embedding if card_embedding is ... else card_embedding
                 new_scale = existing_topic.card_embedding_scale if card_embedding_scale is ... else card_embedding_scale

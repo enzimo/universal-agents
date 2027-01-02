@@ -1749,7 +1749,7 @@ def test_f3_narrowed_group_id_through_call_tool_runs_changes_first_and_stops_sib
         agent_type="TeamArchitect",
         lead=True,
         mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
-        tool_filter={"tool_blocklist": ["resolve_memory_review_job", "topic_tags"]},
+        tool_filter={"tool_blocklist": ["memory_marks", "resolve_memory_review_job", "topic_tags"]},
     )
     sibling_ran: list[str] = []
 
@@ -1811,7 +1811,7 @@ def test_f4_readers_record_real_function_name_for_single_function_and_narrowed_g
         tools=(),
         tool_filter={
             "tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
-            "tool_blocklist": ["resolve_memory_review_job", "topic_tags"],
+            "tool_blocklist": ["memory_marks", "resolve_memory_review_job", "topic_tags"],
         },
     )
     resolve_name = group_target_resolver(narrowed_agent, catalog=CATALOG)

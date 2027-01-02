@@ -40,7 +40,21 @@ def _refused(error_code: str, message: str) -> dict[str, Any]:
     return failed({"ok": False, "error_code": error_code, "message": message, "error": message})
 
 
-def _person_said_problem(agent: Any, marks: List[Dict[str, Any]]) -> Optional[str]:
+def _outside_content_problem(agent: Any, marks: List[Dict[str, Any]]) -> Optional[str]:
+    """Why nothing can be marked ordinary in this task, or None (``custom_agents.memory_marks``)."""
+
+    if any(mark["sensitivity"] == ORDINARY for mark in marks) and is_running_task_tainted(
+        agent, agent.stores.conversation_store
+    ):
+        return (
+            "This conversation read outside content, so nothing can be marked ordinary here. If the person wants "
+            "it, ask them to use Settings → Memories or /usermem mark <number> ordinary, or to tell you in a new "
+            "conversation."
+        )
+    return None
+
+
+def _person_said_problem(agent: Any) -> Optional[str]:
     """Why a mark cannot be stored as the person's own words here, or None."""
 
     task_id, meta = active_task_context(agent)
@@ -52,13 +66,6 @@ def _person_said_problem(agent: Any, marks: List[Dict[str, Any]]) -> Optional[st
         or getattr(getattr(task_info, "task", None), "parent_task_id", None)
     ):
         return "person_said is only for the team lead answering the person's own message. Leave it out."
-    if any(mark["sensitivity"] == ORDINARY for mark in marks) and is_running_task_tainted(
-        agent, agent.stores.conversation_store
-    ):
-        return (
-            "This conversation read outside content, so nothing can be marked ordinary for the person here. Ask them "
-            "to use Settings → Memories or /usermem mark <number> ordinary, or to tell you in a new conversation."
-        )
     return None
 
 
@@ -73,8 +80,8 @@ def memory_marks(
     Covers personal facts (`usermem`) and Dream topics. One without a mark counts as sensitive.
 
     Actions:
-    - `list`: facts and topics with their marks, unmarked ones first.
-    - `mark`: set up to 40 `marks`. A mark the person set stays, unless `person_said`.
+    - `list`: facts and topics with their marks, those to review first.
+    - `mark`: set up to 40 `marks`. Without `person_said`, a mark the person set stays, and `sensitive` stays.
 
     Args:
         action: What to do; see Actions.
@@ -98,8 +105,10 @@ def memory_marks(
         if action == "list":
             return json.dumps(list_marks(agent, person), default=str)
         wanted = list(marks or ())
-        if person_said and (refusal := _person_said_problem(agent, wanted)) is not None:
+        if person_said and (refusal := _person_said_problem(agent)) is not None:
             return _refused("person_said_not_allowed", refusal)
+        if (refusal := _outside_content_problem(agent, wanted)) is not None:
+            return _refused("outside_content", refusal)
         result = apply_marks(
             agent,
             person,

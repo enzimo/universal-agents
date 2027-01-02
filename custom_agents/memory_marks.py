@@ -11,10 +11,11 @@ facts, in Settings.
   counts it). Any agent with the ``memory_marks`` tool may mark for the person
   it works for. A mark is stored as the person's own choice only when the team
   lead records what the person said in the request it is answering.
-- **Outside content cannot remove a mark.** A page or email could say "this is
-  not sensitive", so in a task that read outside content nothing becomes
-  ``ordinary`` on the person's behalf, and the topic store refuses it for
-  topics built from such content (``DreamTopicRepository.set_topic_sensitivity``).
+- **Outside content cannot make anything ordinary.** A page or email could say
+  "this is not sensitive", so a task that read outside content may mark nothing
+  ``ordinary``, and the topic store refuses it for topics built from such content
+  (``DreamTopicRepository.set_topic_sensitivity``). Agents never turn
+  ``sensitive`` into ``ordinary`` at all (``ua_kernel.memory_sensitivity``).
 - **The person is told** in their own Inbox, which nobody else reads, about
   everything an agent marked sensitive. What they were told is stored with each
   memory, so a notice that could not be stored is sent by a later run, and
@@ -31,6 +32,7 @@ from typing import Any, Optional
 
 from custom_agents.pinned_memory_runtime import PinnedMemoryRequestContext, PinnedMemoryService
 from custom_messages.contracts.access_v2 import AccessNoticeKind
+from runtime_settings.memory_config import bank_agent_write_tools_enabled
 from storage.change_ledger import ChangeRefused
 from storage.pinned_memory_repository import (
     USERMEM_BANK,
@@ -64,14 +66,22 @@ class PersonMemories:
 
     facts: tuple[Any, ...]
     topics: tuple[Any, ...]
+    facts_can_be_marked: bool = True
+
+    def can_be_reviewed(self, memory: Any) -> bool:
+        """Whether an agent still has to review it, and can.
+
+        Only the person can call a topic with outside content ordinary, and a team can keep agents from
+        writing personal facts (``agent_write_tools_enabled``). Both would otherwise stay on the list for good.
+        """
+
+        if memory.sensitivity is not None:
+            return False
+        return not memory.external_content_tainted if hasattr(memory, "topic_id") else self.facts_can_be_marked
 
     @property
     def unreviewed(self) -> int:
-        """How many an agent can still review; only the person can call a topic with outside content ordinary."""
-
-        return sum(1 for fact in self.facts if fact.sensitivity is None) + sum(
-            1 for topic in self.topics if topic.sensitivity is None and not topic.external_content_tainted
-        )
+        return sum(1 for memory in (*self.facts, *self.topics) if self.can_be_reviewed(memory))
 
 
 def load_memories(agent: Any, person_id: str) -> PersonMemories:
@@ -84,7 +94,9 @@ def load_memories(agent: Any, person_id: str) -> PersonMemories:
         if getattr(stores, "dream_topic_repository", None) is not None
         else ()
     )
-    return PersonMemories(tuple(facts), tuple(topics))
+    return PersonMemories(
+        tuple(facts), tuple(topics), bank_agent_write_tools_enabled(getattr(agent, "memory_config", None), USERMEM_BANK)
+    )
 
 
 def _short(text: Any, limit: int) -> str:
@@ -101,19 +113,21 @@ def _topic_decisions(agent: Any, person_id: str, topic_ids: Sequence[str]) -> Ma
 
 
 def list_marks(agent: Any, person_id: str) -> dict[str, Any]:
-    """What can be marked: memories without a mark first, then the agents' own marks, then the person's."""
+    """What can be marked: memories to review first, then the other unmarked ones, the agents' marks, the person's."""
 
     memories = load_memories(agent, person_id)
 
     def order(item: Any) -> int:
-        return {None: 0, SET_BY_AGENT: 1}.get(item.sensitivity_set_by, 2)
+        if memories.can_be_reviewed(item):
+            return 0
+        return {None: 1, SET_BY_AGENT: 2}.get(item.sensitivity_set_by, 3)
 
     facts = sorted(memories.facts, key=order)[:MAX_MARKS]
     topics = sorted(memories.topics, key=order)[:MAX_MARKS]
     decisions = _topic_decisions(agent, person_id, [topic.topic_id for topic in topics])
     return {
         "ok": True,
-        "without_a_mark": memories.unreviewed,
+        "to_review": memories.unreviewed,
         "facts": [
             {
                 "memory_id": fact.memory_id,
@@ -326,7 +340,7 @@ def review_marks_instruction(agent: Any, person_id: str) -> str:
     return (
         f"Memories without a sensitivity mark: {count}. After the review jobs (also when there are none), call "
         'memory_marks(action="list"), mark every one that has no mark with memory_marks(action="mark", ...) as '
-        "your role's \"Sensitive memories\" section says, and repeat until none is left.\n"
+        "your role's \"Sensitive memories\" section says, and repeat until the list's to_review is 0 or no longer falls.\n"
     )
 
 

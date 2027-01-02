@@ -2314,7 +2314,8 @@ A person's own facts (`usermem`) can be marked for such chats. `sensitivity` on
 `memory.create` and `memory.replace` is `sensitive` (never mention it where others read the
 reply) or `ordinary`; `invalid_request` for team facts (`coremem`). Replies carry a fact's
 `sensitivity` and `marked_by`, and leave out both while nobody has reviewed the fact, which
-then counts as sensitive. An agent never changes a mark a person set.
+then counts as sensitive. An agent never changes a mark a person set; new `fact_text` from
+an agent clears an `ordinary` mark, because it was about the earlier text.
 
 ## Versions
 

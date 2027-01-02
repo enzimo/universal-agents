@@ -2,7 +2,9 @@
 
 A personal fact (usermem) or Dream topic is ``sensitive``, ``ordinary`` or not
 reviewed yet (None). Agents propose the mark from common sense, the person
-confirms or changes it, and an agent never changes a mark the person set.
+confirms or changes it. An agent never changes a mark the person set, and never
+turns ``sensitive`` into ``ordinary``: only the person can say that something
+private may be mentioned.
 
 Why a mark and a rule instead of leaving sensitive memories out of group chats:
 in tests, an agent that could not see a limit broke it (it offered a sugary
@@ -64,7 +66,7 @@ UNREVIEWED = SensitivityMark()
 
 
 class PersonChoseMarkError(ValueError):
-    """An agent tried to change a mark the person set; nothing was changed."""
+    """An agent tried to change a mark only the person may change; nothing was changed."""
 
 
 def checked_mark(value: Optional[str]) -> Optional[str]:
@@ -94,27 +96,33 @@ def next_mark(
     """The mark after a change to a memory.
 
     ``ordinary`` was decided about the words the memory had, so new words need a
-    new review; ``sensitive`` stays. An agent's request never replaces a mark the
-    person set (the caller reports it with ``person_chose``).
+    new review, unless the person both chose the mark and wrote the new words;
+    ``sensitive`` stays. ``set_by`` is who makes the change. A request only the
+    person may make is ignored here; the caller reports it with ``only_the_person_may``.
     """
 
-    kept = UNREVIEWED if content_changed and current.value == ORDINARY else current
-    if requested is None or person_chose(kept, requested, set_by=set_by):
+    persons_own = current.set_by == SET_BY_PERSON and set_by == SET_BY_PERSON
+    kept = UNREVIEWED if content_changed and current.value == ORDINARY and not persons_own else current
+    if requested is None or only_the_person_may(kept, requested, set_by=set_by):
         return kept
     if set_by == SET_BY_AGENT and kept.value == requested:
         return kept
     return SensitivityMark(requested, set_by)
 
 
-def person_chose(current: SensitivityMark, requested: Optional[str], *, set_by: str) -> bool:
-    """Whether ``requested`` would replace the person's own, different choice with an agent's."""
+def only_the_person_may(current: SensitivityMark, requested: Optional[str], *, set_by: str) -> bool:
+    """Whether an agent asks for a mark that only the person may set (module docstring)."""
 
-    return (
-        requested is not None
-        and set_by != SET_BY_PERSON
-        and current.set_by == SET_BY_PERSON
-        and current.value != requested
-    )
+    if requested is None or requested == current.value or set_by == SET_BY_PERSON:
+        return False
+    return current.set_by == SET_BY_PERSON or current.value == SENSITIVE
+
+
+def mark_refusal(current: SensitivityMark) -> str:
+    """Why an agent's request was refused, for the agent."""
+
+    who = "The person marked it" if current.set_by == SET_BY_PERSON else "It is marked"
+    return f"{who} {current.value}. Only the person can change that."
 
 
 def merged_mark(first: SensitivityMark, second: SensitivityMark) -> SensitivityMark:

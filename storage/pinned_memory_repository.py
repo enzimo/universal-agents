@@ -51,7 +51,8 @@ Rules, all checked inside one write transaction:
 - **A personal fact can be marked sensitive** (``ua_kernel.memory_sensitivity``).
   The mark is one of the fact's fields: changing it is a replace, with an event
   and a new version. An agent never replaces a mark the person set, in a replace
-  or an undo. New fact text needs a new review unless the fact is sensitive.
+  or an undo, and never turns sensitive into ordinary. New fact text needs a new
+  review unless the fact is sensitive or the person wrote it and chose the mark.
   The columns stay empty until somebody reviews the fact, which is also how
   facts from releases before the mark read.
 """
@@ -81,8 +82,9 @@ from ua_kernel.memory_sensitivity import (
     PersonChoseMarkError,
     SensitivityMark,
     checked_mark,
+    mark_refusal,
     next_mark,
-    person_chose,
+    only_the_person_may,
 )
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST
 from custom_messages.enums import ChangeRefusal
@@ -1379,7 +1381,9 @@ class _RelationalPinnedMemoryRepository:
         by_person = undo.writer.writer.kind is ChangeWriterKind.PERSON
         if changed_here and now_mark == saved_mark and (by_person or now_mark.set_by != SET_BY_PERSON):
             return {column: before.get(column) for column in _SENSITIVITY_COLUMNS}
-        kept = next_mark(now_mark, None, set_by=SET_BY_AGENT, content_changed=text_changed)
+        kept = next_mark(
+            now_mark, None, set_by=SET_BY_PERSON if by_person else SET_BY_AGENT, content_changed=text_changed
+        )
         return _mark_columns(kept, previous=current)
 
     def _undo_removal(self, undo: "_Undo") -> dict[str, Any]:
@@ -1750,10 +1754,8 @@ class _RelationalPinnedMemoryRepository:
                 if clear_invalid_after_utc
                 else invalid_after_utc if invalid_after_utc is not None else row["invalid_after_utc"]
             )
-            if only_marks and person_chose(_stored_mark(before), requested_mark, set_by=sensitivity_set_by):
-                raise PersonChoseMarkError(
-                    f"The person marked {bank} #{memory_id} as {before['sensitivity']}. Only they can change that."
-                )
+            if only_marks and only_the_person_may(_stored_mark(before), requested_mark, set_by=sensitivity_set_by):
+                raise PersonChoseMarkError(f"{bank} #{memory_id}: {mark_refusal(_stored_mark(before))}")
             mark_columns = _mark_columns(
                 next_mark(
                     _stored_mark(before),

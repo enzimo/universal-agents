@@ -1835,12 +1835,13 @@ plus task history:
     - *Marks:* agents propose them with `memory(action="create", sensitivity=...)`
       and `memory_marks` (`custom_agents/memory_marks.py`), people set them in
       Settings, with `/usermem mark`, or by telling the team lead
-      (`person_said`, refused outside the person's own message, and for
-      `ordinary` when the task read outside content). The stores enforce that an
-      agent's replace or undo never changes the person's mark. A mark is a field
-      of the fact, so changing it is an ordinary replace with an event and a new
-      version. New fact text, or a new decision or open loop in a topic an agent
-      called `ordinary`, sends the memory back to review.
+      (`person_said`, refused outside the person's own message). A task that read
+      outside content marks nothing `ordinary`. The stores enforce that an agent
+      never changes the person's mark and never turns `sensitive` into
+      `ordinary`. A mark is a field of the fact, so changing it is an ordinary
+      replace with an event and a new version. `ordinary` was decided about the
+      words a memory had: an agent's new text for a fact, or a new episode in a
+      topic an agent called `ordinary`, sends the memory back to review.
     - *Review:* Dream sorts topics without a model, so it cannot judge them.
       Each of a person's memory review runs counts what has no mark and asks
       MemReviewAgent to mark it.

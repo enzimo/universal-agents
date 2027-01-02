@@ -63,6 +63,7 @@ from custom_agents.turn_provenance import (
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.enums import ChangeRefusal
 from custom_tools.action_inputs import actions, input_problem
+from ua_kernel.memory_sensitivity import ORDINARY
 from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._memory_marks import memory_marks
 from custom_tools.providers._user_scope import (
@@ -1131,6 +1132,10 @@ def memory(
                 return _refuse_memory(action, bank, memory_id, reason, message, agent=agent)
             if action == "clear_summary":
                 summary_review_job_id = str(review_job_id or "").strip() or None
+        if sensitivity == ORDINARY and is_running_task_tainted(agent, agent.stores.conversation_store):
+            # Outside content could ask for it, so the fact waits for a review (custom_agents.memory_marks).
+            logger.info("Left a new fact unmarked: the task read outside content. event=memory_mark_left_for_review")
+            sensitivity = None
         command = PinnedMemoryCommand(
             bank=bank,
             action=action,

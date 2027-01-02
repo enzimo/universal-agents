@@ -1,6 +1,6 @@
 """Sensitive memories: the mark, who may change it, what the prompt shows, and telling the person.
 
-Real stores throughout (SQLite here; the same store code runs on PostgreSQL): personal facts
+Real stores throughout (SQLite, and PostgreSQL in the live tests): personal facts
 (``storage.pinned_memory_repository``), Dream topics (``storage.dream_topic_repository``), the
 ``memory_marks`` tool and the Inbox notice. What a model does with the marks was measured
 separately (ua-architecture, ``research/2027-01-01-memory-use``).
@@ -48,6 +48,7 @@ from storage.pinned_memory_repository import PinnedMemoryInputError, create_pinn
 from tests.test_dream_topic_repository import (
     ALICE,
     TEAM as DREAM_TEAM,
+    _postgres_storage,
     _seed_conversation_with_turns,
     _seed_topic_for_test,
 )
@@ -72,9 +73,17 @@ PERSON = MemoryWriter("team_a", ChangeWriter(ChangeWriterKind.PERSON, person_id=
 AGENT = MemoryWriter.system("team_a")
 
 
-@pytest.fixture
-def settings(tmp_path: Path):
+def _sqlite(tmp_path: Path):
     return resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "task_history.db")}})
+
+
+@pytest.fixture(params=["sqlite", pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres])])
+def settings(request, tmp_path: Path):
+    if request.param == "sqlite":
+        yield _sqlite(tmp_path)
+    else:
+        with _postgres_storage() as postgres:
+            yield postgres
 
 
 @pytest.fixture
@@ -100,10 +109,13 @@ def _mark_of(facts, memory_id: int = 1) -> tuple[str | None, str | None]:
 # -- the rules ------------------------------------------------------------------------
 
 
-def test_new_words_need_a_new_review_unless_the_memory_is_sensitive() -> None:
-    for value, kept in (("ordinary", None), ("sensitive", "sensitive")):
-        for by in ("person", "agent"):
-            assert next_mark(SensitivityMark(value, by), None, set_by="agent", content_changed=True).value == kept
+@pytest.mark.parametrize("value", ["ordinary", "sensitive"])
+@pytest.mark.parametrize("marked_by", ["person", "agent"])
+@pytest.mark.parametrize("editor", ["person", "agent"])
+def test_new_words_need_a_new_review_unless_sensitive_or_the_persons_own(value, marked_by, editor) -> None:
+    kept = value == "sensitive" or marked_by == editor == "person"
+    after = next_mark(SensitivityMark(value, marked_by), None, set_by=editor, content_changed=True)
+    assert after.value == (value if kept else None)
 
 
 def test_two_memories_joined_keep_the_more_careful_mark() -> None:
@@ -126,6 +138,9 @@ def test_an_agent_never_changes_the_persons_mark(facts) -> None:
     # An edit that also names a mark saves the edit and leaves the person's mark.
     _change(facts, sensitivity="sensitive", tags=["health"])
     assert _mark_of(facts) == ("ordinary", "person")
+    with pytest.raises(PersonChoseMarkError):
+        _fact(facts, "Has a debt.", sensitivity="sensitive")
+        _change(facts, 2, sensitivity="ordinary")  # Only the person says that something private may be mentioned.
     # The same mark from an agent does not take the person's choice over either.
     _change(facts, sensitivity="ordinary")
     assert _mark_of(facts) == ("ordinary", "person")
@@ -160,7 +175,9 @@ def test_team_facts_have_no_mark(facts) -> None:
         facts.create_coremem(team_id="team_a", fact_text="X", capacity=5, writer=AGENT, sensitivity="sensitive")
 
 
-def test_stores_from_an_earlier_release_gain_the_mark_and_keep_everything(settings, facts, tmp_path) -> None:
+def test_stores_from_an_earlier_release_gain_the_mark_and_keep_everything(tmp_path) -> None:
+    settings = _sqlite(tmp_path)  # PostgreSQL: scripts/run_tests.sh upgrade-postgres
+    facts = create_pinned_memory_repository(settings)
     topics = create_dream_topic_repository(settings)
     topic = _seed_topic_for_test(settings, tmp_path / "art", topics, owner=ALICE, title="Garden plans")
     _fact(facts, "Likes jazz.")
@@ -218,8 +235,9 @@ def test_topic_marks_follow_the_same_rules(settings, tmp_path) -> None:
     assert (merged.sensitivity, merged.sensitivity_set_by) == ("sensitive", "person")
 
 
+@pytest.mark.parametrize("decided", [True, False])
 @pytest.mark.parametrize(("by", "after"), [("agent", None), ("person", "ordinary")])
-def test_a_new_decision_sends_an_agents_ordinary_topic_back_to_review(settings, tmp_path, by, after) -> None:
+def test_a_new_episode_sends_an_agents_ordinary_topic_back_to_review(settings, tmp_path, by, after, decided) -> None:
     topics = create_dream_topic_repository(settings)
     topic = _seed_topic_for_test(settings, tmp_path / "art", topics, owner=ALICE, title="Weekend plans")
     _set(topics, topic.topic_id, "ordinary", by)
@@ -229,7 +247,7 @@ def test_a_new_decision_sends_an_agents_ordinary_topic_back_to_review(settings, 
         episode_title="Weekend plans", episode_summary="More.",
         decisions=[DreamDecisionMutation(decision_key="trip", decision_text="See the clinic on Saturday",
                                          source_conversation_id="conv_new", source_turn_index=1,
-                                         valid_from_utc="2026-12-20T00:00:00+00:00")],
+                                         valid_from_utc="2026-12-20T00:00:00+00:00")] if decided else [],
     )
     assert topics.get_topic(team_id=DREAM_TEAM, owner_scope_key=ALICE, topic_id=topic.topic_id).sensitivity == after
 
@@ -291,15 +309,15 @@ def test_a_newly_sensitive_memory_replaces_the_frozen_prompt(facts, settings, tm
 
     _change(facts, sensitivity="sensitive")
     assert _diff(frozen, _snapshot(facts, [topic]))[0] == "memory_marked_sensitive:usermem"
-    _change(facts, sensitivity="ordinary")
+    _change(facts, writer=PERSON, by="person", sensitivity="ordinary")
     marked = _set(topics, topic.topic_id, "sensitive")
     assert _diff(frozen, _snapshot(facts, [marked]))[0] == "dream_topic_marked_sensitive"
     assert f"[{topic.topic_id}] [sensitive] House sale" in render_layer2_snapshot(_snapshot(facts, [marked]))
 
     # The other way round nothing private is at stake, so the prompt keeps its cache and gets a delta.
-    _change(facts, sensitivity="sensitive")
+    _change(facts, writer=PERSON, by="person", sensitivity="sensitive")
     sensitive = _snapshot(facts, [marked])
-    _change(facts, sensitivity="ordinary")
+    _change(facts, writer=PERSON, by="person", sensitivity="ordinary")
     reason, changes = _diff(sensitive, _snapshot(facts, [topic]))
     assert reason is None and [change["line"][:16] for change in changes if change["kind"] == "fact"] == ["[1] Has diabetes"]
 
@@ -409,7 +427,7 @@ def test_an_agents_marks_are_listed_applied_and_told_once(lead, tmp_path) -> Non
     call(memory, action="create", bank="usermem", fact_text="Has diabetes.")
     call(memory, action="create", bank="usermem", fact_text="Likes jazz.", sensitivity="ordinary")
     listed = call(memory_marks, action="list")
-    assert listed["without_a_mark"] == 2 and listed["facts"][0]["text"] == "Has diabetes."
+    assert listed["to_review"] == 2 and listed["facts"][0]["text"] == "Has diabetes."
     assert "Memories without a sensitivity mark: 2" in marks_runtime.review_marks_instruction(lead, "usr_a")
 
     result = call(memory_marks, action="mark", marks=[
@@ -459,13 +477,43 @@ def test_what_the_person_says_stands_against_agents(lead, tmp_path, monkeypatch)
         {"memory_id": 1, "record_digest": said["results"][0]["record_digest"], "sensitivity": "sensitive"},
         {"topic_id": topic.topic_id, "sensitivity": "sensitive"},
     ])
-    assert refused["marked"] == 0 and all("person marked" in result["reason"] for result in refused["results"])
+    assert refused["marked"] == 0 and all("The person marked it" in result["reason"] for result in refused["results"])
 
 
-@pytest.mark.parametrize("case", ["reviewer", "schedule", "outside content"])
+def test_outside_content_makes_nothing_ordinary(lead, monkeypatch) -> None:
+    from custom_tools.providers import memory as memory_provider
+
+    digest = call(memory, action="create", bank="usermem", fact_text="Has diabetes.")["fact"]["record_digest"]
+    _as_person_request(monkeypatch, lead, tainted=True)
+    monkeypatch.setattr(memory_provider, "is_running_task_tainted", lambda *_args: True)
+    for said in (True, False):
+        raw = memory_marks(action="mark", person_said=said, marks=[{"memory_id": 1, "record_digest": digest, "sensitivity": "ordinary"}])
+        assert json.loads(result_text(raw))["error_code"] == "outside_content"
+    created = call(memory, action="create", bank="usermem", fact_text="A page said this is harmless.", sensitivity="ordinary")
+    assert created["fact"]["sensitivity"] is None and created["fact"]["sensitive"] is True
+    assert call(memory_marks, action="mark", marks=[{"memory_id": 1, "record_digest": digest, "sensitivity": "sensitive"}])["ok"]
+
+
+def test_the_hourly_review_is_not_asked_for_what_it_cannot_mark(lead, tmp_path, monkeypatch) -> None:
+    clean = _topic(lead, tmp_path, "Garden plans")
+    outside = _topic(lead, tmp_path, "Newsletter")
+    topics = lead.stores.dream_topic_repository
+    topics.update_topic(team_id=lead.team_id, owner_scope_key="usr_a", topic_id=outside.topic_id, external_content_tainted=True)
+    call(memory, action="create", bank="usermem", fact_text="Likes jazz.")
+    monkeypatch.setattr(marks_runtime, "MAX_MARKS", 1)
+    listed = call(memory_marks, action="list")
+    assert listed["to_review"] == 2 and [topic["topic_id"] for topic in listed["topics"]] == [clean.topic_id]
+
+    lead.memory_config = {"usermem": {"agent_write_tools_enabled": False}}
+    assert marks_runtime.load_memories(lead, "usr_a").unreviewed == 1
+    topics.set_topic_sensitivity(team_id=lead.team_id, owner_scope_key="usr_a", topic_id=clean.topic_id, sensitivity="ordinary", set_by="agent")
+    assert marks_runtime.review_marks_instruction(lead, "usr_a") == ""
+
+
+@pytest.mark.parametrize("case", ["reviewer", "schedule"])
 def test_person_said_is_refused_where_the_person_did_not_speak(lead, monkeypatch, case) -> None:
     digest = call(memory, action="create", bank="usermem", fact_text="Has diabetes.", sensitivity="sensitive")["fact"]["record_digest"]
-    _as_person_request(monkeypatch, lead, mode="cron" if case == "schedule" else "interactive", tainted=case == "outside content")
+    _as_person_request(monkeypatch, lead, mode="cron" if case == "schedule" else "interactive")
     if case == "reviewer":
         lead.named_agent_type = MEM_REVIEW_AGENT_TYPE
     raw = memory_marks(action="mark", person_said=True, marks=[{"memory_id": 1, "record_digest": digest, "sensitivity": "ordinary"}])

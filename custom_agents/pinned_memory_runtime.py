@@ -51,7 +51,14 @@ from storage.pinned_memory_repository import (
     pinned_memory_record_digest_values,
 )
 from time_presentation import format_user_timestamp
-from ua_kernel.memory_sensitivity import ORDINARY, SENSITIVE, SENSITIVITY_MARKS, SET_BY_AGENT, SET_BY_PERSON
+from ua_kernel.memory_sensitivity import (
+    ORDINARY,
+    SENSITIVE,
+    SENSITIVITY_MARKS,
+    SET_BY_AGENT,
+    SET_BY_PERSON,
+    shown_as_sensitive,
+)
 
 
 PINNED_MEMORY_BANKS = {COREMEM_BANK, USERMEM_BANK}
@@ -1071,6 +1078,9 @@ def _public_fact(*, metadata: dict[str, Any], source_key: Optional[str], **field
     view = PinnedMemoryFactPayload(**fields).model_dump(mode="json")
     view["metadata"] = public_pinned_memory_metadata(metadata)
     view["source_key"] = source_key
+    if view["bank"] == USERMEM_BANK:
+        # Agents read this view: a fact nobody reviewed counts as sensitive.
+        view["sensitive"] = shown_as_sensitive(view["sensitivity"])
     return view
 
 
