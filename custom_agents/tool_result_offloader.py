@@ -32,6 +32,7 @@ from custom_agents.tool_result_hygiene import (
     DEFAULT_PRESERVE_HEAD_TOKENS,
     DEFAULT_PRESERVE_TAIL_TOKENS,
     EAGER_HYGIENE_EXEMPT_TOOLS,
+    READ_SAVED_RESULT_HINT,
     SAVED_RESULT_MESSAGE,
     build_hygiene_replacement_payload,
     classify_tool_result_text,
@@ -53,6 +54,8 @@ PREVIEW_TAIL_SHARE = 0.4
 UNSAVED_PREVIEW_SHARE = 0.5
 # Blocks no preview can stand in for, so they stay in the result; they do not count toward the text limit.
 _MEDIA_BLOCK_KEYS = ("image", "document")
+# What the hint and the count of unlisted parts take next to ``saved_parts``.
+_SAVED_PARTS_NOTE_TOKENS = 120
 
 STRUCTURED_OUTPUT_TOOL_NAMES = {
     "ModelAgentTurnDecision",
@@ -464,16 +467,30 @@ class TaskAwareToolResultOffloader:
         if isinstance(content, list) and content and len(replaced_indices) == len(content):
             return
 
+        # A failed result may hold only text: Anthropic refuses one with a
+        # picture, and it would stay in the conversation for every later call.
         media = [
             block
-            for block in (content if isinstance(content, list) else [])
-            if isinstance(block, dict) and any(key in block for key in _MEDIA_BLOCK_KEYS)
+            for block in (content if isinstance(content, list) and replacement_status != "error" else [])
+            if _is_media_block(block)
         ]
         result_text = _safe_json_dumps(event.result)
         result_tokens = self._estimate_tool_result_tokens(event)
         if result_tokens <= per_call_limit:
             return
 
+        event_details = {
+            "offload_kind": "per_call_limit",
+            "reason": "per_call_limit_exceeded",
+            "tool_name": tool_name,
+            "tool_use_id": tool_use_id,
+            "result_tokens": result_tokens,
+            "result_chars": len(result_text),
+            "max_tool_result_tokens_per_call": per_call_limit,
+            "original_status": original_status,
+            "original_result_preview": _compact_preview(event.result, max_chars=1200),
+        }
+        request_state = event.invocation_state.setdefault("request_state", {})
         try:
             stored = self.storage.store_result(
                 result=event.result,
@@ -497,6 +514,9 @@ class TaskAwareToolResultOffloader:
                 type(exc).__name__,
                 exc,
             )
+            request_state.setdefault(self._EVENTS_KEY, []).append(
+                {**event_details, "saved": False, "error_type": type(exc).__name__}
+            )
             # Blocks the hygiene step saved before this still point to their files.
             blocks = content if isinstance(content, list) else []
             saved = [block for index, block in enumerate(blocks) if index in replaced_indices]
@@ -509,6 +529,10 @@ class TaskAwareToolResultOffloader:
                 result_text=result_text,
                 per_call_limit=per_call_limit,
             )
+            if saved and not self._fits_with(payload, saved, per_call_limit, event=event):
+                payload["saved_parts"] = self._saved_part_paths(payload, saved, per_call_limit, event=event)
+                payload["mitigation_hints"].append(f"saved_parts lists parts that were saved. {READ_SAVED_RESULT_HINT}")
+                saved = []
             self._replace_result(event, tool_use_id, replacement_status, payload, [*saved, *media])
             return
 
@@ -520,22 +544,13 @@ class TaskAwareToolResultOffloader:
             per_call_limit=per_call_limit,
             stored=stored,
         )
-        request_state = event.invocation_state.setdefault("request_state", {})
-        event_details = {
-            "offload_kind": "per_call_limit",
-            "reason": "per_call_limit_exceeded",
-            "tool_name": tool_name,
-            "tool_use_id": tool_use_id,
-            "result_tokens": result_tokens,
-            "result_chars": len(result_text),
-            "max_tool_result_tokens_per_call": per_call_limit,
+        request_state.setdefault(self._EVENTS_KEY, []).append({
+            **event_details,
             "original_status": stored.get("original_status"),
             "artifact_path": stored.get("artifact_manifest_path"),
             "artifact_manifest_path": stored.get("artifact_manifest_path"),
             "artifact_dir": stored.get("artifact_dir"),
-            "original_result_preview": _compact_preview(event.result, max_chars=1200),
-        }
-        request_state.setdefault(self._EVENTS_KEY, []).append(event_details)
+        })
         self.logger.warning(
             "Tool result offloaded: tool=%s toolUseId=%s result_tokens=%s max_tokens=%s manifest=%s",
             tool_name,
@@ -546,6 +561,43 @@ class TaskAwareToolResultOffloader:
         )
 
         self._replace_result(event, tool_use_id, replacement_status, payload, media)
+
+    def _tokens_as_sent(self, event: AfterToolCallEvent, payload: Dict[str, Any]) -> int:
+        model = getattr(getattr(event, "agent", None), "model", None) or self.model
+        return count_text_tokens(model, _json_as_sent(payload))
+
+    def _fits_with(
+        self, payload: Dict[str, Any], blocks: Sequence[Any], limit: int, *, event: AfterToolCallEvent
+    ) -> bool:
+        """Whether ``payload`` and the already saved ``blocks`` together stay within the per-call limit."""
+
+        model = getattr(getattr(event, "agent", None), "model", None) or self.model
+        kept = sum(count_text_tokens(model, str(block.get("text") or "")) for block in blocks)
+        return self._tokens_as_sent(event, payload) + kept <= limit
+
+    def _saved_part_paths(
+        self, payload: Dict[str, Any], blocks: Sequence[Any], limit: int, *, event: AfterToolCallEvent
+    ) -> list[str]:
+        """Where the saved ``blocks`` can be read, in place of the blocks; as many as fit, then how many more."""
+
+        manifests = [json.loads(block["text"]).get("artifact_manifest_path") for block in blocks]
+        paths = [str(manifest) for manifest in manifests if manifest]
+        # Room for the hint and for the note of what does not fit.
+        budget = limit - _SAVED_PARTS_NOTE_TOKENS
+        fitting = len(paths)
+        while fitting and self._tokens_as_sent(event, {**payload, "saved_parts": paths[:fitting]}) > budget:
+            fitting //= 2
+        if fitting == len(paths):
+            return paths
+        self.logger.warning(
+            "Some saved parts of a tool result are not listed for the model, because the list is too long. "
+            "event=tool_result_saved_parts_left_out tool=%s toolUseId=%s listed=%s saved=%s",
+            payload.get("tool_name"),
+            payload.get("tool_use_id"),
+            fitting,
+            len(paths),
+        )
+        return [*paths[:fitting], f"{len(paths) - fitting} more saved parts are not listed"]
 
     def _replace_result(
         self,
@@ -862,6 +914,9 @@ class TaskAwareToolResultOffloader:
                     parts.append(json.dumps(block.get("json"), indent=2, sort_keys=True, ensure_ascii=False, default=str))
             if parts:
                 return "\n".join(parts)
+            # Never the bytes of a picture or document as text.
+            other = [block for block in result["content"] if not _is_media_block(block)]
+            return _safe_json_dumps({**result, "content": other}) if other else ""
         return _safe_json_dumps(result)
 
     def _record_produced_replacement(self, tool_use_id: str, serialized_text: str) -> None:
@@ -898,6 +953,10 @@ class TaskAwareToolResultOffloader:
     @staticmethod
     def _result_value(result: Any, key: str) -> Any:
         return result.get(key) if isinstance(result, dict) else None
+
+
+def _is_media_block(block: Any) -> bool:
+    return isinstance(block, dict) and any(key in block for key in _MEDIA_BLOCK_KEYS)
 
 
 def _json_as_sent(value: Any) -> str:

@@ -2150,12 +2150,14 @@ class UniversalAgent(BaseModel):
         )
         if not history_task_id:
             return
+        lost = sum(event.get("saved") is False for event in events)
         await self.task_manager.operations_runtime.run(
             self.task_manager.append_history_entry,
             history_task_id,
             (
                 f"Replaced {len(events)} oversized tool result(s) with compact offload payloads "
                 "to protect the active model context."
+                + (f" {lost} could not be saved, so only the start and end are left." if lost else "")
             ),
             entry_type=TaskHistoryType.ERROR_EVENT,
             importance=TaskHistoryImportance.HIGH,
