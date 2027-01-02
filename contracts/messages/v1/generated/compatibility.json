@@ -6,7 +6,7 @@
     "minors": "any; a newer minor's unknown optional fields are ignored"
   },
   "authority_token_domain": "universal-agents/authority-token/v1",
-  "contract_sha256": "9f781e8a65e625245df49f9aa0643ea8a4d4fa62097e810deab65d2a069b50f0",
+  "contract_sha256": "53d419231e3724226c0580eee4cd73bad7eaff65aaa1ba531f4bef4f9537db37",
   "kinds": [
     "access.decision",
     "access.request",
@@ -166,7 +166,7 @@
     "topics.tag_thread",
     "wait.ended"
   ],
-  "protocol": "1.9",
+  "protocol": "1.10",
   "signing_domain": "universal-agents/message-frame/v1",
   "state_records": [
     "agent",

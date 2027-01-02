@@ -1,5 +1,5 @@
 {
-  "protocol": "1.9",
+  "protocol": "1.10",
   "kind": "steering.decide",
   "message_id": "01928f3a-7b2c-74ae-8000-0000000004ae",
   "idempotency_key": "steering.decide:XIH7_ZX4lQen2eaGBnlp4M5BExcF4sj0PFzkCrLmggo",
@@ -79,5 +79,5 @@
     }
   },
   "body_digest": "DpnM3SEaGorTjdQ-geDc0EDU8QJBGA5vZqfL0JpSsEk",
-  "signature": "RlKSkOns_aWFHn_TBKQViuKI3C5vvMJ5sIw6yulsy0grgWzqMT-vWKbz-NwcG7c8f_1_KR_YnAS7ajMqXrubCA"
+  "signature": "mQK4d-T4vdeacfWwzMxC_V0JXTvboY1aLj1SY8XQSGH95a3__IhZ1ZEOOTgUIBsWVe761wgelUqaPT6UbZK0AA"
 }

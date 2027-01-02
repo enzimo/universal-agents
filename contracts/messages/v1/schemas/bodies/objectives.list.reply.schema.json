@@ -92,6 +92,35 @@
                     },
                     "result_summary": {
                       "$ref": "../common.schema.json#/$defs/text_content"
+                    },
+                    "order_index": {
+                      "$ref": "../common.schema.json#/$defs/count"
+                    },
+                    "depends_on_step_ids": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "../common.schema.json#/$defs/record_id"
+                      },
+                      "minItems": 0,
+                      "maxItems": 50
+                    },
+                    "expected_start": {
+                      "$ref": "../common.schema.json#/$defs/calendar_date"
+                    },
+                    "expected_end": {
+                      "$ref": "../common.schema.json#/$defs/calendar_date"
+                    },
+                    "started_at": {
+                      "$ref": "../common.schema.json#/$defs/timestamp"
+                    },
+                    "ended_at": {
+                      "$ref": "../common.schema.json#/$defs/timestamp"
+                    },
+                    "created_at": {
+                      "$ref": "../common.schema.json#/$defs/timestamp"
+                    },
+                    "updated_at": {
+                      "$ref": "../common.schema.json#/$defs/timestamp"
                     }
                   },
                   "required": [
@@ -234,6 +263,39 @@
               },
               "created_at": {
                 "$ref": "../common.schema.json#/$defs/timestamp"
+              },
+              "satisfied_at": {
+                "$ref": "../common.schema.json#/$defs/timestamp"
+              },
+              "target_date": {
+                "$ref": "../common.schema.json#/$defs/calendar_date"
+              },
+              "next_scheduled_run": {
+                "$ref": "../common.schema.json#/$defs/timestamp"
+              },
+              "needs": {
+                "type": "array",
+                "items": {
+                  "$ref": "../common.schema.json#/$defs/objective_need"
+                },
+                "minItems": 0,
+                "maxItems": 25
+              },
+              "measurements": {
+                "type": "array",
+                "items": {
+                  "$ref": "../common.schema.json#/$defs/objective_measurement"
+                },
+                "minItems": 0,
+                "maxItems": 12
+              },
+              "proposals": {
+                "type": "array",
+                "items": {
+                  "$ref": "../common.schema.json#/$defs/objective_proposal"
+                },
+                "minItems": 0,
+                "maxItems": 12
               },
               "details_file": {
                 "$ref": "../common.schema.json#/$defs/blob_ref",

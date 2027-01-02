@@ -1,6 +1,6 @@
 {
   "record": "team_link",
-  "protocol": "1.9",
+  "protocol": "1.10",
   "key": "team_link.team_example.team_partner",
   "writer": {
     "type": "authority",
@@ -28,5 +28,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "djXL6fT144rh5AqWCHbjqQ3jopb5RSUmFejtmoJKlXQ",
-  "signature": "7E37F1G7PT5qXvVay2yY8QX-qW4or1DpVcf0jkQ5LaAxWBeKebfFumaC-xrQxaYa8JqFredggIqtMkV3OxHbCw"
+  "signature": "MCj6Yz3w3bteqduyHycj8Iua-YhBts_PlZmRE02Scesh97yeHjvtXHKSPT6kQu0QHIMYAXIGTEvgFijkhF0oBQ"
 }

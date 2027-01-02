@@ -2091,3 +2091,1029 @@ def test_f14_concurrent_same_steer_id_two_threads_postgres(
             ).fetchone()[0]
         assert outbox_count == 1
         assert steer_count == 1
+
+
+def test_c02_lead_asked_task_query_takes_person_steer_guidance_and_later_task_answer(
+    tmp_path: Path,
+) -> None:
+    """C02 + F1: a lead root task waiting on a TaskQuery it asked treats person task.steer as
+    proactive guidance (never an interrupt answer), promotes WAITING -> ACCEPTED at queue[0],
+    and when the later task.answer arrives before the queue is drained, the lane drain claims
+    IN_PROGRESS and pops the queue entry so the turn runs once with the guidance delivered once."""
+
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
+    from custom_agents.execution_lanes_runtime import continue_main_lane
+    from custom_agents.lead_steering_runtime import build_turn_steering_instruction
+    from custom_agents.protocol1_work_bridge.context import AgentBridgeHostContext
+    from custom_agents.protocol1_work_bridge.setup_escalation import (
+        AgentBridgeSetupAndEscalationHandler,
+    )
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_message_runtime import (
+        _handle_task_query_message,
+        check_and_process_next_task,
+    )
+    from custom_agents.task_steering_runtime import (
+        consume_pending_proactive_guidance_message,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
+    from custom_messages.contracts.task_v1 import Task, TaskQuery
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from runtime_hosting.agent_execution import MAIN_LANE
+    from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+
+    storage = StorageSettings(
+        backend="sqlite",
+        sqlite=SqliteStorageSettings(path=str(tmp_path / "lead_c02.db")),
+    )
+    lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage)
+    tm = TaskManager(
+        logger=lead.logger,
+        storage_settings=storage,
+    )
+    tm.set_owner_identity("lead_1", "TeamLead", TEAM, "TeamArchitect")
+    lead.task_manager = tm
+    lead.mid_turn_steering = {"enabled": True, "apply_proactive_guidance_before_tools": True}
+    lead.stores.conversation_store = None
+
+    root_id = "root_lead_query_1"
+    query_id = "task_query_id_lead_c02"
+    now_iso = NOW.isoformat()
+    root_task = Task(
+        task_id=root_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Prepare rollout plan",
+    )
+    root_header = MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1")
+    root_meta = MessageMeta(
+        msg_correlation_id="corr_lead_q_c02",
+        conversation_id="conv_lead_q_c02",
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+    )
+    assert tm.add_task(
+        root_task,
+        root_header,
+        root_meta,
+        owner_person_id="usr_alice",
+        handled_at=now_iso,
+    )
+    tm.add_task_query(
+        root_id,
+        TaskQuery(
+            task_query_id=query_id,
+            parent_task_id=root_id,
+            query_type=MessageMetaType.REQUEST,
+            message="Which region should receive traffic first?",
+        ),
+        timestamp=now_iso,
+        direction="outbound",
+    )
+    tm.update_main_task_state(root_id, ProgressState.WAITING, now_iso)
+    info = tm.get_task_info(root_id)
+    assert info is not None
+    assert info.state == ProgressState.WAITING
+    assert tm.is_waiting_on_task_query(root_id) is True
+
+    # Wire real DeferredMessageInbox + real continue_main_lane + real check_and_process_next_task.
+    lead.deferred_inbox = DeferredMessageInbox(
+        owner=DeferredInboxOwner(
+            agent_id="lead_1",
+            agent_name="TeamLead",
+            team_id=TEAM,
+            named_agent_type="TeamArchitect",
+        ),
+        repository=tm.runtime_state_store,
+        is_execution_cancelled=lambda task_id: tm.operations_runtime.run(
+            tm.is_execution_cancelled, task_id
+        ),
+        logger=lead.logger,
+    )
+    llm_calls: list[Task] = []
+    observed_during_turn: list[tuple[ProgressState, list[str], Optional[str], str]] = []
+
+    async def _fake_process_llm_interaction(
+        *,
+        msg_content: Any,
+        msg_header: Any,
+        msg_meta: Any,
+    ) -> Task:
+        _ = msg_header, msg_meta
+        llm_calls.append(msg_content)
+        live = tm.get_task_info(root_id)
+        assert live is not None
+        guidance_text = await consume_pending_proactive_guidance_message(lead, root_id)
+        await build_turn_steering_instruction(lead, root_id)
+        observed_during_turn.append(
+            (
+                live.state,
+                list(tm.task_state.task_queue),
+                tm.task_state.current_in_progress_task_id,
+                guidance_text,
+            )
+        )
+        # Simulate a non-terminal turn that delegates or asks a follow-up question and
+        # settles the root back to WAITING (so any stale queue entry or unconsumed
+        # priority wake would immediately trigger a duplicate turn in continue_main_lane).
+        await tm.operations_runtime.run(
+            tm.update_main_task_state,
+            root_id,
+            ProgressState.WAITING,
+            NOW.isoformat(),
+        )
+        return Task(
+            task_id=root_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Continuing with answer",
+        )
+
+    async def _dispatch_deferred(envelope: MessageEnvelope) -> None:
+        assert isinstance(envelope.msg_content, TaskQuery)
+        await _handle_task_query_message(
+            lead,
+            envelope.msg_content,
+            envelope.msg_header,
+            envelope.msg_meta,
+        )
+
+    lead.process_llm_interaction = _fake_process_llm_interaction
+    lead.dispatch_deferred_envelope = _dispatch_deferred
+    lead.can_continue_pending_work = lambda: not (
+        lead.paused or lead.main_lane_busy or lead.should_exit.is_set()
+    )
+    lead.drain_due_turn_action_outbox = AsyncMock(return_value=False)
+    lead.refresh_self_agent_state = AsyncMock()
+    lead.check_and_process_next_task = lambda lane=MAIN_LANE: check_and_process_next_task(
+        lead, lane
+    )
+    lead.get_runtime_coordinator = lambda: SimpleNamespace(
+        enabled=lambda: False,
+        available=lambda: False,
+        defer_envelope_if_blocked=lambda **_kw: False,
+    )
+    lead._find_original_task_query = lambda parent_id, qid: next(
+        (
+            q
+            for q in tm.get_task_queries(parent_id)
+            if q.task_query_id == qid and q.query_type == MessageMetaType.REQUEST
+        ),
+        None,
+    )
+
+    admitted_callback_count = 0
+
+    def _on_admitted() -> None:
+        nonlocal admitted_callback_count
+        admitted_callback_count += 1
+
+    setup_handler = AgentBridgeSetupAndEscalationHandler(
+        AgentBridgeHostContext(
+            agent=lead,
+            host=SimpleNamespace(team=TEAM, profile=SimpleNamespace(runtime="lead_1")),
+            clock=lambda: NOW,
+            logger=lead.logger,
+        ),
+        custody_coordinator=SimpleNamespace(
+            has_pending_pre_adoption_takeover=lambda _tid: False
+        ),
+        on_admitted=_on_admitted,
+    )
+
+    async def _run() -> None:
+        # Step 1: Person's message with recipient='lead' arrives as task.steer -> guidance_applied,
+        # NOT an interrupt answer; TaskQuery stays open; root moves WAITING -> ACCEPTED at queue front.
+        outcome = await apply_protocol1_task_steer(
+            lead,
+            task_info=info,
+            decoded=_person_steer(
+                root_id,
+                "steer_proposal_choice_1",
+                'For proposal p1 ("Rollout"), I choose: "Canary" (opt_canary)',
+            ),
+            blob_store=None,
+        )
+        assert outcome == "guidance_applied"
+        assert root_id not in lead.turn_execution.pending_interrupt_responses
+        assert [
+            item.steering_id
+            for item in lead.turn_execution.pending_proactive_task_steering[root_id]
+        ] == ["steer_proposal_choice_1"]
+        assert tm.is_waiting_on_task_query(root_id) is True
+        assert info.state == ProgressState.ACCEPTED
+        assert list(tm.task_state.task_queue)[0] == root_id
+
+        # Step 2: Before the queue is drained, the person answers the waiting TaskQuery without
+        # recipient -> gateway sends task.answer; lead validates and admits it into deferred_inbox.
+        answer_query = TaskQuery(
+            task_query_id=query_id,
+            parent_task_id=root_id,
+            query_type=MessageMetaType.RESPONSE,
+            message="Use us-west first.",
+        )
+        answer_meta = MessageMeta(
+            msg_correlation_id="corr_lead_q_c02",
+            conversation_id="conv_lead_q_c02",
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+        )
+        answer_envelope = MessageEnvelope(
+            msg_content=answer_query,
+            msg_header=MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            msg_meta=answer_meta,
+        )
+        verified_gw = SimpleNamespace(
+            frame=SimpleNamespace(
+                message_id="msg_task_answer_c02",
+                issuer=SimpleNamespace(runtime="gateway-1", agent=None),
+            ),
+            certificate=SimpleNamespace(roles=("gateway",)),
+            session=None,
+            authority=SimpleNamespace(
+                token=SimpleNamespace(
+                    bound_to=SimpleNamespace(type="root_task", id=root_id),
+                ),
+            ),
+        )
+        decoded_answer = SimpleNamespace(
+            task_id=root_id,
+            question_id=query_id,
+            canonical_user_id="usr_alice",
+            text="Use us-west first.",
+            envelope=answer_envelope,
+            peer_edge=None,
+        )
+        setup_handler.validate_task_answer(verified_gw, decoded_answer)  # type: ignore[arg-type]
+        replay = ReplayAdmission(
+            receiver_scope=f"lead:{TEAM}",
+            installation=INSTALLATION,
+            runtime="gateway-1",
+            membership_epoch=1,
+            message_id="msg_task_answer_c02",
+            kind="task.answer",
+            frame_digest="d" * 64,
+            idempotency_key="idem_task_answer_c02",
+            admitted_at_utc=NOW,
+            keep_until_utc=NOW + timedelta(days=1),
+        )
+        admit_status = await setup_handler.admit_answer(decoded_answer, replay)
+        assert admit_status is ReplayStatus.NEW
+        assert admitted_callback_count == 1
+        assert len(lead.deferred_inbox.messages) == 1
+
+        # Step 3: Run the real main-lane drain (drains deferred_inbox before check_and_process_next_task).
+        assert await continue_main_lane(lead) is True
+
+        # State and queue DURING the turn: IN_PROGRESS, removed from task_queue, main slot claimed,
+        # and the proactive guidance delivered once.
+        assert len(observed_during_turn) == 1
+        turn_state, turn_queue, turn_slot, turn_guidance = observed_during_turn[0]
+        assert turn_state == ProgressState.IN_PROGRESS
+        assert root_id not in turn_queue
+        assert turn_slot == root_id
+        assert 'For proposal p1 ("Rollout"), I choose: "Canary" (opt_canary)' in turn_guidance
+
+        # State and queue AFTER the turn and full drain: settled cleanly to WAITING, not queued,
+        # main slot released, guidance not re-delivered, and NO second turn ran.
+        assert tm.is_waiting_on_task_query(root_id) is False
+        assert any(
+            q.task_query_id == query_id
+            and q.query_type == MessageMetaType.RESPONSE
+            and q.message == "Use us-west first."
+            for q in tm.get_task_queries(root_id)
+        )
+        after_info = tm.get_task_info(root_id)
+        assert after_info is not None
+        assert after_info.state == ProgressState.WAITING
+        assert root_id not in tm.task_state.task_queue
+        assert tm.task_state.current_in_progress_task_id is None
+        assert await consume_pending_proactive_guidance_message(lead, root_id) == ""
+        assert len(llm_calls) == 1
+        assert llm_calls[0].task_id == root_id
+
+    asyncio.run(_run())
+
+
+def test_f1_accepted_task_query_claim_handles_queued_main_parallel_lane_and_user_stop(
+    tmp_path: Path,
+) -> None:
+    """F1 edge cases: claiming ACCEPTED in _handle_task_query_for_parent works cleanly when
+    queued behind another main-lane task, in a parallel lane beside an executing main task,
+    and refuses to run after a user stop (durable cancellation barrier or terminal state)."""
+
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
+    from custom_agents.execution_lanes_runtime import (
+        ParallelLanes,
+        continue_main_lane,
+        run_lane_step,
+    )
+    from custom_agents.lead_steering_runtime import build_turn_steering_instruction
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_message_runtime import (
+        _handle_task_query_message,
+        check_and_process_next_task,
+    )
+    from custom_agents.task_steering_runtime import (
+        consume_pending_proactive_guidance_message,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import (
+        DELIVERY_MODE_INTERACTIVE,
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
+    from custom_messages.contracts.task_v1 import Task, TaskQuery
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from runtime_hosting.agent_execution import MAIN_LANE
+    from runtime_hosting.execution_lanes import parallel_lane
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    def _wire_lead(db_name: str, *, parallel_lanes: bool = False) -> tuple[Any, TaskManager]:
+        storage = StorageSettings(
+            backend="sqlite",
+            sqlite=SqliteStorageSettings(path=str(tmp_path / db_name)),
+        )
+        agent = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage)
+        tm = TaskManager(logger=agent.logger, storage_settings=storage)
+        tm.set_owner_identity("lead_1", "TeamLead", TEAM, "TeamArchitect")
+        tm.parallel_lanes_enabled = parallel_lanes
+        if parallel_lanes:
+            agent.turn_execution.parallel_lanes = ParallelLanes()
+            agent.start_parallel_lanes = AsyncMock()
+        agent.task_manager = tm
+        agent.mid_turn_steering = {"enabled": True, "apply_proactive_guidance_before_tools": True}
+        agent.stores.conversation_store = None
+        agent.deferred_inbox = DeferredMessageInbox(
+            owner=DeferredInboxOwner(
+                agent_id="lead_1",
+                agent_name="TeamLead",
+                team_id=TEAM,
+                named_agent_type="TeamArchitect",
+            ),
+            repository=tm.runtime_state_store,
+            is_execution_cancelled=lambda task_id: tm.operations_runtime.run(
+                tm.is_execution_cancelled, task_id
+            ),
+            logger=agent.logger,
+        )
+
+        async def _dispatch_deferred(envelope: MessageEnvelope) -> None:
+            assert isinstance(envelope.msg_content, TaskQuery)
+            await _handle_task_query_message(
+                agent,
+                envelope.msg_content,
+                envelope.msg_header,
+                envelope.msg_meta,
+            )
+
+        agent.dispatch_deferred_envelope = _dispatch_deferred
+        agent.can_continue_pending_work = lambda: not (
+            agent.paused or agent.main_lane_busy or agent.should_exit.is_set()
+        )
+        agent.drain_due_turn_action_outbox = AsyncMock(return_value=False)
+        agent.refresh_self_agent_state = AsyncMock()
+        agent.check_and_process_next_task = (
+            lambda lane=MAIN_LANE: check_and_process_next_task(agent, lane)
+        )
+        agent.get_runtime_coordinator = lambda: SimpleNamespace(
+            enabled=lambda: False,
+            available=lambda: False,
+            defer_envelope_if_blocked=lambda **_kw: False,
+        )
+        agent._find_original_task_query = lambda parent_id, qid: next(
+            (
+                q
+                for q in tm.get_task_queries(parent_id)
+                if q.task_query_id == qid and q.query_type == MessageMetaType.REQUEST
+            ),
+            None,
+        )
+        return agent, tm
+
+    async def _run() -> None:
+        now_iso = NOW.isoformat()
+
+        # Case 1: Queued behind another main-lane task (task_queue == [other_main, root_queued]).
+        lead1, tm1 = _wire_lead("f1_queued_main.db")
+        other_id = "root_other_main"
+        root_id = "root_queued_behind"
+        for tid, conv in ((other_id, "conv_other"), (root_id, "conv_behind")):
+            assert tm1.add_task(
+                Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement=f"Work {tid}"),
+                MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+                MessageMeta(
+                    msg_correlation_id=f"corr_{tid}",
+                    conversation_id=conv,
+                    requester_type=RequesterType.USER_REQUESTER,
+                    gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+                ),
+                owner_person_id="usr_alice",
+                handled_at=now_iso,
+            )
+        tm1.add_task_query(
+            root_id,
+            TaskQuery(
+                task_query_id="q_behind",
+                parent_task_id=root_id,
+                query_type=MessageMetaType.REQUEST,
+                message="Proceed?",
+            ),
+            timestamp=now_iso,
+            direction="outbound",
+        )
+        assert list(tm1.task_state.task_queue) == [other_id, root_id]
+
+        calls1: list[tuple[str, ProgressState, list[str], Optional[str]]] = []
+
+        async def _llm1(*, msg_content: Any, msg_header: Any, msg_meta: Any) -> Task:
+            _ = msg_header, msg_meta
+            tid = msg_content.task_id
+            live = tm1.get_task_info(tid)
+            assert live is not None
+            calls1.append(
+                (
+                    tid,
+                    live.state,
+                    list(tm1.task_state.task_queue),
+                    tm1.task_state.current_in_progress_task_id,
+                )
+            )
+            await tm1.operations_runtime.run(
+                tm1.update_main_task_state, tid, ProgressState.WAITING, now_iso
+            )
+            return Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="Settled")
+
+        lead1.process_llm_interaction = _llm1
+        ans1 = MessageEnvelope(
+            msg_content=TaskQuery(
+                task_query_id="q_behind",
+                parent_task_id=root_id,
+                query_type=MessageMetaType.RESPONSE,
+                message="Yes, proceed.",
+            ),
+            msg_header=MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            msg_meta=MessageMeta(
+                msg_correlation_id=f"corr_{root_id}",
+                conversation_id="conv_behind",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+            ),
+        )
+        await lead1.deferred_inbox.admit_with_replay(
+            ans1,
+            replay_admission=ReplayAdmission(
+                receiver_scope=f"lead:{TEAM}",
+                installation=INSTALLATION,
+                runtime="gateway-1",
+                membership_epoch=1,
+                message_id="msg_q_behind",
+                kind="task.answer",
+                frame_digest="a" * 64,
+                idempotency_key="idem_q_behind",
+                admitted_at_utc=NOW,
+                keep_until_utc=NOW + timedelta(days=1),
+            ),
+        )
+        assert await continue_main_lane(lead1) is True
+        # root_id ran first (from deferred_inbox) while IN_PROGRESS and removed from task_queue
+        # without disturbing other_id; then other_id ran once from task_queue; root_id never re-ran.
+        assert calls1 == [
+            (root_id, ProgressState.IN_PROGRESS, [other_id], root_id),
+            (other_id, ProgressState.IN_PROGRESS, [], other_id),
+        ]
+        assert list(tm1.task_state.task_queue) == []
+
+        # Case 2: Parallel lane beside an executing main-lane task.
+        lead2, tm2 = _wire_lead("f1_parallel_lane.db", parallel_lanes=True)
+        main_id = "root_main_busy"
+        par_id = "root_parallel_1"
+        assert tm2.add_task(
+            Task(task_id=main_id, task_type=MessageMetaType.REQUEST, problem_statement="Main work"),
+            MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            MessageMeta(
+                msg_correlation_id="corr_main_busy",
+                conversation_id="conv_main_busy",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(
+                    canonical_user_id="usr_alice",
+                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    parallel_thread=False,
+                ),
+            ),
+            owner_person_id="usr_alice",
+            handled_at=now_iso,
+        )
+        tm2.update_main_task_state(main_id, ProgressState.IN_PROGRESS, now_iso)
+        assert tm2.task_state.current_in_progress_task_id == main_id
+
+        assert tm2.add_task(
+            Task(task_id=par_id, task_type=MessageMetaType.REQUEST, problem_statement="Parallel work"),
+            MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            MessageMeta(
+                msg_correlation_id="corr_par_1",
+                conversation_id="conv_par_1",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(
+                    canonical_user_id="usr_alice",
+                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    parallel_thread=True,
+                ),
+            ),
+            owner_person_id="usr_alice",
+            handled_at=now_iso,
+        )
+        tm2.add_task_query(
+            par_id,
+            TaskQuery(
+                task_query_id="q_par_1",
+                parent_task_id=par_id,
+                query_type=MessageMetaType.REQUEST,
+                message="Which option?",
+            ),
+            timestamp=now_iso,
+            direction="outbound",
+        )
+        tm2.update_main_task_state(par_id, ProgressState.WAITING, now_iso)
+        par_info = tm2.get_task_info(par_id)
+        assert par_info is not None
+        assert (
+            await apply_protocol1_task_steer(
+                lead2,
+                task_info=par_info,
+                decoded=_person_steer(par_id, "steer_par_1", "Pick option B"),
+                blob_store=None,
+            )
+            == "guidance_applied"
+        )
+        assert par_info.state == ProgressState.ACCEPTED
+        assert list(tm2.task_state.task_queue) == [par_id]
+
+        par_observations: list[tuple[ProgressState, list[str], Optional[str], str]] = []
+
+        async def _llm2(*, msg_content: Any, msg_header: Any, msg_meta: Any) -> Task:
+            _ = msg_header, msg_meta
+            tid = msg_content.task_id
+            live = tm2.get_task_info(tid)
+            assert live is not None
+            guidance = await consume_pending_proactive_guidance_message(lead2, tid)
+            await build_turn_steering_instruction(lead2, tid)
+            par_observations.append(
+                (
+                    live.state,
+                    list(tm2.task_state.task_queue),
+                    tm2.task_state.current_in_progress_task_id,
+                    guidance,
+                )
+            )
+            await tm2.operations_runtime.run(
+                tm2.update_main_task_state, tid, ProgressState.WAITING, now_iso
+            )
+            return Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="Settled")
+
+        lead2.process_llm_interaction = _llm2
+        ans2 = MessageEnvelope(
+            msg_content=TaskQuery(
+                task_query_id="q_par_1",
+                parent_task_id=par_id,
+                query_type=MessageMetaType.RESPONSE,
+                message="Option A for the question.",
+            ),
+            msg_header=MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            msg_meta=MessageMeta(
+                msg_correlation_id="corr_par_1",
+                conversation_id="conv_par_1",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(
+                    canonical_user_id="usr_alice",
+                    delivery_mode=DELIVERY_MODE_INTERACTIVE,
+                    parallel_thread=True,
+                ),
+            ),
+        )
+        await lead2.deferred_inbox.admit_with_replay(
+            ans2,
+            replay_admission=ReplayAdmission(
+                receiver_scope=f"lead:{TEAM}",
+                installation=INSTALLATION,
+                runtime="gateway-1",
+                membership_epoch=1,
+                message_id="msg_q_par_1",
+                kind="task.answer",
+                frame_digest="b" * 64,
+                idempotency_key="idem_q_par_1",
+                admitted_at_utc=NOW,
+                keep_until_utc=NOW + timedelta(days=1),
+            ),
+        )
+        lane = parallel_lane(par_id)
+        assert await run_lane_step(lead2, lane) is True
+        # Second step finds no remaining work (no duplicate turn).
+        assert await run_lane_step(lead2, lane) is False
+        assert len(par_observations) == 1
+        p_state, p_queue, main_slot, p_guidance = par_observations[0]
+        assert p_state == ProgressState.IN_PROGRESS
+        assert par_id not in p_queue
+        assert main_slot == main_id  # Main lane's running task was NOT preempted.
+        assert "Pick option B" in p_guidance
+        assert tm2.get_task_info(main_id).state == ProgressState.IN_PROGRESS
+        assert tm2.get_task_info(par_id).state == ProgressState.WAITING
+        assert await consume_pending_proactive_guidance_message(lead2, par_id) == ""
+
+        # Case 3: User stop before claim (both durable cancellation barrier while ACCEPTED
+        # and already-CANCELLED terminal state) must never start process_llm_interaction.
+        lead3, tm3 = _wire_lead("f1_user_stop.db")
+        stopped_id = "root_stopped_accepted"
+        assert tm3.add_task(
+            Task(task_id=stopped_id, task_type=MessageMetaType.REQUEST, problem_statement="Stop me"),
+            MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            MessageMeta(
+                msg_correlation_id="corr_stop",
+                conversation_id="conv_stop",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+            ),
+            owner_person_id="usr_alice",
+            handled_at=now_iso,
+        )
+        tm3.add_task_query(
+            stopped_id,
+            TaskQuery(
+                task_query_id="q_stop",
+                parent_task_id=stopped_id,
+                query_type=MessageMetaType.REQUEST,
+                message="Confirm?",
+            ),
+            timestamp=now_iso,
+            direction="outbound",
+        )
+        tm3.update_main_task_state(stopped_id, ProgressState.WAITING, now_iso)
+        stopped_info = tm3.get_task_info(stopped_id)
+        assert stopped_info is not None
+        assert (
+            await apply_protocol1_task_steer(
+                lead3,
+                task_info=stopped_info,
+                decoded=_person_steer(stopped_id, "steer_before_stop", "Update"),
+                blob_store=None,
+            )
+            == "guidance_applied"
+        )
+        assert stopped_info.state == ProgressState.ACCEPTED
+
+        # User stop persists durable cancellation barrier before _handle_task_query_message claims turn.
+        tm3.record_execution_graph_cancelled(
+            root_task_id=stopped_id,
+            task_ids=[stopped_id],
+            canonical_user_id="usr_alice",
+            command_id="stop_cmd_1",
+            reason="Stopped by user.",
+            cancelled_at=now_iso,
+        )
+        llm3_calls: list[Any] = []
+        lead3.process_llm_interaction = AsyncMock(side_effect=lambda **kw: llm3_calls.append(kw))
+        await _handle_task_query_message(
+            lead3,
+            TaskQuery(
+                task_query_id="q_stop",
+                parent_task_id=stopped_id,
+                query_type=MessageMetaType.RESPONSE,
+                message="Late answer after stop.",
+            ),
+            MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            MessageMeta(
+                msg_correlation_id="corr_stop",
+                conversation_id="conv_stop",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+            ),
+        )
+        assert llm3_calls == []
+        assert tm3.get_task_info(stopped_id).state == ProgressState.ACCEPTED
+        assert tm3.task_state.current_in_progress_task_id is None
+
+        # Also verify an already-CANCELLED task (even without durable barrier, e.g. local cancel)
+        # is never transitioned back to IN_PROGRESS or executed.
+        tm3.identity.team_id = None
+        tm3.update_main_task_state(stopped_id, ProgressState.CANCELLED, now_iso)
+        await _handle_task_query_message(
+            lead3,
+            TaskQuery(
+                task_query_id="q_stop",
+                parent_task_id=stopped_id,
+                query_type=MessageMetaType.RESPONSE,
+                message="Another late answer.",
+            ),
+            MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            MessageMeta(
+                msg_correlation_id="corr_stop",
+                conversation_id="conv_stop",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+            ),
+        )
+        assert llm3_calls == []
+        assert tm3.get_task_info(stopped_id).state == ProgressState.CANCELLED
+        assert tm3.task_state.current_in_progress_task_id is None
+
+    asyncio.run(_run())
+
+
+def test_c07_transient_cancellation_lookup_failure_requeues_waiting_parent_without_stranding(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C07: Transient cancellation-store lookup failures must not strand a WAITING parent's answer."""
+    import sqlite3
+
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
+    from custom_agents.execution_lanes_runtime import continue_main_lane
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_message_runtime import (
+        _handle_task_query_message,
+        check_and_process_next_task,
+    )
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
+    from custom_messages.contracts.task_v1 import Task, TaskQuery
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from runtime_hosting.agent_execution import MAIN_LANE
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    def _wire_waiting_parent(
+        db_name: str, root_id: str, query_id: str
+    ) -> tuple[Any, TaskManager, list[tuple[ProgressState, list[str]]]]:
+        now_iso = NOW.isoformat()
+        storage = StorageSettings(
+            backend="sqlite",
+            sqlite=SqliteStorageSettings(path=str(tmp_path / db_name)),
+        )
+        agent = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage)
+        tm = TaskManager(logger=agent.logger, storage_settings=storage)
+        tm.set_owner_identity("lead_1", "TeamLead", TEAM, "TeamArchitect")
+        agent.task_manager = tm
+        agent.stores.conversation_store = None
+        agent.deferred_inbox = DeferredMessageInbox(
+            owner=DeferredInboxOwner(
+                agent_id="lead_1",
+                agent_name="TeamLead",
+                team_id=TEAM,
+                named_agent_type="TeamArchitect",
+            ),
+            repository=tm.runtime_state_store,
+            is_execution_cancelled=lambda task_id: tm.operations_runtime.run(
+                tm.is_execution_cancelled, task_id
+            ),
+            logger=agent.logger,
+        )
+
+        turns: list[tuple[ProgressState, list[str]]] = []
+
+        async def _llm(*, msg_content: Any, msg_header: Any, msg_meta: Any) -> Task:
+            _ = msg_header, msg_meta
+            tid = msg_content.task_id
+            live = tm.get_task_info(tid)
+            assert live is not None
+            turns.append((live.state, list(tm.task_state.task_queue)))
+            await tm.operations_runtime.run(
+                tm.update_main_task_state, tid, ProgressState.WAITING, now_iso
+            )
+            return Task(
+                task_id=tid,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Settled",
+            )
+
+        async def _dispatch_deferred(envelope: MessageEnvelope) -> None:
+            assert isinstance(envelope.msg_content, TaskQuery)
+            await _handle_task_query_message(
+                agent,
+                envelope.msg_content,
+                envelope.msg_header,
+                envelope.msg_meta,
+            )
+
+        agent.process_llm_interaction = _llm
+        agent.dispatch_deferred_envelope = _dispatch_deferred
+        agent.can_continue_pending_work = lambda: not (
+            agent.paused or agent.main_lane_busy or agent.should_exit.is_set()
+        )
+        agent.drain_due_turn_action_outbox = AsyncMock(return_value=False)
+        agent.refresh_self_agent_state = AsyncMock()
+        agent.check_and_process_next_task = (
+            lambda lane=MAIN_LANE: check_and_process_next_task(agent, lane)
+        )
+        agent.get_runtime_coordinator = lambda: SimpleNamespace(
+            enabled=lambda: False,
+            available=lambda: False,
+            defer_envelope_if_blocked=lambda **_kw: False,
+        )
+        agent._find_original_task_query = lambda parent_id, qid: next(
+            (
+                q
+                for q in tm.get_task_queries(parent_id)
+                if q.task_query_id == qid and q.query_type == MessageMetaType.REQUEST
+            ),
+            None,
+        )
+
+        assert tm.add_task(
+            Task(
+                task_id=root_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Handle question",
+            ),
+            MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            MessageMeta(
+                msg_correlation_id=f"corr_{root_id}",
+                conversation_id=f"conv_{root_id}",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+            ),
+            owner_person_id="usr_alice",
+            handled_at=now_iso,
+        )
+        tm.add_task_query(
+            root_id,
+            TaskQuery(
+                task_query_id=query_id,
+                parent_task_id=root_id,
+                query_type=MessageMetaType.REQUEST,
+                message="Which option?",
+            ),
+            timestamp=now_iso,
+            direction="outbound",
+        )
+        tm.update_main_task_state(root_id, ProgressState.WAITING, now_iso)
+        assert list(tm.task_state.task_queue) == []
+        return agent, tm, turns
+
+    async def _admit_answer(agent: Any, root_id: str, query_id: str, msg_id: str) -> None:
+        envelope = MessageEnvelope(
+            msg_content=TaskQuery(
+                task_query_id=query_id,
+                parent_task_id=root_id,
+                query_type=MessageMetaType.RESPONSE,
+                message="Go with option A.",
+            ),
+            msg_header=MessageHeader(from_agent_id="gateway_1", to_routing_path="lead_1"),
+            msg_meta=MessageMeta(
+                msg_correlation_id=f"corr_{root_id}",
+                conversation_id=f"conv_{root_id}",
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+            ),
+        )
+        await agent.deferred_inbox.admit_with_replay(
+            envelope,
+            replay_admission=ReplayAdmission(
+                receiver_scope=f"lead:{TEAM}",
+                installation=INSTALLATION,
+                runtime="gateway-1",
+                membership_epoch=1,
+                message_id=msg_id,
+                kind="task.answer",
+                frame_digest="c" * 64,
+                idempotency_key=f"idem_{msg_id}",
+                admitted_at_utc=NOW,
+                keep_until_utc=NOW + timedelta(days=1),
+            ),
+        )
+
+    def _fail_first_n_lookups(tm: TaskManager, failures: int) -> None:
+        real_lookup = tm.runtime_state_store.get_task_cancellation
+        remaining = {"count": failures}
+
+        def _flaky_lookup(*args: Any, **kwargs: Any) -> Any:
+            if remaining["count"] > 0:
+                remaining["count"] -= 1
+                raise sqlite3.OperationalError("database is locked")
+            return real_lookup(*args, **kwargs)
+
+        tm.runtime_state_store.get_task_cancellation = _flaky_lookup  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        caplog.set_level("WARNING")
+
+        # Case 1: Single transient cancellation lookup failure on a WAITING parent.
+        agent1, tm1, turns1 = _wire_waiting_parent(
+            "c07_once.db", "root_c07_once", "q_c07_once"
+        )
+        _fail_first_n_lookups(tm1, 1)
+        await _admit_answer(agent1, "root_c07_once", "q_c07_once", "msg_c07_1")
+        assert await continue_main_lane(agent1) is True
+        assert await continue_main_lane(agent1) is True
+        assert len(turns1) == 1
+        assert turns1[0] == (ProgressState.IN_PROGRESS, [])
+        assert tm1.is_waiting_on_task_query("root_c07_once") is False
+        assert list(tm1.task_state.task_queue) == []
+        assert list(agent1.deferred_inbox.messages) == []
+        assert any(
+            "task_query_turn_claim_refused" in rec.getMessage()
+            and "task_id=root_c07_once" in rec.getMessage()
+            and "task_query_id=q_c07_once" in rec.getMessage()
+            and "reason=cancellation_check_failed_requeued" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # Case 2: Both initial fail-closed check AND confirming fail_closed=False lookup fail;
+        # the task is still queued and runs once when the queue's own claim succeeds.
+        agent2, tm2, turns2 = _wire_waiting_parent(
+            "c07_twice.db", "root_c07_twice", "q_c07_twice"
+        )
+        _fail_first_n_lookups(tm2, 2)
+        await _admit_answer(agent2, "root_c07_twice", "q_c07_twice", "msg_c07_2")
+        assert await continue_main_lane(agent2) is True
+        assert await continue_main_lane(agent2) is True
+        assert len(turns2) == 1
+        assert turns2[0] == (ProgressState.IN_PROGRESS, [])
+        assert tm2.is_waiting_on_task_query("root_c07_twice") is False
+        assert list(tm2.task_state.task_queue) == []
+
+        # Case 3: Confirming lookup fails for a REALLY stopped WAITING parent; it is queued
+        # as unconfirmed, and the queue's own claim still checks for the stop and blocks it.
+        agent3, tm3, turns3 = _wire_waiting_parent(
+            "c07_stopped_twice.db", "root_c07_stopped", "q_c07_stopped"
+        )
+        tm3.record_execution_graph_cancelled(
+            root_task_id="root_c07_stopped",
+            task_ids=["root_c07_stopped"],
+            canonical_user_id="usr_alice",
+            command_id="stop_c07_1",
+            reason="Stopped by user.",
+            cancelled_at=NOW.isoformat(),
+        )
+        _fail_first_n_lookups(tm3, 2)
+        await _admit_answer(agent3, "root_c07_stopped", "q_c07_stopped", "msg_c07_3")
+        assert await continue_main_lane(agent3) is True
+        assert await continue_main_lane(agent3) is True
+        assert turns3 == []
+        assert tm3.task_state.current_in_progress_task_id is None
+
+        # Case 4: Confirmed cancellation (healthy store) refuses without requeueing and logs.
+        caplog.clear()
+        agent4, tm4, turns4 = _wire_waiting_parent(
+            "c07_confirmed_stop.db", "root_c07_confirmed", "q_c07_confirmed"
+        )
+        tm4.record_execution_graph_cancelled(
+            root_task_id="root_c07_confirmed",
+            task_ids=["root_c07_confirmed"],
+            canonical_user_id="usr_alice",
+            command_id="stop_c07_2",
+            reason="Stopped by user.",
+            cancelled_at=NOW.isoformat(),
+        )
+        await _admit_answer(
+            agent4, "root_c07_confirmed", "q_c07_confirmed", "msg_c07_4"
+        )
+        assert await continue_main_lane(agent4) is True
+        assert turns4 == []
+        assert tm4.get_task_info("root_c07_confirmed").state == ProgressState.WAITING
+        assert list(tm4.task_state.task_queue) == []
+        assert any(
+            "task_query_turn_claim_refused" in rec.getMessage()
+            and "task_id=root_c07_confirmed" in rec.getMessage()
+            and "task_query_id=q_c07_confirmed" in rec.getMessage()
+            and "reason=execution_cancelled" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # Case 5: Terminal parent refuses without requeueing and logs task_id, task_query_id and reason.
+        caplog.clear()
+        agent5, tm5, turns5 = _wire_waiting_parent(
+            "c07_terminal.db", "root_c07_terminal", "q_c07_terminal"
+        )
+        tm5.update_main_task_state("root_c07_terminal", ProgressState.CANCELLED, NOW.isoformat())
+        await _admit_answer(
+            agent5, "root_c07_terminal", "q_c07_terminal", "msg_c07_5"
+        )
+        assert await continue_main_lane(agent5) is True
+        assert turns5 == []
+        assert tm5.get_task_info("root_c07_terminal").state == ProgressState.CANCELLED
+        assert list(tm5.task_state.task_queue) == []
+        assert any(
+            "task_query_turn_claim_refused" in rec.getMessage()
+            and "task_id=root_c07_terminal" in rec.getMessage()
+            and "task_query_id=q_c07_terminal" in rec.getMessage()
+            and "reason=task_terminal:cancelled" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+    asyncio.run(_run())
