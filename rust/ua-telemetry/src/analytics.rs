@@ -1031,9 +1031,16 @@ fn finish_usage_bucket(
     } else {
         0.0
     };
-    let cache_denom = row.cache_read_tokens.saturating_add(row.input_tokens);
-    let cache_hit_ratio = if cache_denom > 0 && row.cache_read_tokens > 0 {
-        Some(((row.cache_read_tokens as f64 / cache_denom as f64) * 1000.0).round() / 1000.0)
+    // Per-turn effective input tokens already normalize inclusive (OpenAI:
+    // input + output == total) vs exclusive (Anthropic/Bedrock: total includes
+    // cache read/write) providers in SQL. Return Some(0.0) when observed input
+    // had zero cache hits (rather than None) so real misses stay visible.
+    let cache_hit_ratio = if row.cache_effective_input_tokens > 0 {
+        Some(
+            ((row.cache_read_tokens as f64 / row.cache_effective_input_tokens as f64) * 1000.0)
+                .round()
+                / 1000.0,
+        )
     } else {
         None
     };
@@ -1101,6 +1108,9 @@ fn build_usage_report_from_sql(
         total_row.cache_write_tokens = total_row
             .cache_write_tokens
             .saturating_add(g.cache_write_tokens);
+        total_row.cache_effective_input_tokens = total_row
+            .cache_effective_input_tokens
+            .saturating_add(g.cache_effective_input_tokens);
         total_row.reasoning_tokens = total_row
             .reasoning_tokens
             .saturating_add(g.reasoning_tokens);
@@ -3284,5 +3294,79 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AnalyticsError::NotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn usage_cache_hit_ratio_handles_inclusive_exclusive_zero_and_missing_turns() {
+        let dir = TempDir::new().unwrap();
+        let store = TelemetryStore::Sqlite(
+            SqliteStore::open_rw(&dir.path().join("cache_hit_ratio.db"))
+                .await
+                .unwrap(),
+        );
+        let now_iso = format_utc_iso(Utc::now());
+        let make = |id: &str,
+                    provider: &str,
+                    model: &str,
+                    usage_status: UsageStatus,
+                    in_tok: Option<i64>,
+                    out_tok: Option<i64>,
+                    tot_tok: Option<i64>,
+                    cache_read: Option<i64>,
+                    cache_write: Option<i64>| {
+            let mut t = mk_turn(id, &now_iso, model, usage_status, in_tok, out_tok, Some(100), false);
+            t.provider = Some(provider.into());
+            t.total_tokens = tot_tok;
+            t.cache_read_tokens = cache_read;
+            t.cache_write_tokens = cache_write;
+            t.into_checked(512).unwrap()
+        };
+
+        // 1. OpenAI inclusive: input=10000 already includes cache_read=9000 -> 0.900 (not 9000/19000).
+        // 2. OpenAI measured 0%: cache_read=Some(0) -> Some(0.0) (not None).
+        // 3. Anthropic exclusive: uncached=1000, read=8000, write=1000, total=10100 -> 8000/10000 = 0.800.
+        // 4. Anthropic cold write (Strands omits zero cache_read): read=None, write=9000 -> 0.0.
+        // 5. Anthropic pure miss (Strands omits both): read=None, write=None, input=10000 -> 0.0.
+        // 6. Missing usage: input=None -> None.
+        let turns = vec![
+            make("t_oai_hit", "openai", "gpt-hit", UsageStatus::Observed, Some(10_000), Some(100), Some(10_100), Some(9_000), None),
+            make("t_oai_zero", "openai", "gpt-zero", UsageStatus::Observed, Some(10_000), Some(100), Some(10_100), Some(0), None),
+            make("t_ant_hit", "anthropic", "claude-hit", UsageStatus::Observed, Some(1_000), Some(100), Some(10_100), Some(8_000), Some(1_000)),
+            make("t_ant_cold", "anthropic", "claude-cold", UsageStatus::Observed, Some(1_000), Some(100), Some(10_100), None, Some(9_000)),
+            make("t_ant_miss", "anthropic", "claude-miss", UsageStatus::Observed, Some(10_000), Some(100), Some(10_100), None, None),
+            make("t_missing", "unknown", "missing-usage", UsageStatus::Missing, None, None, None, None, None),
+        ];
+        store.upsert_turns(turns).await.unwrap();
+
+        let req = AnalyticsRequest {
+            group_by: Some("model".into()),
+            ..Default::default()
+        };
+        let report = query_usage(
+            &store,
+            &AudienceView::Admin { include_debug: false },
+            &req,
+        )
+        .await
+        .unwrap();
+
+        let ratio_for = |key: &str| {
+            report
+                .groups
+                .iter()
+                .find(|g| g.group_key == key)
+                .unwrap_or_else(|| panic!("missing group {key}"))
+                .cache_hit_ratio
+        };
+
+        assert_eq!(ratio_for("openai/gpt-hit"), Some(0.9));
+        assert_eq!(ratio_for("openai/gpt-zero"), Some(0.0));
+        assert_eq!(ratio_for("anthropic/claude-hit"), Some(0.8));
+        assert_eq!(ratio_for("anthropic/claude-cold"), Some(0.0));
+        assert_eq!(ratio_for("anthropic/claude-miss"), Some(0.0));
+        assert_eq!(ratio_for("unknown/missing-usage"), None);
+
+        // Totals across all 5 observed turns: 17,000 cache reads / 50,000 effective input = 0.340.
+        assert_eq!(report.totals.cache_hit_ratio, Some(0.34));
     }
 }
