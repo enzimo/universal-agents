@@ -1,7 +1,7 @@
 """People's and agents' knowledge base commands at the team's address.
 
 ``knowledge.list``, ``.read``, ``.history``, ``.write``, ``.add_note``, ``.archive``,
-``.revert``, ``.merge``, ``.list_contributions``, ``.count_contributions``,
+``.revert``, ``.mark``, ``.merge``, ``.list_contributions``, ``.count_contributions``,
 ``.read_contribution``, ``.publish_contribution`` and ``.withdraw_contribution``.
 They run on the team's database through ``knowledge_base.service``:
 
@@ -59,6 +59,7 @@ from custom_messages.wire.models import (
     KnowledgeHistoryBody,
     KnowledgeListBody,
     KnowledgeListContributionsBody,
+    KnowledgeMarkBody,
     KnowledgeMergeBody,
     KnowledgePublishContributionBody,
     KnowledgeReadBody,
@@ -111,13 +112,13 @@ from visual_language.ask_conversation import (
 )
 
 KNOWLEDGE_ACTIONS = (
-    "list", "read", "history", "write", "save_ask_conversation", "add_note", "archive", "revert", "merge",
+    "list", "read", "history", "write", "save_ask_conversation", "add_note", "archive", "revert", "mark", "merge",
     "list_contributions", "count_contributions", "read_contribution",
     "publish_contribution", "withdraw_contribution",
 )
 KNOWLEDGE_KINDS = tuple(f"knowledge.{action}" for action in KNOWLEDGE_ACTIONS)
 _CHANGES = frozenset({
-    "write", "save_ask_conversation", "add_note", "archive", "revert", "merge",
+    "write", "save_ask_conversation", "add_note", "archive", "revert", "mark", "merge",
     "publish_contribution", "withdraw_contribution",
 })
 _MERGE_ROLES = frozenset({"lead_host", "worker_host"})
@@ -912,7 +913,7 @@ def _list(request: _Request) -> dict[str, Any]:
         {
             "outcome": "ok",
             "pages": [
-                _summary(hit.page, hit.snippet, include_ask_summary=True, logger=request.logger)
+                {**_summary(hit.page, hit.snippet, include_ask_summary=True, logger=request.logger), **_mark_shown(hit.page)}
                 for hit in hits
             ],
         },
@@ -1016,6 +1017,15 @@ def _revert(change: _Change, outcome: CommandOutcome) -> None:
     )
 
 
+def _mark(change: _Change, outcome: CommandOutcome) -> None:
+    request = change.request
+    body = cast(KnowledgeMarkBody, request.body)
+    request.service.mark(
+        request.actor, request.reference, body.sensitivity, base_revision=_version(body.seen_version),
+        command_outcome=outcome,
+    )
+
+
 def _merge(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
     body = cast(KnowledgeMergeBody, request.body)
@@ -1059,6 +1069,7 @@ _CHANGERS: dict[str, Callable[[_Change, CommandOutcome], None]] = {
     "add_note": _add_note,
     "archive": _archive,
     "revert": _revert,
+    "mark": _mark,
     "merge": _merge,
     "publish_contribution": _publish_contribution,
     "withdraw_contribution": _withdraw_contribution,
@@ -1144,6 +1155,14 @@ def _summary(
     return summary
 
 
+def _mark_shown(page: KnowledgePage) -> dict[str, Any]:
+    """The page's mark and who set it; nothing for team pages and while nobody reviewed the page."""
+
+    if page.space is not KnowledgeSpace.PERSONAL or not page.sensitivity:
+        return {}
+    return {"sensitivity": page.sensitivity, "marked_by": page.sensitivity_set_by}
+
+
 def _page(request: _Request, reference: str, *, revision: int = 0) -> dict[str, Any]:
     view = request.service.read(request.actor, reference, revision=revision)
     _page_latest, latest = request.service.history(request.actor, view.page.reference(), limit=1)
@@ -1171,6 +1190,7 @@ def _detail(
     detail = {
         "type": "inline",
         **_summary(page),
+        **_mark_shown(page),
         "title": source.title,
         "page_type": source.page_type,
         "summary": source.summary,

@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { localTimeFormatter } from "../assistant_gateway/onboarding_web/assets/settings_support.mjs";
 import {
   KNOWLEDGE_API, KNOWLEDGE_APPROVAL_PATH, KNOWLEDGE_COUNTS_PATH, TEXT, bulkConfirmLabel, createKnowledgeClient, createKnowledgePage, mergedText,
-  pendingProposals, proposalCountLabel,
+  pageMark, pendingProposals, proposalCountLabel,
 } from "../assistant_gateway/onboarding_web/assets/knowledge_page.mjs";
 import { describeFlag, lineDiff } from "../assistant_gateway/onboarding_web/assets/knowledge_render.mjs";
 import { createAuthentication } from "../assistant_gateway/onboarding_web/assets/chat_authentication.mjs";
@@ -384,6 +384,37 @@ test("archive asks for a second click on the same button before it sends", async
   }));
   assert.deepEqual(request.body, { session_key: "sess_1", base_revision: 2 });
   assert.match(f.nodes["knowledge-viewer"].textContent, /Archived\. Every revision is kept/);
+});
+
+test("a personal page says who may hear about it, and the person decides with one click", async () => {
+  const f = fixture();
+  await openDeploys(f);
+  assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-mark").length, 0);
+
+  await openDeploys(f, { space: "personal", sensitivity: "sensitive", marked_by: "agent" });
+  const row = byClass(f.nodes["knowledge-viewer"], "knowledge-mark")[0];
+  assert.match(row.textContent, /Sensitive · suggested/);
+  assert.deepEqual(buttonLabels(row), ["Keep sensitive", "Fine to mention"]);
+  click(buttonNamed(row, "Fine to mention"));
+  const request = await answer(f.requests, `${KNOWLEDGE_API}/pages/personal/deploys/mark`, jsonResponse({
+    status: "ok", page: detail({ space: "personal", sensitivity: "ordinary", marked_by: "person" }),
+  }));
+  assert.deepEqual(request.body, { session_key: "sess_1", sensitivity: "ordinary", base_revision: 2 });
+  assert.match(f.nodes["knowledge-viewer"].textContent, /Fine to mention in groups/);
+
+  await openDeploys(f, { space: "personal", status: "archived" });
+  assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-mark").length, 0);
+});
+
+test("a page nobody reviewed counts as sensitive, and a decided page offers only the other choice", () => {
+  assert.equal(pageMark({ space: "team", sensitivity: "sensitive" }), null);
+  const words = fields => {
+    const mark = pageMark({ space: "personal", ...fields });
+    return [mark.label, mark.sensitive, mark.choices.map(choice => choice.label)];
+  };
+  assert.deepEqual(words({}), ["Not reviewed · treated as sensitive", true, ["Keep sensitive", "Fine to mention"]]);
+  assert.deepEqual(words({ sensitivity: "sensitive", marked_by: "person" }), ["Sensitive", true, ["Fine to mention"]]);
+  assert.deepEqual(words({ sensitivity: "ordinary", marked_by: "agent" }), ["Fine to mention in groups", false, ["Mark sensitive"]]);
 });
 
 test("history lists revisions with who and when, and Revert needs a second click", async () => {

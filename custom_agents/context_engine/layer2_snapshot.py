@@ -298,6 +298,26 @@ def canonical_snapshot_sha256(snapshot_doc: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _marks_pages_or_topics(snapshot_doc: Mapping[str, Any]) -> bool:
+    """Whether a frozen snapshot shows a knowledge page or topic marked sensitive."""
+
+    for section, entries in (("kb_catalog", "expanded_pages"), ("dream_topic_map", "topics")):
+        raw = snapshot_doc.get(section)
+        if isinstance(raw, Mapping) and any(
+            isinstance(entry, Mapping) and entry.get("sensitive") for entry in raw.get(entries) or ()
+        ):
+            return True
+    return False
+
+
+def _shows_sensitive_rule(snapshot_doc: Mapping[str, Any]) -> bool:
+    """Whether the frozen prompt explains the mark (``render_layer2_snapshot``)."""
+
+    banks = snapshot_doc.get("banks")
+    has_personal_facts = isinstance(banks, Mapping) and bool(banks.get(USERMEM_BANK))
+    return has_personal_facts or _marks_pages_or_topics(snapshot_doc)
+
+
 def render_layer2_snapshot(
     snapshot_doc: Mapping[str, Any],
     *,
@@ -335,6 +355,11 @@ def render_layer2_snapshot(
         wrapped = wrap_recalled_memory_block(bank, "\n".join(lines))
         if wrapped:
             parts.append(wrapped)
+
+    shows_usermem = USERMEM_BANK not in excluded and bool(banks.get(USERMEM_BANK))
+    if not shows_usermem and _marks_pages_or_topics(snapshot_doc):
+        # Nobody reads the rule under User Memory when the person has no facts.
+        parts.append(f"## Sensitive Memories\n{SENSITIVE_MEMORY_RULE}")
 
     kb_catalog = snapshot_doc.get("kb_catalog") if isinstance(snapshot_doc.get("kb_catalog"), Mapping) else None
     if kb_catalog and "kb_catalog" not in excluded and "knowledge_recall" not in excluded:
@@ -492,6 +517,7 @@ def consolidate_active_deltas(deltas: Sequence[Mapping[str, Any]]) -> list[dict[
                     "title": str(change.get("title") or ""),
                     "summary_sha256": str(change.get("summary_sha256") or ""),
                     "line": neutralize_context_delta_tags(str(change.get("line") or "").strip()),
+                    "sensitive": bool(change.get("sensitive")),
                 }
             elif kind == "kb_topic":
                 space = str(change.get("space") or "")
@@ -643,7 +669,7 @@ def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Opt
     )
 
 
-def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
+def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, bool]:
     """Compare rendered KB catalog pages strictly by rendered metadata, ignoring revision/updated_at."""
 
     return (
@@ -651,6 +677,7 @@ def _kb_page_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str]:
         str(entry.get("topic_path") or ""),
         str(entry.get("title") or ""),
         str(entry.get("summary_sha256") or ""),
+        bool(entry.get("sensitive")),
     )
 
 
@@ -700,6 +727,7 @@ def _diff_against_effective(
     live_banks_raw = live_snapshot.get("banks") if isinstance(live_snapshot.get("banks"), Mapping) else {}
 
     changes: list[dict[str, Any]] = []
+    rule_shown = _shows_sensitive_rule(base_snapshot)
 
     for sec_key in ORDERED_LAYER2_SECTION_KEYS:
         prev_lines = _non_empty_lines(eff_sections.get(sec_key) or "")
@@ -855,6 +883,11 @@ def _diff_against_effective(
 
         for pid, live_entry in sorted(live_kb_pages.items()):
             prev_entry = eff_kb_pages.get(pid)
+            # As for facts: no older unmarked line, and no mark without the rule that explains it.
+            if live_entry.get("sensitive") and (
+                not rule_shown if prev_entry is None else not prev_entry.get("sensitive")
+            ):
+                return "kb_page_marked_sensitive", []
             if prev_entry is None:
                 changes.append(
                     {
@@ -867,6 +900,7 @@ def _diff_against_effective(
                         "title": str(live_entry.get("title") or ""),
                         "summary_sha256": str(live_entry.get("summary_sha256") or ""),
                         "line": str(live_entry.get("line") or ""),
+                        "sensitive": bool(live_entry.get("sensitive")),
                     }
                 )
             elif _kb_page_fingerprint(prev_entry) != _kb_page_fingerprint(live_entry):
@@ -881,6 +915,7 @@ def _diff_against_effective(
                         "title": str(live_entry.get("title") or ""),
                         "summary_sha256": str(live_entry.get("summary_sha256") or ""),
                         "line": str(live_entry.get("line") or ""),
+                        "sensitive": bool(live_entry.get("sensitive")),
                     }
                 )
 
@@ -924,7 +959,9 @@ def _diff_against_effective(
         for tid, live_entry in sorted(live_dream_by_id.items()):
             prev_entry = eff_dream_topics.get(tid)
             rendered_delta_line = str(live_entry.get("delta_line") or live_entry.get("line") or "")
-            if live_entry.get("sensitive") and prev_entry is not None and not prev_entry.get("sensitive"):
+            if live_entry.get("sensitive") and (
+                not rule_shown if prev_entry is None else not prev_entry.get("sensitive")
+            ):
                 return "dream_topic_marked_sensitive", []
             if prev_entry is None:
                 changes.append(

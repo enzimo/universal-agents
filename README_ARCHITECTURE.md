@@ -1821,11 +1821,12 @@ plus task history:
     verified person (`custom_tools.providers._user_scope`) and refuses system or
     unverified tasks, and calls are refused when the requested bank is disabled
     or not hydrated for the calling agent (`enabled` / `hydrate_into_context`).
-  - **Sensitive memories and who reads the chat.** A personal fact and a Dream
-    topic are each `sensitive`, `ordinary` or not reviewed
+  - **Sensitive memories and who reads the chat.** A personal fact, a Dream
+    topic and a personal knowledge page are each `sensitive`, `ordinary` or not reviewed
     (`ua_kernel/memory_sensitivity.py` holds the vocabulary, the rules for
     changing a mark and the prompt wording). Prompts show `[sensitive]` beside
-    everything that is not `ordinary`, with one rule under `## User Memory`, and
+    everything that is not `ordinary`, with one rule under `## User Memory` (under
+    `## Sensitive Memories` when the person has no facts), and
     `render_current_request_context` adds who reads the reply. Why a mark and a
     rule rather than leaving sensitive facts out: in tests an agent that could
     not see a limit broke it, and one that saw the mark, the chat line and the
@@ -1858,8 +1859,16 @@ plus task history:
     - *Prompt cache:* a memory that becomes sensitive rebuilds the frozen
       Layer 2 snapshot, so no older unmarked line stays beside the marked one;
       the other direction is an ordinary delta.
-    - *Not covered:* earlier-thread hints, running work, and personal knowledge
-      pages carry no mark.
+    - *Personal knowledge pages:* `knowledge_pages` carries the mark
+      (`set_page_sensitivity`); it is no page text, so marking makes no revision.
+      The catalog, search results, page reads and backlinks show it. New text or
+      a new note sends an `ordinary` page back to review unless the person both
+      marked it and wrote the text, and a merged page keeps the more careful mark.
+      Agents name the `record_digest` they listed (revision and open notes) and
+      people the revision they were shown, so nobody marks text they have not
+      seen. People mark a page in both Knowledge views (`knowledge.mark`,
+      protocol 1.11, gateway only). Team pages have no mark: the team reads them.
+    - *Not covered:* earlier-thread hints and running work carry no mark.
   - **Version-bound derived summaries and background summarizing.**
     `pinned_memory_facts_active` stores derived summary and attempt columns
     (`summary_text`, `summary_source_sha256`, `summary_attempt_sha256`,

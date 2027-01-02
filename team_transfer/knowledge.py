@@ -8,7 +8,8 @@ automatic database row retention (``storage.retention_rules``), so exports carry
 only pending and unpruned records.
 
 Version 2 added redirects (a merged page's name leading to the page it was
-merged into).
+merged into). Version 4 added the sensitivity mark of a personal page with who
+set it, so what the person decided stays their decision.
 
 Why these choices:
 
@@ -142,6 +143,7 @@ def _row_problem(table: KnowledgeTable, row: dict[str, Any]) -> str:
 
     from knowledge_base.text import normalize_topic_path
     from ua_kernel.knowledge.vocabulary import KnowledgeSpace
+    from ua_kernel.memory_sensitivity import SENSITIVITY_SETTERS, checked_mark
     from storage.knowledge_repository import KNOWLEDGE_TABLE_COLUMNS, knowledge_row_converters
 
     table_name = _TABLES[table]
@@ -154,6 +156,10 @@ def _row_problem(table: KnowledgeTable, row: dict[str, Any]) -> str:
             KnowledgeSpace(str(row[_SPACE_COLUMNS[table]]))
         else:
             converted = knowledge_row_converters()[table_name](row)
+            if table is KnowledgeTable.PAGE:
+                checked_mark(row["sensitivity"])
+                if row["sensitivity"] and row["sensitivity_set_by"] not in SENSITIVITY_SETTERS:
+                    raise ValueError(f"a mark is set by {' or '.join(SENSITIVITY_SETTERS)}.")
             if "topic_path" in row:
                 raw_topic = row["topic_path"]
                 if not isinstance(raw_topic, str):
@@ -217,7 +223,7 @@ def _link_problem(row: dict[str, Any], page: dict[str, Any]) -> str:
 
 class KnowledgeSection:
     name: ClassVar[str] = "knowledge"
-    schema_version: ClassVar[int] = 3
+    schema_version: ClassVar[int] = 4
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = KnowledgeTransferRecordV1
@@ -345,7 +351,24 @@ def _upgrade_knowledge_v2_to_v3(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-SECTION_UPGRADES[(KnowledgeSection.name, 2, KnowledgeSection.schema_version)] = _upgrade_knowledge_v2_to_v3
+def _upgrade_knowledge_v3_to_v4(records: SectionRecords) -> SectionRecords:
+    """Pages exported before the marks have none, so personal pages count as not reviewed."""
+
+    unmarked = {"sensitivity": None, "sensitivity_set_by": None, "sensitivity_told_at_utc": None}
+    return [
+        {**raw, "row": {**unmarked, **raw["row"]}}
+        if raw.get("table") == KnowledgeTable.PAGE.value and isinstance(raw.get("row"), dict)
+        else raw
+        for raw in records
+    ]
+
+
+def _upgrade_knowledge_v2_to_v4(records: SectionRecords) -> SectionRecords:
+    return _upgrade_knowledge_v3_to_v4(_upgrade_knowledge_v2_to_v3(records))
+
+
+SECTION_UPGRADES[(KnowledgeSection.name, 2, KnowledgeSection.schema_version)] = _upgrade_knowledge_v2_to_v4
+SECTION_UPGRADES[(KnowledgeSection.name, 3, KnowledgeSection.schema_version)] = _upgrade_knowledge_v3_to_v4
 TEAM_ID_RENAMES[KnowledgeSection.name] = _renamed_knowledge
 
 __all__ = ["KnowledgeSection", "KnowledgeTable", "KnowledgeTransferRecordV1", "record_key"]

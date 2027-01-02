@@ -316,7 +316,7 @@
       "name": "knowledge",
       "payload_models": [],
       "record_model": "KnowledgeTransferRecordV1",
-      "schema_version": 3
+      "schema_version": 4
     },
     {
       "name": "broker_credentials",

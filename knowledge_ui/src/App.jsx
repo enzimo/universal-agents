@@ -29,6 +29,7 @@ import {
 } from "./workspace/preferences.mjs";
 import { handleWorkspaceKeydown } from "./workspace/shortcuts.mjs";
 import { formatRefusalMessage } from "./workspace/proposals.mjs";
+import { MARK_FAILED } from "../../assistant_gateway/onboarding_web/assets/knowledge_page.mjs";
 import { canMoveFocusFrom } from "./workspace/focus.mjs";
 import {
   buildKnowledgeViewPayload,
@@ -1034,6 +1035,34 @@ export function KnowledgeApp({
     }
   }, [apiClient, page, pushUrl, isSameActiveArticle]);
 
+  /** Say whether others in a group chat may hear about this personal page; the page's text stays as it is. */
+  const handleMark = useCallback(async choice => {
+    if (!page) return;
+    const targetSpace = page.space;
+    const requestedSlug = activeNavRef.current.slug;
+    const startedRevision = activeNavRef.current.revision ?? null;
+    const actionId = ++latestActionRef.current;
+    setActionBusy(true);
+    setPageError("");
+    setStatusNotice("");
+    try {
+      const res = await apiClient.markPage(targetSpace, page.page, {
+        sensitivity: choice.sensitivity,
+        base_revision: page.revision,
+      });
+      if (!isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) return;
+      if (res?.page) setPage(preserveRedirectedFrom(res.page, page));
+      setStatusNotice(choice.done);
+    } catch (err) {
+      if (isSameActiveArticle(targetSpace, requestedSlug, startedRevision)) {
+        pendingStatusErrorFocusRef.current = { actionId };
+        setPageError(formatRefusalMessage(err, MARK_FAILED));
+      }
+    } finally {
+      if (latestActionRef.current === actionId) setActionBusy(false);
+    }
+  }, [apiClient, page, isSameActiveArticle]);
+
   const handleRestore = useCallback(async () => {
     if (!page) return;
     const isHistorical =
@@ -1679,6 +1708,7 @@ export function KnowledgeApp({
               onArchive={handleArchive}
               onRestore={handleRestore}
               onRevertToShown={handleRevert}
+              onMark={handleMark}
               onRefresh={() => {
                 setStatusNotice("");
                 setPageTick(t => t + 1);

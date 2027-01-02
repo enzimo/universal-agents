@@ -106,6 +106,18 @@
         },
         "ask_conversation": {
           "$ref": "knowledge.read.reply.schema.json#/$defs/ask_conversation_summary"
+        },
+        "sensitivity": {
+          "$ref": "../common.schema.json#/$defs/memory_sensitivity",
+          "description": "A personal page's mark; left out for team pages and while nobody has reviewed the page, which then counts as sensitive."
+        },
+        "marked_by": {
+          "type": "string",
+          "enum": [
+            "person",
+            "agent"
+          ],
+          "description": "Who set the mark; sent together with sensitivity."
         }
       },
       "required": [
@@ -243,6 +255,18 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 256
+            },
+            "sensitivity": {
+              "$ref": "../common.schema.json#/$defs/memory_sensitivity",
+              "description": "A personal page's mark; left out for team pages and while nobody has reviewed the page, which then counts as sensitive."
+            },
+            "marked_by": {
+              "type": "string",
+              "enum": [
+                "person",
+                "agent"
+              ],
+              "description": "Who set the mark; sent together with sensitivity."
             }
           },
           "required": [

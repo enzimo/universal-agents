@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from custom_messages.enums import ChangeRefusal
+from ua_kernel.memory_sensitivity import SensitivityMark, shown_as_sensitive
 from ua_kernel.knowledge.vocabulary import (
     ActorKind,
     ChangeKind,
@@ -97,6 +98,20 @@ class KnowledgePage:
     updated_by_kind: str
     updated_by_agent_type: str
     topic_path: str = ""
+    # Whether others in a group chat may hear about a personal page, who said so, and when the
+    # person was told an agent marked it (ua_kernel.memory_sensitivity). Empty until reviewed,
+    # and always empty for team pages, which the whole team reads anyway.
+    sensitivity: Optional[str] = None
+    sensitivity_set_by: Optional[str] = None
+    sensitivity_told_at_utc: Optional[str] = None
+
+    @property
+    def sensitivity_mark(self) -> SensitivityMark:
+        return SensitivityMark(self.sensitivity, self.sensitivity_set_by)
+
+    @property
+    def sensitive(self) -> bool:
+        return self.space is KnowledgeSpace.PERSONAL and shown_as_sensitive(self.sensitivity)
 
     @property
     def key(self) -> PageKey:
@@ -122,9 +137,35 @@ class KnowledgeCatalogEntry:
     tags: tuple[str, ...]
     revision: int
     updated_at_utc: str
+    sensitivity: Optional[str] = None
+
+    @property
+    def sensitive(self) -> bool:
+        return self.space is KnowledgeSpace.PERSONAL and shown_as_sensitive(self.sensitivity)
 
     def reference(self) -> str:
         return f"{self.space.value}/{self.slug}"
+
+
+@dataclass(frozen=True)
+class PersonalPageMark:
+    """One personal page as its sensitivity is reviewed: the start of its text, its open notes and its mark."""
+
+    page_id: str
+    slug: str
+    title: str
+    summary: str
+    excerpt: str
+    shortened: bool
+    open_notes: tuple[str, ...]
+    record_digest: str
+    updated_at_utc: str
+    sensitivity: Optional[str] = None
+    sensitivity_set_by: Optional[str] = None
+    sensitivity_told_at_utc: Optional[str] = None
+
+    def reference(self) -> str:
+        return f"{KnowledgeSpace.PERSONAL.value}/{self.slug}"
 
 
 @dataclass(frozen=True)

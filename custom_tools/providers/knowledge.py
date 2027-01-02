@@ -33,7 +33,8 @@ from custom_messages.records.knowledge import (
     SearchHit,
 )
 from knowledge_base.service import DraftInput, KnowledgeService, PageView, WriteResult, knowledge_service_for
-from ua_kernel.knowledge.vocabulary import ActorKind
+from ua_kernel.knowledge.vocabulary import ActorKind, KnowledgeSpace
+from ua_kernel.memory_sensitivity import SENSITIVE_LABEL
 from runtime_settings.knowledge import knowledge_settings
 from storage.access_repository import AccessRepository
 
@@ -133,6 +134,8 @@ def _by(kind: str, agent_type: str) -> str:
 def _page_summary(page: KnowledgePage) -> dict[str, Any]:
     return {
         "page": page.reference(),
+        # Only personal pages have it: others in a group chat must not hear about the page.
+        **({"sensitive": page.sensitive} if page.space is KnowledgeSpace.PERSONAL else {}),
         "title": page.title,
         "type": page.page_type,
         "topic_path": page.topic_path,
@@ -246,7 +249,11 @@ def _read_payload(view: PageView) -> dict[str, Any]:
         **_page_summary(view.page),
         "status": view.page.status.value,
         "body": shown.body if shown else view.page.body,
-        "linked_from": [linked.reference() for linked in view.backlinks],
+        # A page's name alone can tell, so a sensitive one is marked here too.
+        "linked_from": [
+            f"{linked.reference()} {SENSITIVE_LABEL}" if linked.sensitive else linked.reference()
+            for linked in view.backlinks
+        ],
         "open_notes": [
             {"note_id": note.note_id, "text": note.body, "by": _by(note.actor_kind, note.actor_agent_type), "at": note.created_at_utc}
             for note in view.open_notes
@@ -378,6 +385,7 @@ def knowledge_history(page: str, limit: int = 10) -> str | dict[str, Any]:
         return {
             "ok": True,
             "page": current.reference(),
+            **({"sensitive": current.sensitive} if current.space is KnowledgeSpace.PERSONAL else {}),
             "current_revision": current.revision,
             "revisions": [
                 {

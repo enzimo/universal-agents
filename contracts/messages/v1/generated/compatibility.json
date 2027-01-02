@@ -6,7 +6,7 @@
     "minors": "any; a newer minor's unknown optional fields are ignored"
   },
   "authority_token_domain": "universal-agents/authority-token/v1",
-  "contract_sha256": "53d419231e3724226c0580eee4cd73bad7eaff65aaa1ba531f4bef4f9537db37",
+  "contract_sha256": "eb0be87960fd74b062ce3abcef9ef2abe7abbdd8d0c51b7878c7ea6961c1bcd7",
   "kinds": [
     "access.decision",
     "access.request",
@@ -63,6 +63,7 @@
     "knowledge.history",
     "knowledge.list",
     "knowledge.list_contributions",
+    "knowledge.mark",
     "knowledge.merge",
     "knowledge.publish_contribution",
     "knowledge.read",
@@ -166,7 +167,7 @@
     "topics.tag_thread",
     "wait.ended"
   ],
-  "protocol": "1.10",
+  "protocol": "1.11",
   "signing_domain": "universal-agents/message-frame/v1",
   "state_records": [
     "agent",

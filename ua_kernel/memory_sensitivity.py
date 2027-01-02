@@ -1,7 +1,7 @@
 """Which of a person's memories other people may not learn about, in one place.
 
-A personal fact (usermem) or Dream topic is ``sensitive``, ``ordinary`` or not
-reviewed yet (None). Agents propose the mark from common sense, the person
+A personal fact (usermem), Dream topic or personal knowledge page is ``sensitive``,
+``ordinary`` or not reviewed yet (None). Agents propose the mark from common sense, the person
 confirms or changes it. An agent never changes a mark the person set, and never
 turns ``sensitive`` into ``ordinary``: only the person can say that something
 private may be mentioned.

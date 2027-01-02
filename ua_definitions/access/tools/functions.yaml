@@ -362,7 +362,7 @@ tools:
         values: {list: read, create: write, replace: write, delete: full, undo: write, summarize: write, clear_summary: write}
         record_kinds: {create: memory_fact, replace: memory_fact, delete: memory_fact, undo: memory_fact, summarize: none, clear_summary: none}
         always_shown: true
-      # Which facts and Dream topics are sensitive. Facts' marks are ordered in the store.
+      # Which facts, Dream topics and personal knowledge pages are sensitive. Facts' marks are ordered in the store.
       memory_marks:
         argument: action
         values: {list: read, mark: write}

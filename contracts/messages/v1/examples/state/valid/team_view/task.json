@@ -1,6 +1,6 @@
 {
   "record": "team_view",
-  "protocol": "1.10",
+  "protocol": "1.11",
   "key": "team_example.task.t1",
   "writer": {
     "type": "host",
@@ -29,5 +29,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "wbfdzm3_yHhKTiKn4QqFVRjapNg562VVJ7BDMNXchok",
-  "signature": "I2oKA4ciPUQgEugrQqC4Y9XzXg4WxJOlXgl3AAeF5NE2Xl_f0VaL68LammyIQZTsxzhyebc-okB5Me8PJqOuBw"
+  "signature": "Ug8L6hznLCD2v5hDqg8EtjOMYSSADuAGsqO9BDme1m9xRufqDt0__r9p248AjMZCqoZdriYSARCRJ6ZApHFACA"
 }

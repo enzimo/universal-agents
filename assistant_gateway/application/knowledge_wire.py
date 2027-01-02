@@ -142,6 +142,12 @@ def _revert_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
             "reason": REVERT_REASON}
 
 
+def _mark_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
+    if payload.space != "personal" or payload.sensitivity is None:
+        raise KnowledgeRequestNotSent("Only your personal pages can be marked, as sensitive or as fine to mention.")
+    return {**_page_of(payload), "seen_version": str(payload.base_revision), "sensitivity": payload.sensitivity}
+
+
 def _publish_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
     body: dict[str, Any] = {"contribution_id": payload.contribution_id, "edited": payload.edited}
     if payload.base_revision:
@@ -167,6 +173,7 @@ _BODIES: dict[KnowledgeCommandAction, Callable[[KnowledgeCommandPayload], dict[s
     KnowledgeCommandAction.ADD_NOTE: _add_note_body,
     KnowledgeCommandAction.ARCHIVE: _archive_body,
     KnowledgeCommandAction.REVERT: _revert_body,
+    KnowledgeCommandAction.MARK: _mark_body,
     KnowledgeCommandAction.LIST_CONTRIBUTIONS: lambda payload: {"offset": payload.offset, "limit": payload.limit},
     KnowledgeCommandAction.COUNT_CONTRIBUTIONS: lambda payload: {},
     KnowledgeCommandAction.READ_CONTRIBUTION: lambda payload: {"contribution_id": payload.contribution_id},
@@ -259,6 +266,7 @@ class _Views:
             topic_path=str(page.get("topic_path") or ""), revision=int(page["seen_version"]),
             status=page["status"], updated_at_utc=page["updated_at"], snippet=str(snippet.get("text", "")),
             ask_conversation=ask_summary,
+            sensitivity=page.get("sensitivity", ""), marked_by=page.get("marked_by", ""),
         )
 
     def page(self, page: dict[str, Any]) -> KnowledgePageDetailPayload:

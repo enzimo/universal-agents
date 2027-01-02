@@ -1,5 +1,5 @@
 {
-  "protocol": "1.10",
+  "protocol": "1.11",
   "kind": "task.request",
   "message_id": "01928f3a-7b2c-7206-8000-000000000206",
   "idempotency_key": "task.request:EFr1Z4iyku6FXnT7f05sxFXrmrXSJ7PHIdMJ0aH_2WY",
@@ -42,5 +42,5 @@
     "instructions": "Quote a price for printing 200 copies of the attached flyer."
   },
   "body_digest": "tw4sJnHpUJce5CEtRmWaY_di_RdF3jKDEEUQnDG3Efg",
-  "signature": "DxhWakT3SWB8GuvAlLRMjsm03tf4DQKKQH7yXf1lyuy_8hLTvRVmZEjQRp0PlkT41_cTsbPde0LvzSiZPA9-Dg"
+  "signature": "2aTiPOiUpfSsXC2N4_yo8pdXwk4AQytOpycK1FXpChZDbAEOCwtvI-XrDWBJ2fCdx4Mu4-9-gbf0GrjNaBRzBg"
 }

@@ -5,7 +5,7 @@ from ``KnowledgeRepository.count_catalog_topics`` (exact unbounded ``GROUP BY``
 counts across all visible active non-saved-ask pages) and
 ``KnowledgeRepository.list_catalog_entries`` (deterministic non-recency SQL
 ordering). Stored snapshot fingerprints intentionally cover only rendered
-metadata ``(reference, topic_path, title, summary_sha256)`` plus exact topic
+metadata ``(reference, topic_path, title, summary_sha256, sensitive)`` plus exact topic
 counts — never ``revision`` or ``updated_at_utc`` — so body-only page edits
 keep the frozen Layer-2 snapshot byte-identical with zero ``<kb_delta>`` noise.
 """
@@ -20,6 +20,7 @@ from typing import Any, Optional
 from custom_agents.turn_provenance import neutralize_fence_tags, wrap_knowledge_catalog_block
 from custom_messages.records.knowledge import KnowledgeCatalogEntry
 from ua_kernel.knowledge.vocabulary import KnowledgeSpace
+from ua_kernel.memory_sensitivity import SENSITIVE_LABEL
 
 DEFAULT_KB_CATALOG_TOKEN_BUDGET = 4_000
 MIN_KB_CATALOG_TOKEN_BUDGET = 2_000
@@ -73,10 +74,12 @@ def _format_page_line(entry: KnowledgeCatalogEntry, *, max_summary_chars: int) -
     title = _single_line(neutralize_fence_tags(entry.title)) or entry.slug
     compact_sum = _compact_summary(entry.summary, max_chars=max_summary_chars)
     sum_sha = _summary_sha256(compact_sum)
+    # A personal page others in a group chat must not hear about, unreviewed ones included.
+    mark = f"{SENSITIVE_LABEL} " if entry.sensitive else ""
     if compact_sum:
-        line = f"  - {reference} — {title}: {compact_sum}"
+        line = f"  - {reference} — {mark}{title}: {compact_sum}"
     else:
-        line = f"  - {reference} — {title}"
+        line = f"  - {reference} — {mark}{title}"
     return line, compact_sum, sum_sha
 
 
@@ -250,6 +253,7 @@ def build_knowledge_catalog_snapshot(
                     "title": _single_line(neutralize_fence_tags(entry.title)) or entry.slug,
                     "summary_sha256": sum_sha,
                     "line": line,
+                    "sensitive": entry.sensitive,
                 }
             )
             remaining_tokens = max(0, remaining_tokens - cost)

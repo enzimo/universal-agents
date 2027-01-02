@@ -179,7 +179,8 @@ can also just ask the assistant "What do you remember about me?" or "Forget that
 #### Sensitive memories and group chats
 
 Your assistant also answers in group chats, where other people read the reply.
-Each personal memory is therefore either **sensitive** or **fine to mention**.
+Each personal memory, and each of your personal knowledge pages, is therefore
+either **sensitive** or **fine to mention**.
 In a group, the assistant never mentions a sensitive memory but still acts on
 it: it leaves out desserts that do not fit your diabetes without saying why. In a
 private chat it uses every memory normally.
@@ -194,6 +195,9 @@ private chat it uses every memory normally.
   `/usermem mark <number> ordinary`. Agents never overrule a mark you set. If an
   agent rewrites a memory you called fine to mention, the new text is reviewed
   again.
+- For a personal knowledge page, use the same two buttons at the top of the page.
+  When an agent changes the text or adds a note, a page that was fine to mention is
+  reviewed again. Team pages have no mark, because your whole team can read them.
 - You can also tell the assistant, for example "Treat anything about the house
   sale as sensitive." It then marks what it already knows about the subject and
   what it learns later. This is also how you change the mark of a topic the
