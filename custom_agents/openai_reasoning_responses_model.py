@@ -424,6 +424,23 @@ class OpenAIReasoningResponsesModel(OpenAIResponsesModel):
                                     "data": delta,
                                 }
                             )
+                    elif event_type in ("response.refusal.delta", "response.refusal.done"):
+                        if incomplete_finish_reason is None:
+                            incomplete_finish_reason = _FINISH_FILTERED
+                        delta = getattr(event, "delta", None)
+                        if isinstance(delta, str) and delta:
+                            chunks, data_type = self._stream_switch_content(
+                                "text", data_type
+                            )
+                            for chunk in chunks:
+                                yield chunk
+                            yield self._format_chunk(
+                                {
+                                    "chunk_type": "content_delta",
+                                    "data_type": "text",
+                                    "data": delta,
+                                }
+                            )
                     elif event_type == "response.output_text.annotation.added":
                         annotation = getattr(event, "annotation", None)
                         if annotation and annotation.get("type") == "url_citation":

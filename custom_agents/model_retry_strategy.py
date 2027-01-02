@@ -29,7 +29,7 @@ from typing import Any
 from strands.hooks.events import AfterModelCallEvent
 from strands.retry import BackoffContext, BackoffStrategy, ModelRetryStrategy, RetryDecision
 
-from ua_kernel.provider_errors import iter_exception_chain
+from ua_kernel.provider_errors import classify_provider_error, iter_exception_chain
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,8 @@ def _status_code_from_exception(exc: BaseException) -> int | None:
 def is_quota_exhausted_error(exception: BaseException) -> bool:
     """Return whether ``exception`` (or any cause in its chain) indicates exhausted billing/quota."""
 
+    if classify_provider_error(exception).billing_exhausted:
+        return True
     for current in iter_exception_chain(exception):
         if _status_code_from_exception(current) == 402:
             return True

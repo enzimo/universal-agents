@@ -33,9 +33,10 @@ the normal profile's job. Every CI job that builds `ua-cedar-authorizer`
 `UA_REQUIRE_CEDAR=1` so Cedar-backed tests fail rather than silently skip if
 the binary is missing. A successful suite took 50 minutes on the shared
 runner; setup and cleanup brought the job to 63 minutes and exceeded the
-previous one-hour deadline. It stops at the first failure so its traceback is
-reported before a later deadline can hide it, and reports the slowest tests
-after completion.
+previous one-hour deadline. It stops after ten failures (`--maxfail=10`), so one
+run shows more than one problem without running on when everything is broken. In CI
+`tests/conftest.py` prints each failure as it happens, so a later deadline cannot
+hide it. The slowest tests are reported after completion.
 
 Both profiles share their test files between four pytest processes
 (`UA_TEST_PROCESSES`, pytest-xdist). In one process the suite used about one of
@@ -65,8 +66,8 @@ the three PostgreSQL test steps (`ua-telemetry` Rust tests,
 `tests/live_postgres_storage_validation.py`, and `pytest -m postgres`) run
 independently so an earlier failure does not hide later results, and a final
 gate step prints all three outcomes and fails the job if any did not succeed.
-Within the pytest step itself, `-x` stops at the first failure and `--durations=20`
-reports the slowest tests so a later job timeout cannot hide a failure.
+Within the pytest step itself, `--maxfail=10` and the immediate failure output work
+as in the fast job, and `--durations=20` reports the slowest tests.
 
 Jobs that need the development environment install it with
 `scripts/install_ci_python.py`, which uses uv with the same lock files and
@@ -132,6 +133,17 @@ lock file (MkDocs and Material only) instead of the full development lock.
 a commit that has already passed; one that failed runs again the next night. It
 publishes nothing and is separate from the nightly pre-releases of `nightly.yml`.
 GitHub notifies the person who last changed the schedule when a night fails.
+
+A release candidate does not repeat what a night already ran. When
+`nightly-checks.yml` passed on exactly the tagged commit in the last seven days
+(`nightly-pass.yml` looks this up), **Test Profiles** runs only what the night left
+out and **Security Quality** runs nothing more; the run's notice links the
+night that passed. That pass counts as the candidate's own result. In every other
+case, including an answer that cannot be read, all checks run. The limit of seven
+days exists because a commit can start failing without changing, for example when a
+date in a test passes. To repeat everything anyway, start both workflows by hand on
+the tag, with **release_checks** ticked for Test Profiles. The quickest candidate is
+therefore one tagged on a commit of `main` that passed the night before.
 
 The unused-code step of Security Quality is `scripts/check_unused_code.py`. It runs
 Vulture and leaves out the parameters of `Protocol` methods that have no body,

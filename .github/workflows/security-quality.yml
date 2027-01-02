@@ -25,8 +25,18 @@ defaults:
     shell: rtk proxy bash --noprofile --norc -e -o pipefail {0}
 
 jobs:
+  nightly:
+    # Only a release candidate leaves out checks that passed on its commit at night.
+    # Skipped or failed, this has no output and every check below runs.
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/nightly-pass.yml
+    permissions:
+      actions: read
+      contents: read
+
   security-python:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
     timeout-minutes: 20
     steps:
@@ -331,7 +341,8 @@ jobs:
             --min-confidence 80
 
   security-rust:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: nightly
+    if: ${{ !cancelled() && needs.nightly.outputs.passed != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, Linux, X64, ua-test, ua-linux]
     env:
       UA_REQUIRE_CEDAR: "1"

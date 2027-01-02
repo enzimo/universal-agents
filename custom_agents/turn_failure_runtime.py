@@ -50,8 +50,10 @@ from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 from custom_messages.contracts.objective_errors import ObjectiveWorkCompletionError
 from ua_kernel.provider_errors import (
     ModelKeyError,
+    PROVIDER_BILLING_EXHAUSTED_USER_MESSAGE,
     ProviderConnectivityError,
     ProviderTimeoutError,
+    classify_provider_error,
     iter_exception_chain,
 )
 from custom_agents.provider_limits import ProviderLimitExhausted
@@ -123,6 +125,8 @@ def task_runtime_error_message(error: Exception, *, task_id: str | None = None) 
         ),
     ):
         return str(error)
+    if classify_provider_error(error).billing_exhausted:
+        return PROVIDER_BILLING_EXHAUSTED_USER_MESSAGE
     error_type = _reported_error_type(error)
     clean_task_id = str(task_id or "").strip()
     if clean_task_id:
@@ -165,6 +169,11 @@ def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
         logger.warning(
             "[%s] event=model_provider_timeout task_id=%s outcome=failed message=%s",
             agent.id, task_id, error,
+        )
+    elif classify_provider_error(error).billing_exhausted:
+        logger.warning(
+            "[%s] event=model_provider_billing_exhausted task_id=%s error_type=%s outcome=failed",
+            agent.id, task_id, type(error).__name__,
         )
     elif isinstance(error, ProviderLimitExhausted):
         logger.warning(

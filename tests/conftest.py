@@ -101,6 +101,25 @@ class _CedarTestPlugin:
         )
 
 
+class _FailuresAtOncePlugin:
+    """In CI, print each failure when it happens.
+
+    Pytest prints failures only after the last test, so a job stopped by its time limit
+    would lose them. CI lets ten tests fail before it stops, and a hung test alone takes
+    15 minutes to fail (``timeout`` in pytest.ini).
+    """
+
+    def __init__(self, reporter: Any) -> None:
+        self._reporter = reporter
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if not report.failed:
+            return
+        self._reporter.ensure_newline()
+        self._reporter.write_line(f"FAILED NOW ({report.when}) {report.nodeid}", red=True)
+        self._reporter.write_line(report.longreprtext)
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
     global _CHECKOUT_ENTRIES_AT_START
     _CHECKOUT_ENTRIES_AT_START = top_level_entries(PROJECT_ROOT)
@@ -113,6 +132,10 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         os.environ["UA_CEDAR_AUTHORIZER_BINARY"] = str(resolved_cedar)
     if not session.config.pluginmanager.has_plugin("ua_cedar_test_support"):
         session.config.pluginmanager.register(_CedarTestPlugin(), name="ua_cedar_test_support")
+    # Only the process that prints the results: pytest-xdist's workers report to it.
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if os.environ.get("GITHUB_ACTIONS") == "true" and reporter is not None and not hasattr(session.config, "workerinput"):
+        session.config.pluginmanager.register(_FailuresAtOncePlugin(reporter), name="ua_failures_at_once")
     # Wire runtime ports before test collection so module-level skipif probes
     # (e.g. sandbox_refusal() in tests/test_tool_scripts.py) see the real wiring.
     from runtime_wiring import wire_all_runtime_ports
