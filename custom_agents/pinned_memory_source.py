@@ -75,6 +75,7 @@ from default_values import STORAGE_DEFAULTS
 from env_secrets import get_env_with_file_fallback
 from ua_kernel.instance_layout import LEGACY_WORKSPACE_DIRNAME
 from runtime_settings.values import deep_merge_dicts
+from ua_kernel.memory_sensitivity import stored_mark
 from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
@@ -483,7 +484,22 @@ def _unexpired_facts(conn: Any, source: ExportSource) -> list[PinnedMemoryFactRo
         (utc_now_iso(),),
     ).fetchall()
     # SQLite rows are tuples and PostgreSQL rows index by position too.
-    return [PinnedMemoryFactRow(**{name: row[index] for index, name in enumerate(columns)}) for row in rows]
+    facts: list[PinnedMemoryFactRow] = []
+    for row in rows:
+        data = {name: row[index] for index, name in enumerate(columns)}
+        if "sensitivity" in data or "sensitivity_set_by" in data:
+            mark, anomalous = stored_mark(data.get("sensitivity"), data.get("sensitivity_set_by"))
+            if anomalous:
+                logger.warning(
+                    "Normalized malformed stored sensitivity mark fail-closed during export. "
+                    "event=pinned_memory_export_malformed_sensitivity bank=%s memory_id=%s",
+                    data.get("bank"),
+                    data.get("memory_id"),
+                )
+            data["sensitivity"] = mark.value
+            data["sensitivity_set_by"] = mark.set_by
+        facts.append(PinnedMemoryFactRow(**data))
+    return facts
 
 
 @dataclass(frozen=True)

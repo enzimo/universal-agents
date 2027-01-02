@@ -1089,6 +1089,25 @@ def resolve_provenance_root_task_ids(
     return candidates
 
 
+def _is_active_conversation_tainted(
+    agent: Any,
+    root_ids: Sequence[str],
+    get_earliest: Any,
+) -> bool:
+    """Fallback conversation-level taint check when the active task has no turn row yet."""
+
+    task_manager = getattr(agent, "task_manager", None)
+    get_info = getattr(task_manager, "get_task_info", None) if task_manager is not None else None
+    if not callable(get_info):
+        return False
+    for tid in root_ids:
+        info = get_info(tid)
+        meta_cid = str(getattr(getattr(info, "meta", None), "conversation_id", "") or "").strip()
+        if meta_cid and get_earliest(meta_cid) is not None:
+            return True
+    return False
+
+
 def is_running_task_tainted(agent: Any, store: Any) -> bool:
     """Return True if the currently executing task is durably or in-memory tainted (fail closed on store error)."""
 
@@ -1118,10 +1137,12 @@ def is_running_task_tainted(agent: Any, store: Any) -> bool:
     get_earliest = getattr(store, "get_earliest_tainted_turn_index", None)
     if callable(get_turn) and callable(get_earliest):
         try:
+            found_turn_row = False
             for tid in root_ids:
                 trow = get_turn(tid)
                 if not isinstance(trow, dict):
                     continue
+                found_turn_row = True
                 if bool(trow.get("external_content_tainted")):
                     return True
                 t_cid = str(trow.get("conversation_id") or "").strip()
@@ -1130,6 +1151,8 @@ def is_running_task_tainted(agent: Any, store: Any) -> bool:
                     earliest = get_earliest(t_cid)
                     if earliest is not None and t_idx >= int(earliest):
                         return True
+            if not found_turn_row and _is_active_conversation_tainted(agent, root_ids, get_earliest):
+                return True
         except Exception:
             logger.warning(
                 "Failed to read conversation taint history while tagging; failing closed as tainted. "

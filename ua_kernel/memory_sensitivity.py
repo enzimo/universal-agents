@@ -80,6 +80,37 @@ def checked_mark(value: Optional[str]) -> Optional[str]:
     return mark
 
 
+def checked_setter(value: str) -> str:
+    """``value`` as a mark setter; anything outside ``SENSITIVITY_SETTERS`` raises ``ValueError``."""
+
+    if not isinstance(value, str):
+        raise ValueError(f"A memory's mark setter is {' or '.join(SENSITIVITY_SETTERS)}, not {value!r}.")
+    setter = value.strip().lower()
+    if setter not in SENSITIVITY_SETTERS:
+        raise ValueError(f"A memory's mark setter is {' or '.join(SENSITIVITY_SETTERS)}, not {value!r}.")
+    return setter
+
+
+def stored_mark(value: Optional[str], set_by: Optional[str]) -> tuple[SensitivityMark, bool]:
+    """Normalize a stored mark pair fail-closed; second value is True when malformed data was repaired."""
+
+    raw_value = value.strip().lower() if isinstance(value, str) else value
+    raw_setter = set_by.strip().lower() if isinstance(set_by, str) else set_by
+    if raw_value is None or raw_value == "":
+        return UNREVIEWED, (value is not None) or (set_by is not None)
+    if raw_value == SENSITIVE:
+        if raw_setter in SENSITIVITY_SETTERS:
+            return SensitivityMark(SENSITIVE, raw_setter), (value != SENSITIVE or set_by != raw_setter)
+        # Fail closed: keep sensitive and protect against agent overwrites when setter is corrupt.
+        return SensitivityMark(SENSITIVE, SET_BY_PERSON), True
+    if raw_value == ORDINARY:
+        if raw_setter in SENSITIVITY_SETTERS:
+            return SensitivityMark(ORDINARY, raw_setter), (value != ORDINARY or set_by != raw_setter)
+        # Unverified ordinary mark fails closed to unreviewed (treated as sensitive).
+        return UNREVIEWED, True
+    return UNREVIEWED, True
+
+
 def shown_as_sensitive(value: Optional[str]) -> bool:
     """Whether the prompt marks the memory: everything except what was reviewed as ordinary."""
 
@@ -101,19 +132,21 @@ def next_mark(
     person may make is ignored here; the caller reports it with ``only_the_person_may``.
     """
 
-    persons_own = current.set_by == SET_BY_PERSON and set_by == SET_BY_PERSON
+    setter = checked_setter(set_by)
+    persons_own = current.set_by == SET_BY_PERSON and setter == SET_BY_PERSON
     kept = UNREVIEWED if content_changed and current.value == ORDINARY and not persons_own else current
-    if requested is None or only_the_person_may(kept, requested, set_by=set_by):
+    if requested is None or only_the_person_may(kept, requested, set_by=setter):
         return kept
-    if set_by == SET_BY_AGENT and kept.value == requested:
+    if setter == SET_BY_AGENT and kept.value == requested:
         return kept
-    return SensitivityMark(requested, set_by)
+    return SensitivityMark(requested, setter)
 
 
 def only_the_person_may(current: SensitivityMark, requested: Optional[str], *, set_by: str) -> bool:
     """Whether an agent asks for a mark that only the person may set (module docstring)."""
 
-    if requested is None or requested == current.value or set_by == SET_BY_PERSON:
+    setter = checked_setter(set_by)
+    if requested is None or requested == current.value or setter == SET_BY_PERSON:
         return False
     return current.set_by == SET_BY_PERSON or current.value == SENSITIVE
 

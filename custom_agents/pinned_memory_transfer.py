@@ -141,8 +141,13 @@ class ExportedFactV1(BaseModel):
     def _person_only_for_usermem(self) -> "ExportedFactV1":
         if self.bank == USERMEM_BANK and not self.person_id:
             raise ValueError("a usermem fact needs person_id")
-        if self.bank == COREMEM_BANK and self.person_id:
-            raise ValueError("a coremem fact has no person_id")
+        if self.bank == COREMEM_BANK:
+            if self.person_id:
+                raise ValueError("a coremem fact has no person_id")
+            if self.sensitivity is not None or self.marked_by is not None:
+                raise ValueError("a coremem fact cannot carry sensitivity or marked_by")
+        if self.sensitivity is None and self.marked_by is not None:
+            raise ValueError("marked_by requires sensitivity")
         return self
 
 

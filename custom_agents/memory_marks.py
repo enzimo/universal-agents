@@ -32,7 +32,12 @@ from typing import Any, Optional
 
 from custom_agents.pinned_memory_runtime import PinnedMemoryRequestContext, PinnedMemoryService
 from custom_messages.contracts.access_v2 import AccessNoticeKind
-from runtime_settings.memory_config import bank_agent_write_tools_enabled
+from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
+from runtime_settings.memory_config import (
+    bank_agent_write_tools_enabled,
+    dream_consolidation_enabled,
+    memory_bank_settings,
+)
 from storage.change_ledger import ChangeRefused
 from storage.pinned_memory_repository import (
     USERMEM_BANK,
@@ -41,6 +46,7 @@ from storage.pinned_memory_repository import (
     PinnedMemoryNotFoundError,
     pinned_memory_record_digest,
 )
+from ua_kernel.context_profile_constants import TEAM_LEAD_AGENT_TYPE
 from ua_kernel.memory_sensitivity import (
     SENSITIVE,
     SENSITIVITY_MARKS,
@@ -84,18 +90,36 @@ class PersonMemories:
         return sum(1 for memory in (*self.facts, *self.topics) if self.can_be_reviewed(memory))
 
 
+def _usermem_enabled(agent: Any) -> bool:
+    return bool(memory_bank_settings(getattr(agent, "memory_config", None), USERMEM_BANK).get("enabled", True))
+
+
+def _can_access_dream_marks(agent: Any) -> bool:
+    return (
+        getattr(agent, "named_agent_type", None) in {TEAM_LEAD_AGENT_TYPE, MEM_REVIEW_AGENT_TYPE}
+        and dream_consolidation_enabled(getattr(agent, "memory_config", None))
+    )
+
+
 def load_memories(agent: Any, person_id: str) -> PersonMemories:
     stores = agent.stores
-    facts = stores.pinned_memory_repository.list_usermem(canonical_user_id=person_id) if stores.pinned_memory_repository else ()
+    usermem_on = _usermem_enabled(agent)
+    facts = (
+        stores.pinned_memory_repository.list_usermem(canonical_user_id=person_id)
+        if usermem_on and stores.pinned_memory_repository
+        else ()
+    )
     topics = (
         stores.dream_topic_repository.list_topics(
             team_id=str(agent.team_id or ""), owner_scope_key=person_id, limit=500, order_by="recent"
         )
-        if getattr(stores, "dream_topic_repository", None) is not None
+        if _can_access_dream_marks(agent) and getattr(stores, "dream_topic_repository", None) is not None
         else ()
     )
     return PersonMemories(
-        tuple(facts), tuple(topics), bank_agent_write_tools_enabled(getattr(agent, "memory_config", None), USERMEM_BANK)
+        tuple(facts),
+        tuple(topics),
+        usermem_on and bank_agent_write_tools_enabled(getattr(agent, "memory_config", None), USERMEM_BANK),
     )
 
 
@@ -165,6 +189,25 @@ def list_marks(agent: Any, person_id: str) -> dict[str, Any]:
     }
 
 
+def _single_mark_problem(mark: Any) -> Optional[str]:
+    if not isinstance(mark, Mapping):
+        return "Each entry of marks must be an object."
+    is_fact, is_topic = "memory_id" in mark, "topic_id" in mark
+    if is_fact == is_topic:
+        return "Each entry names either a memory_id or a topic_id."
+    if is_fact:
+        memory_id = mark["memory_id"]
+        if isinstance(memory_id, bool) or not isinstance(memory_id, int) or memory_id <= 0:
+            return "memory_id must be a positive integer."
+        if not str(mark.get("record_digest") or "").strip():
+            return f"Marking fact {memory_id} needs its record_digest."
+    elif not isinstance(mark["topic_id"], str) or not mark["topic_id"].strip():
+        return "topic_id must be a non-empty string."
+    if mark.get("sensitivity") not in SENSITIVITY_MARKS:
+        return f"sensitivity must be {' or '.join(SENSITIVITY_MARKS)}."
+    return None
+
+
 def marks_problem(marks: Any) -> Optional[str]:
     """Why ``marks`` cannot be read, or None."""
 
@@ -173,17 +216,8 @@ def marks_problem(marks: Any) -> Optional[str]:
     if len(marks) > MAX_MARKS:
         return f"Mark at most {MAX_MARKS} memories in one call."
     for mark in marks:
-        if not isinstance(mark, Mapping):
-            return "Each entry of marks must be an object."
-        is_fact, is_topic = "memory_id" in mark, "topic_id" in mark
-        if is_fact == is_topic:
-            return "Each entry names either a memory_id or a topic_id."
-        if is_fact and (isinstance(mark["memory_id"], bool) or not isinstance(mark["memory_id"], int) or mark["memory_id"] <= 0):
-            return "memory_id must be a positive integer."
-        if is_fact and not str(mark.get("record_digest") or "").strip():
-            return f"Marking fact {mark['memory_id']} needs its record_digest."
-        if mark.get("sensitivity") not in SENSITIVITY_MARKS:
-            return f"sensitivity must be {' or '.join(SENSITIVITY_MARKS)}."
+        if (problem := _single_mark_problem(mark)) is not None:
+            return problem
     return None
 
 
@@ -203,7 +237,7 @@ def apply_marks(
         name = {key: mark[key] for key in ("memory_id", "topic_id") if key in mark}
         try:
             outcome = (
-                _mark_fact(service, context, mark, from_person=from_person)
+                _mark_fact(agent, service, context, mark, from_person=from_person)
                 if "memory_id" in mark
                 else _mark_topic(agent, person_id, mark, from_person=from_person)
             )
@@ -223,8 +257,15 @@ def apply_marks(
 
 
 def _mark_fact(
-    service: PinnedMemoryService, context: PinnedMemoryRequestContext, mark: Mapping[str, Any], *, from_person: bool
+    agent: Any,
+    service: PinnedMemoryService,
+    context: PinnedMemoryRequestContext,
+    mark: Mapping[str, Any],
+    *,
+    from_person: bool,
 ) -> dict[str, Any]:
+    if not _usermem_enabled(agent):
+        raise PinnedMemoryInputError("Personal memory (usermem) is disabled.")
     result = service.replace(
         bank=USERMEM_BANK,
         context=context,
@@ -237,12 +278,14 @@ def _mark_fact(
 
 
 def _mark_topic(agent: Any, person_id: str, mark: Mapping[str, Any], *, from_person: bool) -> dict[str, Any]:
+    if not _can_access_dream_marks(agent):
+        raise PinnedMemoryInputError("Personal topic marks are not available for this agent or configuration.")
     repository = getattr(agent.stores, "dream_topic_repository", None)
     topic = (
         repository.set_topic_sensitivity(
             team_id=str(agent.team_id or ""),
             owner_scope_key=person_id,
-            topic_id=str(mark["topic_id"]),
+            topic_id=str(mark["topic_id"]).strip(),
             sensitivity=str(mark["sensitivity"]),
             set_by=SET_BY_PERSON if from_person else SET_BY_AGENT,
         )

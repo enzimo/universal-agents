@@ -563,11 +563,14 @@ class SignalInteractiveApp(BaseInteractiveApp):
             )
             return
 
-        group_info = data_message.get("groupInfo")
-        group_info = group_info if isinstance(group_info, dict) else {}
-        group_id = _normalized_string(group_info.get("groupId"))
-        is_group = bool(group_id)
+        is_group, group_id = _extract_signal_group_context(data_message)
         user_id = source_uuid or source_number or source or "signal_unknown"
+        if is_group and not group_id:
+            logger.warning(
+                "Ignoring Signal message with group metadata but no routable group id: user_id=%s.",
+                user_id,
+            )
+            return
         chat_id = group_id if is_group else source_number or source or source_uuid
         message_timestamp = _normalized_string(
             data_message.get("timestamp")
@@ -1217,3 +1220,21 @@ class SignalInteractiveApp(BaseInteractiveApp):
             message=rendered,
             text_mode=self.config.text_mode,
         )
+
+
+def _extract_signal_group_context(data_message: dict[str, Any]) -> tuple[bool, str]:
+    """Return ``(is_group, group_id)``, failing closed on any non-null group metadata."""
+
+    raw_group_info = data_message.get("groupInfo")
+    raw_group_v2 = data_message.get("groupV2")
+    has_group_metadata = raw_group_info is not None or raw_group_v2 is not None
+    group_id = ""
+    for raw_group in (raw_group_info, raw_group_v2):
+        if not isinstance(raw_group, dict):
+            continue
+        group_id = _normalized_string(raw_group.get("groupId")) or _normalized_string(
+            raw_group.get("id")
+        )
+        if group_id:
+            break
+    return has_group_metadata, group_id
