@@ -450,3 +450,91 @@ def test_an_unreadable_nats_address_stops_the_import_before_anything_is_written(
     assert not (target / "instance_config.yaml").exists(), "nothing is written"
     for part in (UNREADABLE_HOST, "u:p@", "[::1"):
         assert part not in error + caplog.text, part
+
+
+def test_operator_secrets_refuses_invalid_env_names_and_multiline_values_and_writes_auth_atomically(
+    tmp_path: Path,
+) -> None:
+    """Tampered env names (injection) and newline values are refused in plan(), and auth files write atomically without following symlinks."""
+
+    from ua_kernel.transfer.container import TransferWriter
+    from ua_kernel.transfer.crypto import derive_keys
+    from ua_kernel.transfer.format import ExporterV1, SectionEntryV1, TransferManifestV1
+    from team_transfer.operator_secrets import OperatorSecretV1, SecretKind, _write_private
+    from team_transfer.sections import encrypt_section
+    from team_transfer.service import application_version, plan_import, utc_now_iso
+
+    derivation = new_key_derivation(**FAST_KEYS)
+    keys = derive_keys(PASSPHRASE, derivation)
+    records = [
+        OperatorSecretV1(
+            kind=SecretKind.ENVIRONMENT,
+            name="SAFE=1\nSECURE_TOOL_BROKER_TOKEN=attacker_injected\nX",
+            value="harmless",
+        ).model_dump(mode="json"),
+        OperatorSecretV1(
+            kind=SecretKind.ENVIRONMENT,
+            name="OPENAI_API_KEY",
+            value="sk-first\nSECURE_TOOL_BROKER_TOKEN=injected",
+        ).model_dump(mode="json"),
+        OperatorSecretV1(
+            kind=SecretKind.ENVIRONMENT,
+            name="TELEGRAM_BOT_TOKEN",
+            value="valid-token-value",
+        ).model_dump(mode="json"),
+    ]
+    out = tmp_path / "crafted.uatransfer"
+    writer = TransferWriter.create(out)
+    try:
+        writer.add_bytes(
+            "credentials/operator_secrets.enc",
+            encrypt_section(
+                OperatorSecretsSection.name,
+                OperatorSecretsSection.schema_version,
+                records,
+                keys,
+            ),
+        )
+        manifest = TransferManifestV1(
+            application_version=application_version(),
+            exported_at_utc=utc_now_iso(),
+            team_id="team_a",
+            instance_name="alpha",
+            exported_by=ExporterV1(owner_person_id="usr_owner"),
+            key_derivation=derivation,
+            sections=(
+                SectionEntryV1(
+                    name=OperatorSecretsSection.name,
+                    schema_version=OperatorSecretsSection.schema_version,
+                    record_count=len(records),
+                    encrypted=True,
+                ),
+            ),
+        )
+        writer.publish(manifest, keys)
+    except BaseException:
+        writer.discard()
+        raise
+
+    target = tmp_path / "target"
+    with TransferReader.open(out, PASSPHRASE) as reader:
+        plan, _ctx = plan_import(reader, target, sections=(OperatorSecretsSection(),))
+
+    outcomes = {r.key: r for r in plan.records if r.section == "operator_secrets"}
+    assert outcomes["environment/SAFE=1\nSECURE_TOOL_BROKER_TOKEN=attacker_injected\nX"].outcome is RecordOutcome.REFUSED
+    assert "valid environment variable name" in outcomes["environment/SAFE=1\nSECURE_TOOL_BROKER_TOKEN=attacker_injected\nX"].reason
+    assert outcomes["environment/OPENAI_API_KEY"].outcome is RecordOutcome.REFUSED
+    assert "line break" in outcomes["environment/OPENAI_API_KEY"].reason
+    assert outcomes["environment/TELEGRAM_BOT_TOKEN"].outcome is RecordOutcome.IMPORT
+
+    # _write_private writes atomically with 0600 and replaces a symlink entry rather than overwriting its target.
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep-outside", encoding="utf-8")
+    auth_file = tmp_path / "auth" / "openai_codex_auth.json"
+    auth_file.parent.mkdir(parents=True)
+    auth_file.symlink_to(outside)
+    _write_private(auth_file, '{"ok": true}')
+    assert not auth_file.is_symlink()
+    assert auth_file.read_text(encoding="utf-8") == '{"ok": true}'
+    assert stat.S_IMODE(auth_file.stat().st_mode) == 0o600
+    assert outside.read_text(encoding="utf-8") == "keep-outside"

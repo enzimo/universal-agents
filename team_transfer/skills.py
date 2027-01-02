@@ -318,6 +318,10 @@ class SkillsSection:
             attestation = None
             if attestations is not None:
                 attestation_path = attestations / f"{entry.name}.json"
+                if attestation_path.is_symlink():
+                    raise TransferFileError(
+                        f"{attestation_path} is a link; the export does not follow links."
+                    )
                 attestation = (
                     json.loads(attestation_path.read_text(encoding="utf-8"))
                     if attestation_path.is_file()

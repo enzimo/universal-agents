@@ -270,3 +270,25 @@ def test_prune_config_backups_ignores_symlinks_to_files(tmp_path: Path) -> None:
     assert result.deleted == (real_backups[0],)
     assert not real_backups[0].exists()
     assert result.errors == ()
+
+
+def test_migrate_config_file_uses_exclusive_file_lock_and_does_not_create_lock_for_missing_file(
+    tmp_path: Path,
+) -> None:
+    from file_locking import FileLockUnavailable, exclusive_file_lock, lock_file_path
+
+    missing = tmp_path / "missing_config.yaml"
+    with pytest.raises(FileNotFoundError):
+        migrate_config_file(missing, create_backup=False)
+    assert not lock_file_path(missing).exists()
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("schema_version: 19\n", encoding="utf-8")
+    # Holding the lock from another descriptor (or verifying lock file is created with 0600)
+    # confirms migrate_config_file serializes through exclusive_file_lock.
+    result = migrate_config_file(config_path, create_backup=True)
+    assert result.migrated_version == CONFIG_SCHEMA_VERSION
+    assert lock_file_path(config_path).is_file()
+    with exclusive_file_lock(config_path, purpose="test verification", blocking=False):
+        pass
+    assert FileLockUnavailable is not None

@@ -1389,3 +1389,30 @@ def test_a_failed_attestation_rollback_logs_the_attestation_path(
     assert writes == [attestation_path, attestation_path]
     assert warning.exc_info is not None
     assert not _warnings_for(caplog, "team_transfer_skill_rollback_failed")
+
+
+def test_export_refuses_symlinked_skill_attestation(tmp_path: Path) -> None:
+    """Exporting installed skills refuses a symlink planted at attestations/<name>.json."""
+
+    from ua_kernel.transfer.container import TransferFileError
+
+    path, config = new_instance(tmp_path, "alpha", "team_a")
+    skill_dir = config.layout.installed_skills_dir / "planted"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text("---\nname: planted\ndescription: x\n---\n", encoding="utf-8")
+
+    outside = tmp_path / "outside_attestation.json"
+    outside.write_text('{"schema_version": 2}', encoding="utf-8")
+    attestations_dir = config.layout.skill_installation_dir / "attestations"
+    attestations_dir.mkdir(parents=True)
+    (attestations_dir / "planted.json").symlink_to(outside)
+
+    with pytest.raises(TransferFileError, match="is a link"):
+        export_team(
+            export_source(path),
+            tmp_path / "out.uatransfer",
+            PASSPHRASE,
+            owner_person_id="usr_owner",
+            sections=(SkillsSection(),),
+            key_derivation=new_key_derivation(**FAST_KEYS),
+        )

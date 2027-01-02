@@ -55,6 +55,8 @@ from ua_kernel.instance_layout import (
     TEAM_COMPOSITION_FILENAME,
     TEAM_TEMPLATES_FILENAME,
 )
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 from ua_kernel.transfer.container import TransferFileError, TransferReader, check_member_name, iter_files
 from ua_kernel.transfer.format import TransferModel, section_files_prefix
 from ua_kernel.team_ids import TeamIds
@@ -402,12 +404,12 @@ def _check_control_references(unit, decision, known, shadow):
 def _write(root: Path, relative: str, data: bytes) -> None:
     safe_relative = check_member_name(relative)
     root.mkdir(parents=True, exist_ok=True)
-    root_resolved = root.resolve()
-    target = root / safe_relative
-    if root_resolved not in target.resolve().parents:
-        raise TransferFileError(f"Control file path escapes its folder: {relative!r}.")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
+    try:
+        safe_open.write_bytes(root, safe_relative.parts, data, create_directories=True)
+    except UnsafePath as exc:
+        raise TransferFileError(
+            f"Control file path cannot be written safely: {relative!r} ({exc})."
+        ) from exc
 
 
 def _model_choices(source: ExportSource, data: bytes) -> bytes | None:

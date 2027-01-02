@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, ClassVar, Mapping
@@ -275,6 +276,7 @@ class OperatorSecretsSection:
     def plan(
         self, records: SectionRecords, context: ImportContext
     ) -> list[PlannedRecord]:
+        from internal_credentials import is_valid_env_key
         from runtime_settings.instance_config import GatewayInstanceConfig
 
         secrets = [OperatorSecretV1.model_validate(record) for record in records]
@@ -297,6 +299,29 @@ class OperatorSecretsSection:
                         key,
                         RecordOutcome.REFUSED,
                         "this version has no such sign-in file",
+                    )
+                )
+            elif (
+                secret.kind is SecretKind.ENVIRONMENT
+                and not is_valid_env_key(secret.name)
+            ):
+                planned.append(
+                    PlannedRecord(
+                        self.name,
+                        key,
+                        RecordOutcome.REFUSED,
+                        "this is not a valid environment variable name",
+                    )
+                )
+            elif secret.kind is SecretKind.ENVIRONMENT and any(
+                ch in secret.value for ch in ("\n", "\r", "\x00")
+            ):
+                planned.append(
+                    PlannedRecord(
+                        self.name,
+                        key,
+                        RecordOutcome.REFUSED,
+                        "the secret value contains a line break or NUL byte and cannot be written to team.env",
                     )
                 )
             elif (
@@ -469,12 +494,28 @@ def _is_path_variable(name: str) -> bool:
 
 def _write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path.parent, 0o700)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}")
     descriptor = os.open(
-        path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
+        tmp_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
     )
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.chmod(path, 0o600)
+    try:
+        try:
+            os.fchmod(descriptor, 0o600)
+            payload = text.encode("utf-8")
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(descriptor, view[written:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 # Operator secrets are names and values that name no team.

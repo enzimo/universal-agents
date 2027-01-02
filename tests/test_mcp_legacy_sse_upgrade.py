@@ -280,3 +280,80 @@ def test_leaves_corrupt_record_untouched(tmp_path: Path) -> None:
     retired = retire_legacy_sse_mcp_records_for_launch(config)
     assert retired == ()
     assert corrupt.is_file()
+
+
+def test_skips_symlinks_writes_pending_notice_0600_and_preserves_concurrent_pending_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+    from instance_upgrades.mcp_legacy_sse_cleanup import (
+        RetiredLegacySseMcpRecord,
+        _save_pending_records,
+    )
+
+    config = _make_config(tmp_path)
+    paths = resolve_mcp_connection_paths(config.instance_root_path)
+    paths.ensure()
+
+    # 1. Symlinked record and symlinked levels file are never moved or followed.
+    outside_record = tmp_path / "outside_legacy.json"
+    outside_record.write_text(
+        json.dumps(_legacy_sse_record_payload(connection_id="mcp_conn_sym_1")),
+        encoding="utf-8",
+    )
+    sym_record = paths.records / "mcp_conn_sym_1.json"
+    sym_record.symlink_to(outside_record)
+
+    real_id = "mcp_conn_real_1"
+    (paths.records / f"{real_id}.json").write_text(
+        json.dumps(_legacy_sse_record_payload(connection_id=real_id, connection_name="real1")),
+        encoding="utf-8",
+    )
+    outside_levels = tmp_path / "outside_levels.json"
+    outside_levels.write_text('{"connection_id": "mcp_conn_real_1"}', encoding="utf-8")
+    levels_dir = paths.root / "levels"
+    levels_dir.mkdir(parents=True, exist_ok=True)
+    sym_levels = levels_dir / f"{real_id}.json"
+    sym_levels.symlink_to(outside_levels)
+
+    # 2. Simulate a concurrent launch appending a second record to pending-notice.json while
+    # AccessRepository.create_notice_if_absent is executing, and check 0600 mode on pending-notice.json.
+    pending_path = paths.root / RETIRED_LEGACY_SSE_DIRNAME / PENDING_NOTICE_FILENAME
+    orig_create_notice = AccessRepository.create_notice_if_absent
+    observed_pending_mode: list[int] = []
+
+    def _create_notice_with_concurrent_append(self: Any, notice: Any) -> bool:
+        observed_pending_mode.append(stat.S_IMODE(pending_path.stat().st_mode))
+        existing = json.loads(pending_path.read_text(encoding="utf-8"))["records"]
+        extra = RetiredLegacySseMcpRecord(
+            connection_id="mcp_conn_concurrent_2",
+            connection_name="concurrent2",
+            source="agent_proposal",
+            transport="legacy_sse",
+            lifecycle="active",
+            endpoint="https://example.invalid/sse",
+            server_url_env=None,
+            archived_path="/tmp/archived2.json",
+        )
+        merged = [RetiredLegacySseMcpRecord.from_dict(item) for item in existing] + [extra]
+        _save_pending_records(pending_path, merged)
+        return orig_create_notice(self, notice)
+
+    monkeypatch.setattr(
+        AccessRepository,
+        "create_notice_if_absent",
+        _create_notice_with_concurrent_append,
+    )
+
+    retired = retire_legacy_sse_mcp_records_for_launch(config)
+    assert [r.connection_id for r in retired] == [real_id]
+    assert sym_record.is_symlink() and outside_record.is_file()
+    assert sym_levels.is_symlink() and outside_levels.is_file()
+    assert observed_pending_mode == [0o600]
+
+    # The concurrently appended record must survive in pending-notice.json instead of being unlinked!
+    assert pending_path.is_file()
+    remaining = json.loads(pending_path.read_text(encoding="utf-8"))["records"]
+    assert [r["connection_id"] for r in remaining] == ["mcp_conn_concurrent_2"]
+    assert stat.S_IMODE(pending_path.stat().st_mode) == 0o600

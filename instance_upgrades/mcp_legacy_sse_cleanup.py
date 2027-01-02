@@ -24,6 +24,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 from typing import Any, Mapping, Sequence
 
@@ -39,7 +40,6 @@ from mcp_control.registry import (
     resolve_mcp_connection_paths,
 )
 from storage.access_repository import AccessRepository
-from ua_kernel.atomic_io import atomic_write_bytes
 from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 
 
@@ -116,7 +116,7 @@ def _archive_record_file(
     os.replace(record_path, target)
 
     levels_source = paths.root / "levels" / record_path.name
-    if levels_source.is_file():
+    if not levels_source.is_symlink() and levels_source.is_file():
         levels_archive_dir = archive_dir / "levels"
         levels_archive_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         os.replace(levels_source, _unique_archive_target(levels_archive_dir, record_path.name))
@@ -171,18 +171,34 @@ def _save_pending_records(
     pending_path: Path, records: Sequence[RetiredLegacySseMcpRecord]
 ) -> None:
     pending_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(pending_path.parent, 0o700)
     body = {
         "schema_version": 1,
         "records": [record.to_dict() for record in records],
     }
-    atomic_write_bytes(
-        pending_path,
-        (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    payload = (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp_path = pending_path.with_name(
+        f".{pending_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    )
+    fd = os.open(
+        tmp_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
     )
     try:
-        pending_path.chmod(0o600)
-    except OSError:
-        pass
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, pending_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _merge_records(
@@ -256,6 +272,7 @@ def _deliver_admin_notice(
     config: Any,
     records: Sequence[RetiredLegacySseMcpRecord],
     *,
+    paths: MCPConnectionPaths,
     pending_path: Path,
     env: Mapping[str, str] | None,
     logger: logging.Logger,
@@ -285,8 +302,17 @@ def _deliver_admin_notice(
         )
         return False
 
+    delivered_ids = {record.connection_id for record in records}
     try:
-        pending_path.unlink(missing_ok=True)
+        with registry_lock(paths):
+            current_pending = _load_pending_records(pending_path, logger=logger)
+            remaining = [
+                item for item in current_pending if item.connection_id not in delivered_ids
+            ]
+            if remaining:
+                _save_pending_records(pending_path, remaining)
+            else:
+                pending_path.unlink(missing_ok=True)
     except OSError as exc:
         logger.warning(
             "Stored administrator notice for retired legacy-SSE MCP records, but could not "
@@ -333,6 +359,13 @@ def retire_legacy_sse_mcp_records_for_launch(
         pending_before = _load_pending_records(pending_path, logger=log)
         if paths.records.is_dir():
             for record_path in sorted(paths.records.glob("mcp_conn_*.json")):
+                if record_path.is_symlink():
+                    log.warning(
+                        "Skipping symlinked MCP connection record during legacy-SSE cleanup. "
+                        "event=upgrade_retired_legacy_sse_mcp_symlink_skipped path=%s",
+                        record_path,
+                    )
+                    continue
                 try:
                     payload = json.loads(record_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
@@ -372,6 +405,7 @@ def retire_legacy_sse_mcp_records_for_launch(
         _deliver_admin_notice(
             config,
             to_notify,
+            paths=paths,
             pending_path=pending_path,
             env=env,
             logger=log,

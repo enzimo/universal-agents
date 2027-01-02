@@ -208,6 +208,24 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+_VALID_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def is_valid_env_key(key: str) -> bool:
+    """Return True when ``key`` is a valid single-token POSIX environment variable name."""
+
+    return isinstance(key, str) and bool(_VALID_ENV_KEY.fullmatch(key))
+
+
+def _validate_env_key(key: str) -> str:
+    if not is_valid_env_key(key):
+        raise ValueError(
+            "Environment variable names must match ^[A-Za-z_][A-Za-z0-9_]*$ "
+            "and must not contain '=', whitespace, newline, or NUL characters."
+        )
+    return key
+
+
 def _format_env_value(value: str) -> str:
     if any(ch in value for ch in ("\n", "\r", "\x00")):
         raise ValueError("Environment variable values must not contain newline or NUL characters.")
@@ -217,7 +235,13 @@ def _format_env_value(value: str) -> str:
 
 
 def render_env(values: Mapping[str, str]) -> str:
-    return "\n".join(f"{key}={_format_env_value(str(values[key]))}" for key in sorted(values)) + "\n"
+    return (
+        "\n".join(
+            f"{_validate_env_key(str(key))}={_format_env_value(str(values[key]))}"
+            for key in sorted(values)
+        )
+        + "\n"
+    )
 
 
 def _write_env_file_preserving_metadata(path: Path, text: str) -> None:
@@ -299,11 +323,24 @@ def _write_env_file_preserving_metadata(path: Path, text: str) -> None:
         except OSError as exc:
             if exc.errno not in (errno.EBUSY, errno.EXDEV):
                 raise
-            # Single-file bind mounts cannot be replaced via rename; fall back to in-place write.
+            # Single-file bind mounts cannot be replaced via rename; fall back to in-place write
+            # while ensuring newly created files are never briefly world-readable before chmod.
             tmp_path.unlink(missing_ok=True)
-            target_path.write_text(text, encoding="utf-8")
-            if orig_mode is None:
-                os.chmod(target_path, target_mode)
+            fallback_fd = os.open(
+                target_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                target_mode,
+            )
+            try:
+                if orig_mode is None:
+                    os.fchmod(fallback_fd, target_mode)
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    written += os.write(fallback_fd, view[written:])
+                os.fsync(fallback_fd)
+            finally:
+                os.close(fallback_fd)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -317,6 +354,8 @@ def merge_env_file(
     remove_keys: Iterable[str] = (),
 ) -> dict[str, str]:
     """Merge generated internal values into a dotenv file while preserving other lines, mode, and owner."""
+    for key in generated_values:
+        _validate_env_key(str(key))
     existing = parse_env_file(path)
     merged = dict(existing)
     stale_keys = {str(key) for key in remove_keys if key not in generated_values}

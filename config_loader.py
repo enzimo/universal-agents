@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 import yaml
 from config_backup_retention import prune_config_backups
+from file_locking import exclusive_file_lock
 from default_values import (
     AGENT_DEFAULTS,
     INTERACTIVE_APP_DEFAULTS,
@@ -499,29 +500,32 @@ def migrate_config_file(
     create_backup: bool = True,
 ) -> ConfigMigrationResult:
     config_path = Path(path).expanduser().resolve()
-    original_bytes = config_path.read_bytes()
-    raw = load_yaml(original_bytes.decode("utf-8")) or {}
-    original_version = _detect_config_version(raw)
-    migrated, applied_steps = _migrate_config_dict(raw, source_path=config_path)
-    migrated_version = _detect_config_version(migrated)
+    if not config_path.exists():
+        config_path.read_bytes()
+    with exclusive_file_lock(config_path, purpose="config.yaml migration"):
+        original_bytes = config_path.read_bytes()
+        raw = load_yaml(original_bytes.decode("utf-8")) or {}
+        original_version = _detect_config_version(raw)
+        migrated, applied_steps = _migrate_config_dict(raw, source_path=config_path)
+        migrated_version = _detect_config_version(migrated)
 
-    backup_path: Optional[Path] = None
-    if create_backup:
-        backup_path = config_path.with_name(
-            f"{config_path.name}.bak.v{original_version}"
-        )
-        atomic_write_bytes(backup_path, original_bytes)
+        backup_path: Optional[Path] = None
+        if create_backup:
+            backup_path = config_path.with_name(
+                f"{config_path.name}.bak.v{original_version}"
+            )
+            atomic_write_bytes(backup_path, original_bytes)
 
-    atomic_write_bytes(
-        config_path,
-        yaml.safe_dump(migrated, sort_keys=False).encode("utf-8"),
-    )
-    if backup_path is not None:
-        prune_config_backups(
+        atomic_write_bytes(
             config_path,
-            event_logger=logger,
-            preserve_paths=(backup_path,),
+            yaml.safe_dump(migrated, sort_keys=False).encode("utf-8"),
         )
+        if backup_path is not None:
+            prune_config_backups(
+                config_path,
+                event_logger=logger,
+                preserve_paths=(backup_path,),
+            )
     return ConfigMigrationResult(
         path=config_path,
         original_version=original_version,

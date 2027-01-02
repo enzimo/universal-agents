@@ -48,6 +48,8 @@ from typing import Any, ClassVar, Optional
 
 from pydantic import BaseModel, Field, JsonValue
 
+from ua_kernel.atomic_io import atomic_write_bytes
+from ua_kernel.transfer.container import TransferFileError, check_member_name
 from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     SECTION_UPGRADES,
@@ -115,6 +117,10 @@ class McpSection:
                 if record.lifecycle not in kept:
                     continue
                 levels_path = operation_levels_dir(paths) / f"{record.connection_id}.json"
+                if levels_path.is_symlink():
+                    raise TransferFileError(
+                        f"{levels_path} is a link; the export does not follow links."
+                    )
                 levels = json.loads(levels_path.read_text(encoding="utf-8")) if levels_path.is_file() else None
                 records.append(
                     McpRecordV1(
@@ -249,10 +255,21 @@ def _validate_baseline(record: McpRecordV1) -> Any:
     return MCPStaticBaselineV1.model_validate(record.document)
 
 
+def _safe_json_filename(identifier: str, *, label: str) -> str:
+    try:
+        normalized = check_member_name(f"{identifier}.json")
+    except TransferFileError as exc:
+        raise ValueError(f"{label} is not a safe file identifier: {identifier!r}.") from exc
+    if len(normalized.parts) != 1:
+        raise ValueError(f"{label} must not contain path separators: {identifier!r}.")
+    return normalized.parts[0]
+
+
 def _write_levels(directory: Any, levels: Any) -> None:
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    path = directory / f"{levels.connection_id}.json"
-    path.write_text(levels.model_dump_json(indent=2), encoding="utf-8")
+    filename = _safe_json_filename(str(levels.connection_id), label="MCP connection_id")
+    path = directory / filename
+    atomic_write_bytes(path, levels.model_dump_json(indent=2).encode("utf-8"))
 
 
 class ProceduresSection:
@@ -273,6 +290,10 @@ class ProceduresSection:
         installed = resolve_installed_permission_paths(source.layout.root).installed
         records = []
         for path in sorted(installed.glob("*.json")) if installed.is_dir() else []:
+            if path.is_symlink():
+                raise TransferFileError(
+                    f"{path} is a link; the export does not follow links."
+                )
             definition = InstalledPermissionDefinitionV1.model_validate_json(path.read_text(encoding="utf-8"))
             records.append(
                 ProcedureRecordV1(
@@ -318,9 +339,12 @@ class ProceduresSection:
             if record.definition_id not in accepted:
                 continue
             definition = InstalledPermissionDefinitionV1.model_validate(record.document)
+            filename = _safe_json_filename(
+                str(definition.definition_id), label="Procedure definition_id"
+            )
             # Installed definitions are written read-only, as InstalledPermissionService.install does.
             _atomic_write_json(
-                paths.installed / f"{definition.definition_id}.json",
+                paths.installed / filename,
                 definition.model_dump(mode="json"),
                 immutable=True,
             )
